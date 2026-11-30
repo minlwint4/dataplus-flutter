@@ -80,6 +80,14 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
+  void _markOfflineNow() {
+    _activeUpstreamHost = null;
+    _isOnline = false;
+    if (onlineNotifier.value != false) {
+      onlineNotifier.value = false;
+    }
+  }
+
   String _hashKey(String input) {
     int h1 = 0x4bf29ce484222325;
     int h2 = 0x24222325cbf29ce4;
@@ -94,34 +102,63 @@ class OfflineCacheService {
     return '${h1.toRadixString(16).padLeft(16, '0')}${h2.toRadixString(16).padLeft(16, '0')}';
   }
 
+  String _unescapeHtmlAttr(String raw) {
+    return raw
+        .replaceAll('&amp;', '&')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&quot;', '"')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>');
+  }
+
+  // Client-side Filter parameter များ (f, bookmarks, search) နှင့် device_id ကို ဖယ်ပြီး Path တူလျှင် Cache တန်းမိစေခြင်း
   String _normalizeRouteKey(Uri uri) {
     String decodedPath = uri.path;
     try {
       decodedPath = Uri.decodeComponent(uri.path);
     } catch (_) {}
-    decodedPath = decodedPath.replaceAll('\\', '/');
+    decodedPath = decodedPath.replaceAll('\\', '/').trim();
+    while (decodedPath.contains('//')) {
+      decodedPath = decodedPath.replaceAll('//', '/');
+    }
     if (decodedPath.length > 1 && decodedPath.endsWith('/')) {
       decodedPath = decodedPath.substring(0, decodedPath.length - 1);
     }
+    decodedPath = decodedPath.toLowerCase();
 
-    final cleanQuery = Map<String, String>.from(uri.queryParameters)..remove('device_id');
+    final cleanQuery = Map<String, String>.from(uri.queryParameters);
+    cleanQuery.remove('device_id');
+    if (decodedPath == '/' || decodedPath.startsWith('/folder/')) {
+      cleanQuery.remove('f');
+      cleanQuery.remove('bookmarks');
+      cleanQuery.remove('search');
+    }
+
     final sortedKeys = cleanQuery.keys.toList()..sort();
-    final normQuery = sortedKeys.map((k) => '$k=${cleanQuery[k]}').join('&');
+    final normQuery = sortedKeys
+        .map((k) => '${k.toLowerCase()}=${(cleanQuery[k] ?? '').trim().toLowerCase()}')
+        .join('&');
 
     return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
   }
 
+  // Poster / Thumbnail အတွက် v= timestamp မတူလျှင်ပင် ရှာတွေ့စေရန် path အဓိကဖြင့် Key ထုတ်ခြင်း
   String _normalizeBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
       decodedPath = Uri.decodeComponent(uri.path);
     } catch (_) {}
+    decodedPath = decodedPath.replaceAll('\\', '/').trim().toLowerCase();
 
-    final pVal = (uri.queryParameters['path'] ?? '').replaceAll('\\', '/').trim();
+    final pVal = (uri.queryParameters['path'] ?? '')
+        .replaceAll('\\', '/')
+        .replaceAll('+', ' ')
+        .trim();
     if (pVal.isNotEmpty) {
-      return '$decodedPath?path=${pVal.toLowerCase()}';
+      final cleanP = pVal.startsWith('/') ? pVal.substring(1) : pVal;
+      return '$decodedPath?path=${cleanP.toLowerCase()}';
     }
-    return decodedPath.toLowerCase();
+    return decodedPath;
   }
 
   Future<Uint8List> _readAllBytes(Stream<dynamic> stream) async {
@@ -132,11 +169,16 @@ class OfflineCacheService {
     return builder.takeBytes();
   }
 
-  // ==================== 👤 PERSISTENT USER HELPERS ====================
+  // ==================== PERSISTENT USER HELPERS ====================
   bool _isInvalidUserName(String? name) {
     if (name == null) return true;
     final u = name.trim().toUpperCase();
-    return u.isEmpty || u == 'GUEST' || u == 'CUSTOMER' || u == 'UNKNOWN' || u == 'NULL' || u == 'UNDEFINED';
+    return u.isEmpty ||
+        u == 'GUEST' ||
+        u == 'CUSTOMER' ||
+        u == 'UNKNOWN' ||
+        u == 'NULL' ||
+        u == 'UNDEFINED';
   }
 
   Future<String> _getSavedUserName() async {
@@ -183,7 +225,7 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
-  // ==================== 🛒 OFFLINE CART ENGINE ====================
+  // ==================== OFFLINE CART ENGINE ====================
   File get _offlineCartFile => File('${_cacheRoot!.path}/offline_cart.json');
 
   Future<List<String>> _readOfflineCart() async {
@@ -195,7 +237,7 @@ class OfflineCacheService {
         }
       }
     } catch (_) {}
-    return <String>[];
+    return List<String>.empty(growable: true);
   }
 
   Future<void> _writeOfflineCart(List<String> items) async {
@@ -240,7 +282,8 @@ class OfflineCacheService {
 
       final prefs = await SharedPreferences.getInstance();
       final devId = prefs.getString('device_id') ?? '';
-      final uri = Uri.parse('http://$host:1000/api/cart/add_batch${devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : ''}');
+      final uri = Uri.parse(
+          'http://$host:1000/api/cart/add_batch${devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : ''}');
 
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
       final req = await client.postUrl(uri);
@@ -251,12 +294,12 @@ class OfflineCacheService {
       client.close();
 
       if (resp.statusCode == 200) {
-        await _writeOfflineCart(<String>[]);
+        await _writeOfflineCart(List<String>.empty());
       }
     } catch (_) {}
   }
 
-  // ==================== 📡 CONNECTIVITY & UPSTREAM ====================
+  // ==================== CONNECTIVITY & UPSTREAM ====================
   Future<String?> _detectLiveUpstream() async {
     if (_activeUpstreamHost != null) {
       if (await _pingHost(_activeUpstreamHost!)) {
@@ -304,15 +347,11 @@ class OfflineCacheService {
         unawaited(syncCatalogInBackground(liveHost));
       }
     } else {
-      _activeUpstreamHost = null;
-      _isOnline = false;
-      if (onlineNotifier.value != false) {
-        onlineNotifier.value = false;
-      }
+      _markOfflineNow();
     }
   }
 
-  // ==================== 🌐 EMBEDDED LOCAL CACHE PROXY SERVER ====================
+  // ==================== EMBEDDED LOCAL CACHE PROXY SERVER ====================
   Future<void> _startLocalProxyServer() async {
     try {
       _server = await HttpServer.bind(InternetAddress.loopbackIPv4, localProxyPort, shared: true);
@@ -391,7 +430,8 @@ class OfflineCacheService {
       HttpClient? client;
       try {
         client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-        final targetUri = Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
+        final targetUri =
+            Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
         final upReq = await client.getUrl(targetUri);
         final upResp = await upReq.close().timeout(const Duration(seconds: 3));
         if (upResp.statusCode == 200) {
@@ -405,6 +445,7 @@ class OfflineCacheService {
         }
         client.close();
       } catch (_) {
+        _markOfflineNow();
         try {
           client?.close();
         } catch (_) {}
@@ -427,7 +468,7 @@ class OfflineCacheService {
     if (host == null) {
       request.response.statusCode = HttpStatus.serviceUnavailable;
       request.response.headers.contentType = ContentType('text', 'plain', charset: 'utf-8');
-      request.response.write('📡 ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ ကြည့်ရှု/ဒေါင်းလုဒ်ဆွဲနိုင်ပါမည်');
+      request.response.write('ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ ကြည့်ရှု/ဒေါင်းလုဒ်ဆွဲနိုင်ပါမည်');
       await request.response.close();
       return;
     }
@@ -436,7 +477,8 @@ class OfflineCacheService {
     try {
       client = HttpClient();
       client.connectionTimeout = const Duration(seconds: 5);
-      final targetUri = Uri.parse('http://$host:1000${request.uri.path}${request.uri.hasQuery ? '?${request.uri.query}' : ''}');
+      final targetUri = Uri.parse(
+          'http://$host:1000${request.uri.path}${request.uri.hasQuery ? '?${request.uri.query}' : ''}');
       final upReq = await client.openUrl(request.method, targetUri);
 
       final rangeHeader = request.headers.value('range');
@@ -478,13 +520,15 @@ class OfflineCacheService {
     if (bodyText.trim().startsWith('{')) {
       try {
         final decoded = jsonDecode(bodyText);
-        if (decoded is Map<String, dynamic>) {
-          payload = decoded;
+        if (decoded is Map) {
+          payload = Map<String, dynamic>.from(decoded);
         }
       } catch (_) {}
     }
 
-    if (path == '/api/user/sync_device' || path == '/api/user/identify' || path == '/api/user/update_name') {
+    if (path == '/api/user/sync_device' ||
+        path == '/api/user/identify' ||
+        path == '/api/user/update_name') {
       final incomingName = (payload['name'] ?? '').toString().trim();
       if (!_isInvalidUserName(incomingName)) {
         await _saveUserName(incomingName);
@@ -499,18 +543,21 @@ class OfflineCacheService {
       HttpClient? client;
       try {
         client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 3);
-        final targetUri = Uri.parse('http://$host:1000${request.uri.path}${request.uri.hasQuery ? '?${request.uri.query}' : ''}');
+        client.connectionTimeout = const Duration(seconds: 2);
+        final targetUri = Uri.parse(
+            'http://$host:1000${request.uri.path}${request.uri.hasQuery ? '?${request.uri.query}' : ''}');
         final upReq = await client.openUrl(request.method, targetUri);
         final ct = request.headers.contentType;
         if (ct != null) upReq.headers.contentType = ct;
         upReq.add(bodyBytes);
 
-        final upResp = await upReq.close();
+        final upResp = await upReq.close().timeout(const Duration(seconds: 4));
         final respBytes = await _readAllBytes(upResp);
         final respText = utf8.decode(respBytes, allowMalformed: true);
 
-        if (path == '/api/user/sync_device' || path == '/api/user/identify' || path == '/api/user/update_name') {
+        if (path == '/api/user/sync_device' ||
+            path == '/api/user/identify' ||
+            path == '/api/user/update_name') {
           try {
             final d = jsonDecode(respText);
             if (d is Map && d['name'] != null) {
@@ -520,7 +567,7 @@ class OfflineCacheService {
         }
 
         if (path == '/api/cart/clear') {
-          await _writeOfflineCart(<String>[]);
+          await _writeOfflineCart(List<String>.empty());
         }
 
         request.response.statusCode = upResp.statusCode;
@@ -532,6 +579,7 @@ class OfflineCacheService {
         client.close();
         return;
       } catch (_) {
+        _markOfflineNow();
         try {
           client?.close();
         } catch (_) {}
@@ -613,7 +661,7 @@ class OfflineCacheService {
     }
 
     if (path == '/api/cart/clear') {
-      await _writeOfflineCart(<String>[]);
+      await _writeOfflineCart(List<String>.empty());
       request.response.write(jsonEncode({'status': 'ok', 'offline': true}));
       await request.response.close();
       return;
@@ -649,7 +697,8 @@ class OfflineCacheService {
 
     final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
-      final bytes = await _fetchBytesFromUpstream(host, uri, saveToFile: cachedFile, metaFile: metaFile);
+      final bytes =
+          await _fetchBytesFromUpstream(host, uri, saveToFile: cachedFile, metaFile: metaFile);
       if (bytes != null && bytes.isNotEmpty) {
         String mime = uri.path.endsWith('.png') ? 'image/png' : 'image/jpeg';
         if (await metaFile.exists()) {
@@ -679,7 +728,8 @@ class OfflineCacheService {
       try {
         client = HttpClient();
         client.connectionTimeout = const Duration(seconds: 2);
-        final targetUri = Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
+        final targetUri =
+            Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
         final upReq = await client.getUrl(targetUri);
         final cookieHeader = request.headers.value('cookie');
         if (cookieHeader != null) {
@@ -703,6 +753,7 @@ class OfflineCacheService {
         }
         client.close();
       } catch (_) {
+        _markOfflineNow();
         try {
           client?.close();
         } catch (_) {}
@@ -769,7 +820,7 @@ class OfflineCacheService {
   String _injectOfflineBanner(String html) {
     const banner = '''
 <div id="dpOfflinePill" style="position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;">
-  📴 Offline (Cached)
+  Offline (Cached)
 </div>
 ''';
     if (html.contains('</body>')) {
@@ -795,17 +846,16 @@ class OfflineCacheService {
 </head>
 <body>
   <div class="box">
-    <div style="font-size:2.4rem;margin-bottom:8px;">📴</div>
     <h3>Offline ဖြစ်နေပါသည်</h3>
     <p>ဤစာမျက်နှာကို ဖုန်းထဲတွင် Cache မသိမ်းရသေးပါ။ သိမ်းပြီးသား ဇာတ်ကားများကို ကြည့်ရှုရန် ပင်မစာမျက်နှာသို့ ပြန်သွားပါ။</p>
-    <a href="/">🏠 HOME သို့ ပြန်မည်</a>
+    <a href="/">HOME သို့ ပြန်မည်</a>
   </div>
 </body>
 </html>
 ''';
   }
 
-  // ==================== 🔄 BACKGROUND FULL-CATALOG SYNC ENGINE ====================
+  // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host) async {
     if (_isSyncing) return;
     _isSyncing = true;
@@ -821,7 +871,6 @@ class OfflineCacheService {
         '/',
         '/folder/MOVIES',
         '/folder/SERIES',
-        '/folder/MOVIES?f=animation',
         '/cart',
         '/profile',
         '/api/folders/all',
@@ -829,7 +878,7 @@ class OfflineCacheService {
         if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
       ];
 
-      final cachedHtmlMap = <String, String>{};
+      final Map cachedHtmlMap = {};
       for (final p in corePaths) {
         if (!_isOnline) break;
         final html = await _prefetchTextPath(host, p, devId);
@@ -838,7 +887,13 @@ class OfflineCacheService {
         }
       }
 
-      for (final staticPath in ['/static/logo.png', '/static/animation/folder.jpg', '/static/folder.jpg']) {
+      final staticAssets = [
+        '/static/logo.png',
+        '/static/welcome.jpg',
+        '/static/animation/folder.jpg',
+        '/static/folder.jpg',
+      ];
+      for (final staticPath in staticAssets) {
         if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
         final key = _hashKey(_normalizeBinaryKey(sUri));
@@ -849,13 +904,32 @@ class OfflineCacheService {
         }
       }
 
-      final uniqueFolders = <String, Map<String, dynamic>>{};
+      // Home စာမျက်နှာရှိ MOVIES / SERIES Poster ပုံများကိုပါ Cache သိမ်းခြင်း
+      final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
+      if (homeHtml.isNotEmpty) {
+        final homePosterMatches = RegExp(r'/api/poster\?path=([^"\s]+)').allMatches(homeHtml);
+        for (final m in homePosterMatches) {
+          if (!_isOnline) break;
+          final rawQ = _unescapeHtmlAttr(m.group(1) ?? '');
+          if (rawQ.isEmpty) continue;
+          final pUri = Uri.parse('http://$host:1000/api/poster?path=$rawQ');
+          final key = _hashKey(_normalizeBinaryKey(pUri));
+          final binFile = File('${_postersDir!.path}/$key.bin');
+          final metaFile = File('${_postersDir!.path}/$key.meta');
+          if (!await binFile.exists()) {
+            await _fetchBytesFromUpstream(host, pUri, saveToFile: binFile, metaFile: metaFile);
+          }
+        }
+      }
+
+      final Map uniqueFolders = {};
 
       for (final catPath in ['/folder/MOVIES', '/folder/SERIES']) {
-        final html = cachedHtmlMap[catPath] ?? '';
-        final cardMatches = RegExp(r'data-rel="([^"]+)"[^>]*data-mod="([^"]*)"').allMatches(html);
+        final html = (cachedHtmlMap[catPath] ?? '').toString();
+        final cardMatches =
+            RegExp(r'data-rel="([^"]+)"[^>]*data-mod="([^"]*)"').allMatches(html);
         for (final m in cardMatches) {
-          final rel = (m.group(1) ?? '').replaceAll('\\', '/').trim();
+          final rel = _unescapeHtmlAttr(m.group(1) ?? '').replaceAll('\\', '/').trim();
           final mod = (m.group(2) ?? '0').trim();
           if (rel.isNotEmpty) {
             uniqueFolders[rel] = {
@@ -894,29 +968,31 @@ class OfflineCacheService {
       } catch (_) {}
 
       final manifestFile = File('${_cacheRoot!.path}/manifest.json');
-      var manifest = <String, dynamic>{};
+      final Map manifest = {};
       if (await manifestFile.exists()) {
         try {
           final parsedManifest = jsonDecode(await manifestFile.readAsString());
           if (parsedManifest is Map) {
-            manifest = Map<String, dynamic>.from(parsedManifest);
+            manifest.addAll(parsedManifest);
           }
         } catch (_) {}
       }
 
-      final itemsToSync = >[];
+      final List itemsToSync = [];
       for (final entry in uniqueFolders.entries) {
-        final rel = entry.key;
-        final item = entry.value;
+        final rel = entry.key.toString();
+        final item = entry.value as Map;
         final modTime = item['modified_time'].toString();
 
         final cleanRel = rel.replaceAll('\\', '/');
         final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
-        final pageKey = _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
+        final pageKey =
+            _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
         final pageExists = await File('${_pagesDir!.path}/$pageKey.json').exists();
 
         final prev = manifest[rel];
-        final isChanged = prev == null || prev['modified_time'].toString() != modTime || !pageExists;
+        final isChanged =
+            prev == null || prev['modified_time'].toString() != modTime || !pageExists;
         if (isChanged) {
           itemsToSync.add(item);
         }
@@ -956,7 +1032,7 @@ class OfflineCacheService {
 
             final thumbMatches = RegExp(r'/api/thumbnail\?path=([^"&\s]+)').allMatches(detailHtml);
             for (final m in thumbMatches) {
-              final rawThumbParam = m.group(1) ?? '';
+              final rawThumbParam = _unescapeHtmlAttr(m.group(1) ?? '');
               if (rawThumbParam.isEmpty) continue;
               final thumbUri = Uri.parse('http://$host:1000/api/thumbnail?path=$rawThumbParam');
               final tKey = _hashKey(_normalizeBinaryKey(thumbUri));
@@ -1027,7 +1103,8 @@ class OfflineCacheService {
     HttpClient? client;
     try {
       client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-      final targetUri = Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
+      final targetUri =
+          Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
       final req = await client.getUrl(targetUri);
       final resp = await req.close().timeout(const Duration(seconds: 6));
       if (resp.statusCode == 200) {
@@ -1054,7 +1131,7 @@ class OfflineCacheService {
       if (_postersDir == null || !await _postersDir!.exists()) return;
       final files = await _postersDir!.list().where((e) => e is File).cast<File>().toList();
       int total = 0;
-      final stats = [];
+      final List stats = [];
       for (final f in files) {
         final st = await f.stat();
         total += st.size;
