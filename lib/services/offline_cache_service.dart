@@ -249,7 +249,7 @@ class OfflineCacheService {
   // ==================== OFFLINE CART ENGINE ====================
   File get _offlineCartFile => File('${_cacheRoot!.path}/offline_cart.json');
 
-  Future<List<String>> _readOfflineCart() async {
+  Future<List> _readOfflineCart() async {
     try {
       if (await _offlineCartFile.exists()) {
         final raw = jsonDecode(await _offlineCartFile.readAsString());
@@ -261,16 +261,17 @@ class OfflineCacheService {
     return List<String>.empty(growable: true);
   }
 
-  Future<void> _writeOfflineCart(List<String> items) async {
+  Future<void> _writeOfflineCart(List items) async {
     try {
       await _offlineCartFile.writeAsString(jsonEncode(items));
     } catch (_) {}
   }
 
-  Map<String, dynamic> _buildCartSummary(List<String> items) {
+  Map<String, dynamic> _buildCartSummary(List items) {
     int mc = 0;
     int sc = 0;
-    for (final p in items) {
+    for (final rawP in items) {
+      final p = rawP.toString();
       if (p.toUpperCase().contains('SERIES')) {
         sc++;
       } else {
@@ -547,17 +548,18 @@ class OfflineCacheService {
       } catch (_) {}
     }
 
-    if (path == '/api/user/sync_device' ||
-        path == '/api/user/identify' ||
-        path == '/api/user/update_name') {
-      final incomingName = (payload['name'] ?? '').toString().trim();
-      if (!_isInvalidUserName(incomingName)) {
-        await _saveUserName(incomingName);
-      }
-    }
-
     final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
+      // Online ဖြစ်နေချိန်မှသာ User Name အသစ်ကို သိမ်းဆည်းခွင့်ပြုမည်
+      if (path == '/api/user/sync_device' ||
+          path == '/api/user/identify' ||
+          path == '/api/user/update_name') {
+        final incomingName = (payload['name'] ?? '').toString().trim();
+        if (!_isInvalidUserName(incomingName)) {
+          await _saveUserName(incomingName);
+        }
+      }
+
       if (path.startsWith('/api/cart/') && path != '/api/cart/clear') {
         await _flushOfflineCartToServer(host);
       }
@@ -607,6 +609,7 @@ class OfflineCacheService {
       }
     }
 
+    // ==================== OFFLINE MUTATION HANDLERS ====================
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.contentType = ContentType.json;
 
@@ -748,7 +751,8 @@ class OfflineCacheService {
       String finalMime = meta['mime'] ?? defaultMime;
       if (await metaFile.exists()) {
         try {
-          finalMime = _parseBinaryMeta(await metaFile.readAsString(), defaultMime)['mime'] ?? finalMime;
+          finalMime =
+              _parseBinaryMeta(await metaFile.readAsString(), defaultMime)['mime'] ?? finalMime;
         } catch (_) {}
       }
       request.response.headers.set('Content-Type', finalMime);
@@ -758,7 +762,6 @@ class OfflineCacheService {
       return;
     }
 
-    // Network နှေးနေပါက ရှိပြီးသား Cache ပုံကို မပျက်စီးဘဲ ဆက်ပြပေးမည်
     if (hasLocalCache) {
       request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
       await cachedFile.openRead().pipe(request.response);
@@ -978,7 +981,6 @@ class OfflineCacheService {
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
-      // Home စာမျက်နှာရှိ MOVIES / SERIES Poster ပုံများကိုပါ Update စစ်ဆေးသိမ်းဆည်းခြင်း
       final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
       if (homeHtml.isNotEmpty) {
         final homePosterMatches = RegExp(r'/api/poster\?path=([^"\s]+)').allMatches(homeHtml);
@@ -1118,7 +1120,7 @@ class OfflineCacheService {
         await Future.delayed(const Duration(milliseconds: 40));
       }
 
-      // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း (304 Not Modified သုံးထားသဖြင့် အလွန်မြန်သည်)
+      // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း
       const int checkBatchSize = 8;
       for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
         if (!_isOnline) break;
