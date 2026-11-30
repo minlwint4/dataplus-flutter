@@ -111,7 +111,6 @@ class OfflineCacheService {
     return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
   }
 
-  // Poster / Thumbnail အတွက် v= timestamp မတူလျှင်ပင် ရှာတွေ့စေရန် path အဓိကဖြင့် Key ထုတ်ခြင်း
   String _normalizeBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -305,7 +304,6 @@ class OfflineCacheService {
         unawaited(syncCatalogInBackground(liveHost));
       }
     } else {
-      // Offline ဖြစ်သွားသည်နှင့် Upstream Host ကို ချက်ချင်းရှင်းပစ်မည် (Timeout မစောင့်စေရန်)
       _activeUpstreamHost = null;
       _isOnline = false;
       if (onlineNotifier.value != false) {
@@ -636,7 +634,6 @@ class OfflineCacheService {
     final cachedFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
 
-    // Disk Cache ထဲတွင် ရှိပြီးသားဖြစ်ပါက Online/Offline မရွေး ချက်ချင်း ထုတ်ပေးမည်
     if (await cachedFile.exists() && await cachedFile.length() > 0) {
       String mime = uri.path.endsWith('.png') ? 'image/png' : 'image/jpeg';
       if (await metaFile.exists()) {
@@ -650,7 +647,6 @@ class OfflineCacheService {
       return;
     }
 
-    // Online ဖြစ်မှသာ Upstream Server မှ ဆွဲယူမည် (Offline ဖြစ်လျှင် ချက်ချင်း 404 ပြန်ပေးမည်)
     final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
       final bytes = await _fetchBytesFromUpstream(host, uri, saveToFile: cachedFile, metaFile: metaFile);
@@ -677,7 +673,6 @@ class OfflineCacheService {
     final cacheKey = _hashKey(_normalizeRouteKey(uri));
     final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
 
-    // Online ဖြစ်မှသာ Server မှ အသစ်ဆွဲယူပြီး Cache Update လုပ်မည်
     final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
       HttpClient? client;
@@ -714,7 +709,6 @@ class OfflineCacheService {
       }
     }
 
-    // Offline ဖြစ်နေပါက Timeout မစောင့်ဘဲ Cache ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
     if (await cacheFile.exists()) {
       try {
         final raw = jsonDecode(await cacheFile.readAsString());
@@ -823,7 +817,6 @@ class OfflineCacheService {
       final devId = prefs.getString('device_id') ?? '';
       final userName = await _getSavedUserName();
 
-      // 1. အဓိက စာမျက်နှာများနှင့် Search JSON ကို အရင်ဆွဲသိမ်းခြင်း
       final corePaths = [
         '/',
         '/folder/MOVIES',
@@ -836,7 +829,7 @@ class OfflineCacheService {
         if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
       ];
 
-      final Map<String, String> cachedHtmlMap = {};
+      final cachedHtmlMap = <String, String>{};
       for (final p in corePaths) {
         if (!_isOnline) break;
         final html = await _prefetchTextPath(host, p, devId);
@@ -845,7 +838,6 @@ class OfflineCacheService {
         }
       }
 
-      // 2. Static ပုံများကို Cache သိမ်းခြင်း
       for (final staticPath in ['/static/logo.png', '/static/animation/folder.jpg', '/static/folder.jpg']) {
         if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
@@ -857,8 +849,7 @@ class OfflineCacheService {
         }
       }
 
-      // 3. MOVIES, SERIES HTML စာမျက်နှာများနှင့် /api/folders/all မှ Subfolder လမ်းကြောင်းအားလုံး စုစည်းခြင်း
-      final Map<String, Map<String, dynamic>> uniqueFolders = {};
+      final uniqueFolders = <String, Map<String, dynamic>>{};
 
       for (final catPath in ['/folder/MOVIES', '/folder/SERIES']) {
         final html = cachedHtmlMap[catPath] ?? '';
@@ -883,32 +874,37 @@ class OfflineCacheService {
         final resp = await req.close().timeout(const Duration(seconds: 6));
         if (resp.statusCode == 200) {
           final body = await resp.transform(utf8.decoder).join();
-          final List folders = jsonDecode(body);
-          for (final rawItem in folders) {
-            if (rawItem is! Map) continue;
-            final rel = (rawItem['relative_path'] ?? '').toString().replaceAll('\\', '/').trim();
-            if (rel.isEmpty) continue;
-            final modTime = (rawItem['modified_time'] ?? 0).toString();
-            final poster = (rawItem['poster'] ?? '$rel/folder.jpg').toString();
-            uniqueFolders[rel] = {
-              'relative_path': rel,
-              'modified_time': modTime,
-              'poster': poster,
-            };
+          final folders = jsonDecode(body);
+          if (folders is List) {
+            for (final rawItem in folders) {
+              if (rawItem is! Map) continue;
+              final rel = (rawItem['relative_path'] ?? '').toString().replaceAll('\\', '/').trim();
+              if (rel.isEmpty) continue;
+              final modTime = (rawItem['modified_time'] ?? 0).toString();
+              final poster = (rawItem['poster'] ?? '$rel/folder.jpg').toString();
+              uniqueFolders[rel] = {
+                'relative_path': rel,
+                'modified_time': modTime,
+                'poster': poster,
+              };
+            }
           }
         }
         client.close();
       } catch (_) {}
 
       final manifestFile = File('${_cacheRoot!.path}/manifest.json');
-      Map<String, dynamic> manifest = {};
+      var manifest = <String, dynamic>{};
       if (await manifestFile.exists()) {
         try {
-          manifest = Map<String, dynamic>.from(jsonDecode(await manifestFile.readAsString()));
+          final parsedManifest = jsonDecode(await manifestFile.readAsString());
+          if (parsedManifest is Map) {
+            manifest = Map<String, dynamic>.from(parsedManifest);
+          }
         } catch (_) {}
       }
 
-      final List> itemsToSync = [];
+      final itemsToSync = >[];
       for (final entry in uniqueFolders.entries) {
         final rel = entry.key;
         final item = entry.value;
@@ -929,7 +925,6 @@ class OfflineCacheService {
       _syncTotalCount = itemsToSync.length;
       _syncDoneCount = 0;
 
-      // 4. တစ်သုတ်လျှင် ၅ ကားနှုန်းဖြင့် အမြန်ဆွဲသိမ်းပြီး ၁၀ ကားတိုင်း Manifest ကို သိမ်းဆည်းခြင်း
       const int batchSize = 5;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
         if (!_isOnline) break;
@@ -959,7 +954,6 @@ class OfflineCacheService {
           if (detailHtml != null && detailHtml.isNotEmpty) {
             manifest[rel] = {'modified_time': mod.toString(), 'poster': poster};
 
-            // Folder Detail HTML ထဲရှိ Thumbnail ပုံများ (/api/thumbnail) ကိုပါ သိမ်းခြင်း
             final thumbMatches = RegExp(r'/api/thumbnail\?path=([^"&\s]+)').allMatches(detailHtml);
             for (final m in thumbMatches) {
               final rawThumbParam = m.group(1) ?? '';
