@@ -10,7 +10,7 @@ class OfflineCacheService {
   static final OfflineCacheService instance = OfflineCacheService._();
 
   static const int localProxyPort = 18888;
-  static const int maxCacheBytes = 300 * 1024 * 1024; // 300 MB Max Limit
+  static const int maxCacheBytes = 400 * 1024 * 1024; // 400 MB Max Limit
   static const List<String> _candidateHosts = [
     '127.0.0.1',
     '10.10.10.10',
@@ -29,6 +29,8 @@ class OfflineCacheService {
   String? _activeUpstreamHost;
   bool _isOnline = false;
   bool _isSyncing = false;
+  int _syncDoneCount = 0;
+  int _syncTotalCount = 0;
   Timer? _monitorTimer;
 
   bool get isOnline => _isOnline;
@@ -44,7 +46,7 @@ class OfflineCacheService {
     await checkConnectivityAndSync(forceSync: true);
 
     _monitorTimer?.cancel();
-    _monitorTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+    _monitorTimer = Timer.periodic(const Duration(seconds: 8), (_) {
       checkConnectivityAndSync(forceSync: false);
     });
   }
@@ -92,7 +94,6 @@ class OfflineCacheService {
     return '${h1.toRadixString(16).padLeft(16, '0')}${h2.toRadixString(16).padLeft(16, '0')}';
   }
 
-  // 🌟 Path နှင့် Query ကို တစ်သမတ်တည်း Normalize လုပ်ပေးခြင်း (%20, +, backslash ကွဲလွဲမှု လုံးဝမရှိစေရန်)
   String _normalizeRouteKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -110,17 +111,18 @@ class OfflineCacheService {
     return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
   }
 
+  // Poster / Thumbnail အတွက် v= timestamp မတူလျှင်ပင် ရှာတွေ့စေရန် path အဓိကဖြင့် Key ထုတ်ခြင်း
   String _normalizeBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
       decodedPath = Uri.decodeComponent(uri.path);
     } catch (_) {}
-    final sortedKeys = uri.queryParameters.keys.toList()..sort();
-    final normQuery = sortedKeys.map((k) {
-      final val = (uri.queryParameters[k] ?? '').replaceAll('\\', '/');
-      return '$k=$val';
-    }).join('&');
-    return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
+
+    final pVal = (uri.queryParameters['path'] ?? '').replaceAll('\\', '/').trim();
+    if (pVal.isNotEmpty) {
+      return '$decodedPath?path=${pVal.toLowerCase()}';
+    }
+    return decodedPath.toLowerCase();
   }
 
   Future<Uint8List> _readAllBytes(Stream<dynamic> stream) async {
@@ -241,11 +243,11 @@ class OfflineCacheService {
       final devId = prefs.getString('device_id') ?? '';
       final uri = Uri.parse('http://$host:1000/api/cart/add_batch${devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : ''}');
 
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
       final req = await client.postUrl(uri);
       req.headers.contentType = ContentType.json;
       req.add(utf8.encode(jsonEncode({'paths': items})));
-      final resp = await req.close().timeout(const Duration(seconds: 5));
+      final resp = await req.close().timeout(const Duration(seconds: 4));
       await resp.drain();
       client.close();
 
@@ -274,9 +276,9 @@ class OfflineCacheService {
     HttpClient? client;
     try {
       client = HttpClient();
-      client.connectionTimeout = const Duration(milliseconds: 900);
+      client.connectionTimeout = const Duration(milliseconds: 750);
       final req = await client.getUrl(Uri.parse('http://$host:1000/health'));
-      final resp = await req.close().timeout(const Duration(milliseconds: 1200));
+      final resp = await req.close().timeout(const Duration(milliseconds: 1000));
       await resp.drain();
       client.close();
       return resp.statusCode == 200;
@@ -303,6 +305,8 @@ class OfflineCacheService {
         unawaited(syncCatalogInBackground(liveHost));
       }
     } else {
+      // Offline ဖြစ်သွားသည်နှင့် Upstream Host ကို ချက်ချင်းရှင်းပစ်မည် (Timeout မစောင့်စေရန်)
+      _activeUpstreamHost = null;
       _isOnline = false;
       if (onlineNotifier.value != false) {
         onlineNotifier.value = false;
@@ -349,6 +353,8 @@ class OfflineCacheService {
       request.response.write(jsonEncode({
         'online': _isOnline,
         'syncing': _isSyncing,
+        'done': _syncDoneCount,
+        'total': _syncTotalCount,
         'host': _activeUpstreamHost ?? '',
       }));
       await request.response.close();
@@ -380,7 +386,7 @@ class OfflineCacheService {
 
   Future<void> _handleCartGetRequest(HttpRequest request) async {
     final uri = request.uri;
-    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+    final host = _isOnline ? _activeUpstreamHost : null;
 
     if (host != null) {
       await _flushOfflineCartToServer(host);
@@ -389,7 +395,7 @@ class OfflineCacheService {
         client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
         final targetUri = Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
         final upReq = await client.getUrl(targetUri);
-        final upResp = await upReq.close().timeout(const Duration(seconds: 4));
+        final upResp = await upReq.close().timeout(const Duration(seconds: 3));
         if (upResp.statusCode == 200) {
           final bodyBytes = await _readAllBytes(upResp);
           request.response.statusCode = 200;
@@ -419,7 +425,7 @@ class OfflineCacheService {
   }
 
   Future<void> _streamWithoutCaching(HttpRequest request) async {
-    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+    final host = _isOnline ? _activeUpstreamHost : await _detectLiveUpstream();
     if (host == null) {
       request.response.statusCode = HttpStatus.serviceUnavailable;
       request.response.headers.contentType = ContentType('text', 'plain', charset: 'utf-8');
@@ -487,7 +493,7 @@ class OfflineCacheService {
       }
     }
 
-    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+    final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
       if (path.startsWith('/api/cart/') && path != '/api/cart/clear') {
         await _flushOfflineCartToServer(host);
@@ -630,6 +636,7 @@ class OfflineCacheService {
     final cachedFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
 
+    // Disk Cache ထဲတွင် ရှိပြီးသားဖြစ်ပါက Online/Offline မရွေး ချက်ချင်း ထုတ်ပေးမည်
     if (await cachedFile.exists() && await cachedFile.length() > 0) {
       String mime = uri.path.endsWith('.png') ? 'image/png' : 'image/jpeg';
       if (await metaFile.exists()) {
@@ -643,7 +650,8 @@ class OfflineCacheService {
       return;
     }
 
-    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+    // Online ဖြစ်မှသာ Upstream Server မှ ဆွဲယူမည် (Offline ဖြစ်လျှင် ချက်ချင်း 404 ပြန်ပေးမည်)
+    final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
       final bytes = await _fetchBytesFromUpstream(host, uri, saveToFile: cachedFile, metaFile: metaFile);
       if (bytes != null && bytes.isNotEmpty) {
@@ -669,12 +677,13 @@ class OfflineCacheService {
     final cacheKey = _hashKey(_normalizeRouteKey(uri));
     final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
 
-    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+    // Online ဖြစ်မှသာ Server မှ အသစ်ဆွဲယူပြီး Cache Update လုပ်မည်
+    final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
       HttpClient? client;
       try {
         client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 3);
+        client.connectionTimeout = const Duration(seconds: 2);
         final targetUri = Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
         final upReq = await client.getUrl(targetUri);
         final cookieHeader = request.headers.value('cookie');
@@ -682,7 +691,7 @@ class OfflineCacheService {
           upReq.headers.set('Cookie', cookieHeader);
         }
 
-        final upResp = await upReq.close().timeout(const Duration(seconds: 6));
+        final upResp = await upReq.close().timeout(const Duration(seconds: 5));
         if (upResp.statusCode == 200) {
           final bodyBytes = await _readAllBytes(upResp);
           final bodyStr = utf8.decode(bodyBytes, allowMalformed: true);
@@ -705,6 +714,7 @@ class OfflineCacheService {
       }
     }
 
+    // Offline ဖြစ်နေပါက Timeout မစောင့်ဘဲ Cache ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
     if (await cacheFile.exists()) {
       try {
         final raw = jsonDecode(await cacheFile.readAsString());
@@ -801,16 +811,19 @@ class OfflineCacheService {
 ''';
   }
 
-  // ==================== 🔄 BACKGROUND DELTA SYNC ENGINE ====================
+  // ==================== 🔄 BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host) async {
     if (_isSyncing) return;
     _isSyncing = true;
+    _syncDoneCount = 0;
+    _syncTotalCount = 0;
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final devId = prefs.getString('device_id') ?? '';
       final userName = await _getSavedUserName();
 
+      // 1. အဓိက စာမျက်နှာများနှင့် Search JSON ကို အရင်ဆွဲသိမ်းခြင်း
       final corePaths = [
         '/',
         '/folder/MOVIES',
@@ -823,11 +836,16 @@ class OfflineCacheService {
         if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
       ];
 
+      final Map<String, String> cachedHtmlMap = {};
       for (final p in corePaths) {
         if (!_isOnline) break;
-        await _prefetchTextPath(host, p, devId);
+        final html = await _prefetchTextPath(host, p, devId);
+        if (html != null) {
+          cachedHtmlMap[p] = html;
+        }
       }
 
+      // 2. Static ပုံများကို Cache သိမ်းခြင်း
       for (final staticPath in ['/static/logo.png', '/static/animation/folder.jpg', '/static/folder.jpg']) {
         if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
@@ -839,46 +857,80 @@ class OfflineCacheService {
         }
       }
 
-      final foldersUri = Uri.parse('http://$host:1000/api/folders/all');
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-      final req = await client.getUrl(foldersUri);
-      final resp = await req.close();
-      if (resp.statusCode != 200) {
-        client.close();
-        return;
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      client.close();
+      // 3. MOVIES, SERIES HTML စာမျက်နှာများနှင့် /api/folders/all မှ Subfolder လမ်းကြောင်းအားလုံး စုစည်းခြင်း
+      final Map<String, Map<String, dynamic>> uniqueFolders = {};
 
-      final List folders = jsonDecode(body);
-      final manifestFile = File('${_cacheRoot!.path}/manifest.json');
-      Map oldManifest = {};
-      if (await manifestFile.exists()) {
-        try {
-          oldManifest = jsonDecode(await manifestFile.readAsString());
-        } catch (_) {}
-      }
-
-      final newManifest = {};
-      final itemsToSync = [];
-
-      for (final rawItem in folders) {
-        if (rawItem is! Map) continue;
-        final rel = (rawItem['relative_path'] ?? '').toString();
-        if (rel.isEmpty) continue;
-        final modTime = (rawItem['modified_time'] ?? 0).toString();
-        final poster = (rawItem['poster'] ?? '').toString();
-
-        newManifest[rel] = {'modified_time': modTime, 'poster': poster};
-
-        final prev = oldManifest[rel];
-        final isChanged = prev == null || prev['modified_time'].toString() != modTime;
-        if (isChanged) {
-          itemsToSync.add(rawItem);
+      for (final catPath in ['/folder/MOVIES', '/folder/SERIES']) {
+        final html = cachedHtmlMap[catPath] ?? '';
+        final cardMatches = RegExp(r'data-rel="([^"]+)"[^>]*data-mod="([^"]*)"').allMatches(html);
+        for (final m in cardMatches) {
+          final rel = (m.group(1) ?? '').replaceAll('\\', '/').trim();
+          final mod = (m.group(2) ?? '0').trim();
+          if (rel.isNotEmpty) {
+            uniqueFolders[rel] = {
+              'relative_path': rel,
+              'modified_time': mod,
+              'poster': '$rel/folder.jpg',
+            };
+          }
         }
       }
 
-      const int batchSize = 3;
+      try {
+        final foldersUri = Uri.parse('http://$host:1000/api/folders/all');
+        final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+        final req = await client.getUrl(foldersUri);
+        final resp = await req.close().timeout(const Duration(seconds: 6));
+        if (resp.statusCode == 200) {
+          final body = await resp.transform(utf8.decoder).join();
+          final List folders = jsonDecode(body);
+          for (final rawItem in folders) {
+            if (rawItem is! Map) continue;
+            final rel = (rawItem['relative_path'] ?? '').toString().replaceAll('\\', '/').trim();
+            if (rel.isEmpty) continue;
+            final modTime = (rawItem['modified_time'] ?? 0).toString();
+            final poster = (rawItem['poster'] ?? '$rel/folder.jpg').toString();
+            uniqueFolders[rel] = {
+              'relative_path': rel,
+              'modified_time': modTime,
+              'poster': poster,
+            };
+          }
+        }
+        client.close();
+      } catch (_) {}
+
+      final manifestFile = File('${_cacheRoot!.path}/manifest.json');
+      Map<String, dynamic> manifest = {};
+      if (await manifestFile.exists()) {
+        try {
+          manifest = Map<String, dynamic>.from(jsonDecode(await manifestFile.readAsString()));
+        } catch (_) {}
+      }
+
+      final List> itemsToSync = [];
+      for (final entry in uniqueFolders.entries) {
+        final rel = entry.key;
+        final item = entry.value;
+        final modTime = item['modified_time'].toString();
+
+        final cleanRel = rel.replaceAll('\\', '/');
+        final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
+        final pageKey = _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
+        final pageExists = await File('${_pagesDir!.path}/$pageKey.json').exists();
+
+        final prev = manifest[rel];
+        final isChanged = prev == null || prev['modified_time'].toString() != modTime || !pageExists;
+        if (isChanged) {
+          itemsToSync.add(item);
+        }
+      }
+
+      _syncTotalCount = itemsToSync.length;
+      _syncDoneCount = 0;
+
+      // 4. တစ်သုတ်လျှင် ၅ ကားနှုန်းဖြင့် အမြန်ဆွဲသိမ်းပြီး ၁၀ ကားတိုင်း Manifest ကို သိမ်းဆည်းခြင်း
+      const int batchSize = 5;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
         if (!_isOnline) break;
         final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
@@ -904,8 +956,10 @@ class OfflineCacheService {
           final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
           final detailHtml = await _prefetchTextPath(host, '/folder/$encodedRel', devId);
 
-          // HTML ထဲပါရှိသော Thumbnail ပုံများ (/api/thumbnail) ကိုပါ တစ်ခါတည်း Cache သိမ်းပေးခြင်း
           if (detailHtml != null && detailHtml.isNotEmpty) {
+            manifest[rel] = {'modified_time': mod.toString(), 'poster': poster};
+
+            // Folder Detail HTML ထဲရှိ Thumbnail ပုံများ (/api/thumbnail) ကိုပါ သိမ်းခြင်း
             final thumbMatches = RegExp(r'/api/thumbnail\?path=([^"&\s]+)').allMatches(detailHtml);
             for (final m in thumbMatches) {
               final rawThumbParam = m.group(1) ?? '';
@@ -919,12 +973,18 @@ class OfflineCacheService {
               }
             }
           }
+          _syncDoneCount++;
         }));
 
-        await Future.delayed(const Duration(milliseconds: 80));
+        if (i % 10 == 0) {
+          try {
+            await manifestFile.writeAsString(jsonEncode(manifest));
+          } catch (_) {}
+        }
+        await Future.delayed(const Duration(milliseconds: 40));
       }
 
-      await manifestFile.writeAsString(jsonEncode(newManifest));
+      await manifestFile.writeAsString(jsonEncode(manifest));
       await _enforceCacheSizeLimit();
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
