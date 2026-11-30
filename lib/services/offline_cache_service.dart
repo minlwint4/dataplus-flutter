@@ -17,6 +17,8 @@ class OfflineCacheService {
     '192.168.1.50',
   ];
 
+  static const String _userNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
+
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
 
   HttpServer? _server;
@@ -99,6 +101,131 @@ class OfflineCacheService {
     return builder.takeBytes();
   }
 
+  // ==================== 👤 PERSISTENT USER HELPERS ====================
+  bool _isInvalidUserName(String? name) {
+    if (name == null) return true;
+    final u = name.trim().toUpperCase();
+    return u.isEmpty || u == 'GUEST' || u == 'CUSTOMER' || u == 'UNKNOWN' || u == 'NULL' || u == 'UNDEFINED';
+  }
+
+  Future<String> _getSavedUserName() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pName = prefs.getString('customer_name')?.trim() ?? '';
+      if (!_isInvalidUserName(pName)) {
+        return pName;
+      }
+    } catch (_) {}
+
+    try {
+      final f = File(_userNameFilePath);
+      if (await f.exists()) {
+        final fName = (await f.readAsString()).trim();
+        if (!_isInvalidUserName(fName)) {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setString('customer_name', fName);
+          } catch (_) {}
+          return fName;
+        }
+      }
+    } catch (_) {}
+
+    return '';
+  }
+
+  Future<void> _saveUserName(String rawName) async {
+    final clean = rawName.trim();
+    if (_isInvalidUserName(clean)) return;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('customer_name', clean);
+    } catch (_) {}
+
+    try {
+      final dir = Directory('/storage/emulated/0/Download/DataPlus');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      await File(_userNameFilePath).writeAsString(clean);
+    } catch (_) {}
+  }
+
+  // ==================== 🛒 OFFLINE CART ENGINE ====================
+  File get _offlineCartFile => File('${_cacheRoot!.path}/offline_cart.json');
+
+  Future<List<String>> _readOfflineCart() async {
+    try {
+      if (await _offlineCartFile.exists()) {
+        final raw = jsonDecode(await _offlineCartFile.readAsString());
+        if (raw is List) {
+          return raw.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+        }
+      }
+    } catch (_) {}
+    return <String>[];
+  }
+
+  Future<void> _writeOfflineCart(List<String> items) async {
+    try {
+      await _offlineCartFile.writeAsString(jsonEncode(items));
+    } catch (_) {}
+  }
+
+  Map<String, dynamic> _buildCartSummary(List<String> items) {
+    int mc = 0;
+    int sc = 0;
+    for (final p in items) {
+      if (p.toUpperCase().contains('SERIES')) {
+        sc++;
+      } else {
+        mc++;
+      }
+    }
+    final int mPrice = (mc ~/ 4) * 1000 + (mc % 4) * 300;
+    final int sPrice = (sc >= 40) ? (sc * 100) : ((sc ~/ 10) * 1200 + (sc % 10) * 150);
+    final int totalPrice = mPrice + sPrice;
+    final int approxMb = mc * 1500 + sc * 450;
+    final double approxGb = approxMb / 1024.0;
+    final String sizeStr = approxGb >= 1.0 ? '${approxGb.toStringAsFixed(2)} GB' : '$approxMb MB';
+
+    return {
+      'count': items.length,
+      'movies_count': mc,
+      'series_count': sc,
+      'total_price': totalPrice,
+      'size_str': sizeStr,
+      'total_mb': approxMb,
+      'total_gb': double.parse(approxGb.toStringAsFixed(2)),
+      'offline': true,
+    };
+  }
+
+  Future<void> _flushOfflineCartToServer(String host) async {
+    try {
+      final items = await _readOfflineCart();
+      if (items.isEmpty) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final devId = prefs.getString('device_id') ?? '';
+      final uri = Uri.parse('http://$host:1000/api/cart/add_batch${devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : ''}');
+
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.add(utf8.encode(jsonEncode({'paths': items})));
+      final resp = await req.close().timeout(const Duration(seconds: 5));
+      await resp.drain();
+      client.close();
+
+      if (resp.statusCode == 200) {
+        await _writeOfflineCart(<String>[]);
+      }
+    } catch (_) {}
+  }
+
+  // ==================== 📡 CONNECTIVITY & UPSTREAM ====================
   Future<String?> _detectLiveUpstream() async {
     if (_activeUpstreamHost != null) {
       if (await _pingHost(_activeUpstreamHost!)) {
@@ -138,6 +265,7 @@ class OfflineCacheService {
     if (liveHost != null) {
       _activeUpstreamHost = liveHost;
       _isOnline = true;
+      await _flushOfflineCartToServer(liveHost);
       if (onlineNotifier.value != true) {
         onlineNotifier.value = true;
       }
@@ -208,12 +336,59 @@ class OfflineCacheService {
       return;
     }
 
+    // Offline ဖြစ်နေချိန် Cart API များကို ဖုန်းထဲရှိ Offline Cart မှ တိုက်ရိုက်ထုတ်ပေးမည်
+    if (path == '/api/cart/get' || path == '/api/cart/count') {
+      await _handleCartGetRequest(request);
+      return;
+    }
+
     if (_isImageAsset(path)) {
       await _handleCachedBinary(request);
       return;
     }
 
     await _handleCachedTextOrHtml(request);
+  }
+
+  Future<void> _handleCartGetRequest(HttpRequest request) async {
+    final uri = request.uri;
+    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+
+    if (host != null) {
+      await _flushOfflineCartToServer(host);
+      HttpClient? client;
+      try {
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+        final targetUri = Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
+        final upReq = await client.getUrl(targetUri);
+        final upResp = await upReq.close().timeout(const Duration(seconds: 4));
+        if (upResp.statusCode == 200) {
+          final bodyBytes = await _readAllBytes(upResp);
+          request.response.statusCode = 200;
+          request.response.headers.contentType = ContentType.json;
+          request.response.add(bodyBytes);
+          await request.response.close();
+          client.close();
+          return;
+        }
+        client.close();
+      } catch (_) {
+        try {
+          client?.close();
+        } catch (_) {}
+      }
+    }
+
+    // Offline ဖြစ်နေပါက ဖုန်းထဲတွင် မှတ်ထားသော Cart စာရင်းကို ပြန်ပေးမည်
+    final items = await _readOfflineCart();
+    request.response.statusCode = 200;
+    request.response.headers.contentType = ContentType.json;
+    if (uri.path == '/api/cart/get') {
+      request.response.write(jsonEncode(items));
+    } else {
+      request.response.write(jsonEncode(_buildCartSummary(items)));
+    }
+    await request.response.close();
   }
 
   Future<void> _streamWithoutCaching(HttpRequest request) async {
@@ -264,10 +439,33 @@ class OfflineCacheService {
   }
 
   Future<void> _handleMutationRequest(HttpRequest request) async {
+    final path = request.uri.path;
     final bodyBytes = await _readAllBytes(request);
-    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
+    final bodyText = utf8.decode(bodyBytes, allowMalformed: true);
 
+    Map<String, dynamic> payload = {};
+    if (bodyText.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(bodyText);
+        if (decoded is Map<String, dynamic>) {
+          payload = decoded;
+        }
+      } catch (_) {}
+    }
+
+    // User Name ပါလာပါက ဖုန်းထဲတွင် အမြဲတမ်း သိမ်းဆည်းထားမည်
+    if (path == '/api/user/sync_device' || path == '/api/user/identify' || path == '/api/user/update_name') {
+      final incomingName = (payload['name'] ?? '').toString().trim();
+      if (!_isInvalidUserName(incomingName)) {
+        await _saveUserName(incomingName);
+      }
+    }
+
+    final host = _activeUpstreamHost ?? await _detectLiveUpstream();
     if (host != null) {
+      if (path.startsWith('/api/cart/') && path != '/api/cart/clear') {
+        await _flushOfflineCartToServer(host);
+      }
       HttpClient? client;
       try {
         client = HttpClient();
@@ -280,6 +478,21 @@ class OfflineCacheService {
 
         final upResp = await upReq.close();
         final respBytes = await _readAllBytes(upResp);
+        final respText = utf8.decode(respBytes, allowMalformed: true);
+
+        if (path == '/api/user/sync_device' || path == '/api/user/identify' || path == '/api/user/update_name') {
+          try {
+            final d = jsonDecode(respText);
+            if (d is Map && d['name'] != null) {
+              await _saveUserName(d['name'].toString());
+            }
+          } catch (_) {}
+        }
+
+        if (path == '/api/cart/clear') {
+          await _writeOfflineCart(<String>[]);
+        }
+
         request.response.statusCode = upResp.statusCode;
         if (upResp.headers.contentType != null) {
           request.response.headers.contentType = upResp.headers.contentType;
@@ -295,8 +508,90 @@ class OfflineCacheService {
       }
     }
 
+    // ==================== OFFLINE MUTATION HANDLERS ====================
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.contentType = ContentType.json;
+
+    // 1. Offline User Sync / Identify (သိမ်းထားပြီးသား User အတိုင်း တိုက်ရိုက် Login ဝင်ပေးခြင်း)
+    if (path == '/api/user/sync_device') {
+      final savedName = await _getSavedUserName();
+      request.response.write(jsonEncode({
+        'success': true,
+        'offline': true,
+        'name': savedName,
+        'is_new': savedName.isEmpty,
+      }));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/api/user/identify' || path == '/api/user/update_name') {
+      final savedName = await _getSavedUserName();
+      request.response.write(jsonEncode({
+        'success': true,
+        'offline': true,
+        'name': savedName,
+      }));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/api/user/check_name') {
+      request.response.write(jsonEncode({
+        'exists': false,
+        'offline': true,
+      }));
+      await request.response.close();
+      return;
+    }
+
+    // 2. Offline Cart Add / Add Batch / Remove / Clear
+    if (path == '/api/cart/add') {
+      final p = (payload['path'] ?? '').toString().trim();
+      final items = await _readOfflineCart();
+      if (p.isNotEmpty && !items.contains(p)) {
+        items.add(p);
+        await _writeOfflineCart(items);
+      }
+      request.response.write(jsonEncode(_buildCartSummary(items)));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/api/cart/add_batch') {
+      final rawPaths = payload['paths'];
+      final items = await _readOfflineCart();
+      if (rawPaths is List) {
+        for (final rp in rawPaths) {
+          final p = rp.toString().trim();
+          if (p.isNotEmpty && !items.contains(p)) {
+            items.add(p);
+          }
+        }
+        await _writeOfflineCart(items);
+      }
+      request.response.write(jsonEncode(_buildCartSummary(items)));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/api/cart/remove') {
+      final p = (payload['path'] ?? '').toString().trim();
+      final items = await _readOfflineCart();
+      items.removeWhere((x) => x == p);
+      await _writeOfflineCart(items);
+      request.response.write(jsonEncode(_buildCartSummary(items)));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/api/cart/clear') {
+      await _writeOfflineCart(<String>[]);
+      request.response.write(jsonEncode({'status': 'ok', 'offline': true}));
+      await request.response.close();
+      return;
+    }
+
     request.response.write(jsonEncode({
       'success': true,
       'status': 'offline_queued',
@@ -408,10 +703,26 @@ class OfflineCacheService {
       } catch (_) {}
     }
 
+    // Offline ဖြစ်ပြီး Cache မရှိသေးသော API များအတွက် ဘေးကင်းသော JSON ပြန်ပေးခြင်း
     if (uri.path.startsWith('/api/')) {
       request.response.statusCode = 200;
       request.response.headers.contentType = ContentType.json;
-      request.response.write(jsonEncode({'offline': true, 'items': [], 'orders': []}));
+      if (uri.path == '/api/user/copied_movies') {
+        request.response.write(jsonEncode({'paths': [], 'names': [], 'folders': []}));
+      } else if (uri.path == '/api/user/history') {
+        final savedName = await _getSavedUserName();
+        request.response.write(jsonEncode({
+          'name': savedName.isEmpty ? 'Customer' : savedName,
+          'orders': [],
+          'stats': {'total_orders': 0, 'total_movies': 0, 'total_series': 0, 'total_spent': 0},
+        }));
+      } else if (uri.path == '/api/user/ongoing_updates') {
+        request.response.write(jsonEncode({'has_updates': false, 'updates': []}));
+      } else if (uri.path == '/api/user/notifications') {
+        request.response.write(jsonEncode({'has_notification': false}));
+      } else {
+        request.response.write(jsonEncode({'offline': true, 'items': [], 'orders': []}));
+      }
       await request.response.close();
       return;
     }
@@ -479,7 +790,7 @@ class OfflineCacheService {
     try {
       final prefs = await SharedPreferences.getInstance();
       final devId = prefs.getString('device_id') ?? '';
-      final userName = prefs.getString('customer_name') ?? '';
+      final userName = await _getSavedUserName();
 
       final corePaths = [
         '/',
@@ -498,7 +809,6 @@ class OfflineCacheService {
         await _prefetchTextPath(host, p, devId);
       }
 
-      // အဓိက Static ပုံများကို Cache သိမ်းခြင်း
       for (final staticPath in ['/static/logo.png', '/static/animation/folder.jpg', '/static/folder.jpg']) {
         if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
