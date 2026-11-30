@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'screens/web_portal_screen.dart';
 import 'screens/downloader_screen.dart';
+import 'services/offline_cache_service.dart';
 
 const String kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
 
@@ -19,6 +20,7 @@ void main() async {
       await Permission.manageExternalStorage.request();
     }
   }
+  await OfflineCacheService.instance.init();
   runApp(const DataPlusApp());
 }
 
@@ -265,19 +267,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     });
   }
 
-  // 🌟 Downloader Finish ထဲ မပေါ်မည့် ဘေးကင်းသော DataPlus ဖိုဒါထဲသို့ Device ID ပြောင်းရွှေ့သိမ်းဆည်းခြင်း
   Future<String> _getPersistentDeviceId(SharedPreferences prefs) async {
     String? deviceId = prefs.getString('device_id');
 
-    // 📁 ဘေးကင်းသော ဖိုဒါ (Downloader က မစစ်ဆေးသော နေရာ)
     final safeDir = Directory('/storage/emulated/0/Download/DataPlus');
     final safeFile = File('${safeDir.path}/device_id.txt');
-
-    // ❌ Downloader Finish ထဲ ပေါ်နေစေသော ဖိုင်ဟောင်း
     final oldFile = File('/storage/emulated/0/Download/.Dataplus/.device_id');
 
     try {
-      // ၁။ ဖိုင်ဟောင်း ရှိနေပါက မူလ ID မပျောက်စေရန် အရင်ဆွဲယူပြီး ဖိုင်ဟောင်းကို ဖျက်ထုတ်ပစ်မည်
       if (await oldFile.exists()) {
         final oldContent = (await oldFile.readAsString()).trim();
         if (oldContent.isNotEmpty && (deviceId == null || deviceId.isEmpty)) {
@@ -286,7 +283,6 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         try { await oldFile.delete(); } catch (_) {}
       }
 
-      // ၂။ ဘေးကင်းသော ဖိုဒါထဲမှ ID ကို စစ်ဆေးရယူခြင်း
       if (deviceId == null || deviceId.isEmpty) {
         if (await safeFile.exists()) {
           final content = (await safeFile.readAsString()).trim();
@@ -297,13 +293,11 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       }
     } catch (_) {}
 
-    // ၃။ ID မရှိသေးပါက အသစ် ထုတ်ယူခြင်း
     if (deviceId == null || deviceId.isEmpty) {
       final rand = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
       deviceId = 'dp_${rand}_${DateTime.now().millisecond}';
     }
 
-    // ၄။ SharedPreferences နှင့် DataPlus/device_id.txt ထဲတွင် အမြဲတမ်း သိမ်းထားမည်
     await prefs.setString('device_id', deviceId);
     try {
       if (!await safeDir.exists()) {
@@ -315,7 +309,6 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     return deviceId;
   }
 
-  // 🌟 Server နှင့် Device ID / Customer Name Sync ပြုလုပ်ခြင်း
   Future<void> _syncPersistentUser() async {
     try {
       final prefs = await SharedPreferences.getInstance();
