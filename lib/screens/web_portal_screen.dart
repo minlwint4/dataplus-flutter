@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../services/download_engine.dart';
+import '../services/offline_cache_service.dart';
 import 'downloader_screen.dart';
 
 class WebPortalScreen extends StatefulWidget {
@@ -28,8 +29,8 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   static const List<String> _servers = [
     'http://10.10.10.10:1000',
     'http://192.168.1.50:1000',
+    'http://127.0.0.1:1000',
   ];
-  String _activeBaseUrl = 'http://10.10.10.10:1000';
 
   static const String _userNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
   static const String _deviceIdFilePath = '/storage/emulated/0/Download/DataPlus/device_id.txt';
@@ -39,49 +40,75 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   void initState() {
     super.initState();
     _initController();
-    _connectToFastestServer();
+    OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
+    _loadPortal();
   }
 
-  Future<void> _connectToFastestServer() async {
+  @override
+  void dispose() {
+    OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
+    super.dispose();
+  }
+
+  String _getRealServerUrl() {
+    final host = OfflineCacheService.instance.activeUpstreamHost;
+    if (host != null && host.isNotEmpty) {
+      return 'http://$host:1000';
+    }
+    return 'http://10.10.10.10:1000';
+  }
+
+  Future<void> _loadPortal() async {
     setState(() {
       _isLoading = true;
       _isConnectionError = false;
     });
 
-    final completer = Completer<String>();
-    final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
-    int failedCount = 0;
+    await OfflineCacheService.instance.init();
+    _controller.loadRequest(Uri.parse('${OfflineCacheService.instance.localBaseUrl}/'));
+  }
 
-    for (final host in _servers) {
-      () async {
-        try {
-          final req = await client.getUrl(Uri.parse('$host/api/cart/count'));
-          final resp = await req.close();
-          if (resp.statusCode == HttpStatus.ok && !completer.isCompleted) {
-            completer.complete(host);
-          } else {
-            failedCount++;
+  void _onConnectivityChanged() {
+    if (!mounted) return;
+    final isOnline = OfflineCacheService.instance.isOnline;
+
+    if (isOnline) {
+      // Online ပြန်ဖြစ်သည်နှင့် Offline စာတန်းကို ဖျောက်ပြီး Cart ကို Server နှင့် Sync လုပ်မည်
+      _controller.runJavaScript('''
+        (function() {
+          var pill = document.getElementById('dpOfflinePill');
+          if (pill) pill.remove();
+          if (document.body && document.body.innerText.indexOf('ဤစာမျက်နှာကို ဖုန်းထဲတွင် Cache မသိမ်းရသေးပါ') !== -1) {
+            window.location.href = '/';
+            return;
           }
-        } catch (_) {
-          failedCount++;
-        }
-        if (failedCount >= _servers.length && !completer.isCompleted) {
-          completer.complete(_servers.first);
-        }
-      }();
+          try {
+            var localCart = JSON.parse(localStorage.getItem('dp_cart') || '[]');
+            var devId = localStorage.getItem('dp_device_id') || '';
+            if (localCart.length > 0) {
+              fetch('/api/cart/add_batch?device_id=' + encodeURIComponent(devId), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ paths: localCart })
+              }).catch(function(){});
+            }
+          } catch(e) {}
+        })();
+      ''').catchError((_) {});
+    } else {
+      // Offline ဖြစ်သွားပါက အပေါ်ညာဘက်ထောင့်တွင် Offline (Cached) စာတန်း ပြပေးမည်
+      _controller.runJavaScript('''
+        (function() {
+          if (!document.getElementById('dpOfflinePill') && document.body) {
+            var d = document.createElement('div');
+            d.id = 'dpOfflinePill';
+            d.style.cssText = 'position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;';
+            d.innerText = '📴 Offline (Cached)';
+            document.body.appendChild(d);
+          }
+        })();
+      ''').catchError((_) {});
     }
-
-    Future.delayed(const Duration(milliseconds: 1500), () {
-      if (!completer.isCompleted) {
-        completer.complete(_servers.first);
-      }
-    });
-
-    final selectedHost = await completer.future;
-    client.close();
-
-    _activeBaseUrl = selectedHost;
-    _controller.loadRequest(Uri.parse('$_activeBaseUrl/'));
   }
 
   Future<String> _getPersistentDeviceId() async {
@@ -201,20 +228,17 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
               setState(() => _isLoading = false);
             }
 
-            final currentUri = Uri.tryParse(url);
-            if (currentUri != null && currentUri.host.isNotEmpty) {
-              _activeBaseUrl = '${currentUri.scheme}://${currentUri.host}:${currentUri.port}';
-            }
-
             await _sendStorageToWeb();
 
             final deviceId = await _getPersistentDeviceId();
             final savedName = await _getSavedUserName() ?? '';
+            final isOfflineNow = !OfflineCacheService.instance.isOnline;
 
             await _controller.runJavaScript('''
               (function() {
                 var devId = '$deviceId';
                 var sName = '$savedName';
+                var isOffline = $isOfflineNow;
 
                 if (devId && devId !== '') {
                   window.DP_DEVICE_ID = devId;
@@ -231,6 +255,26 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                     localStorage.setItem('customer_name', sName);
                   }
                 }
+
+                if (isOffline && !document.getElementById('dpOfflinePill') && document.body) {
+                  var pill = document.createElement('div');
+                  pill.id = 'dpOfflinePill';
+                  pill.style.cssText = 'position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;';
+                  pill.innerText = '📴 Offline (Cached)';
+                  document.body.appendChild(pill);
+                }
+
+                // Offline ဖြစ်နေချိန် trailer.mp4 ဖွင့်ကြည့်ပါက အသိပေးစာ ပြပေးခြင်း
+                document.addEventListener('error', function(e) {
+                  var el = e.target;
+                  if (el && el.tagName === 'VIDEO' && isOffline) {
+                    var msg = document.createElement('div');
+                    msg.style.cssText = 'position:fixed;bottom:75px;left:50%;transform:translateX(-50%);background:#7c2d12;border:1px solid #fb923c;color:#fff;padding:10px 18px;border-radius:24px;font-size:12px;font-weight:bold;z-index:999999;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.8);';
+                    msg.innerText = '📡 ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Trailer ကြည့်ရှုနိုင်ပါမည်';
+                    document.body.appendChild(msg);
+                    setTimeout(function() { if (msg.parentElement) msg.remove(); }, 3000);
+                  }
+                }, true);
 
                 var origSetItem = localStorage.setItem;
                 localStorage.setItem = function(key, val) {
@@ -299,7 +343,6 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
         ),
       );
 
-    // 🌟 Web ထဲမှ <input type="file"> (Browse) နှိပ်ပါက Native MethodChannel မှတစ်ဆင့် ဖုန်း Gallery တန်းဖွင့်ပေးခြင်း
     if (_controller.platform is AndroidWebViewController) {
       final androidController = _controller.platform as AndroidWebViewController;
       androidController.setOnShowFileSelector((FileSelectorParams params) async {
@@ -318,6 +361,23 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   Future<void> _processIncomingDownloadLinks(String payload) async {
     if (payload.trim().isEmpty) return;
 
+    await OfflineCacheService.instance.checkConnectivityAndSync(forceSync: false);
+    if (!OfflineCacheService.instance.isOnline) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📡 Offline ဖြစ်နေပါသည် — ဆိုင် Wi-Fi ချိတ်ဆက်ပြီးမှ ဒေါင်းလုဒ်ဆွဲနိုင်ပါမည်'),
+            backgroundColor: Color(0xFFB45309),
+          ),
+        );
+      }
+      return;
+    }
+
+    final realBaseUrl = _getRealServerUrl();
+    final proxyBaseUrl = OfflineCacheService.instance.localBaseUrl;
+
     List<String> rawUrls = [];
     try {
       final decoded = jsonDecode(payload);
@@ -335,11 +395,13 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     List<String> finalUrls = rawUrls.map((u) {
       String link = u;
       if (!link.startsWith('http')) {
-        link = link.startsWith('/') ? '$_activeBaseUrl$link' : '$_activeBaseUrl/$link';
+        link = link.startsWith('/') ? '$realBaseUrl$link' : '$realBaseUrl/$link';
+      } else if (link.startsWith(proxyBaseUrl)) {
+        link = link.replaceFirst(proxyBaseUrl, realBaseUrl);
       } else {
         for (final server in _servers) {
           if (link.startsWith(server)) {
-            link = link.replaceFirst(server, _activeBaseUrl);
+            link = link.replaceFirst(server, realBaseUrl);
             break;
           }
         }
@@ -416,7 +478,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
         if (detectedCode.isNotEmpty) {
           try {
             final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1500);
-            final req = await client.getUrl(Uri.parse('$_activeBaseUrl/api/download/code_info/$detectedCode'));
+            final req = await client.getUrl(Uri.parse('$realBaseUrl/api/download/code_info/$detectedCode'));
             final resp = await req.close();
             if (resp.statusCode == HttpStatus.ok) {
               final body = await resp.transform(utf8.decoder).join();
@@ -440,7 +502,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           customerName: custName,
           movieCount: mc,
           seriesCount: sc,
-          serverUrl: _activeBaseUrl,
+          serverUrl: realBaseUrl,
         );
       }
 
@@ -568,20 +630,14 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                         const Icon(Icons.wifi_off_rounded, size: 48, color: Colors.orangeAccent),
                         const SizedBox(height: 12),
                         const Text(
-                          'ဆာဗာသို့ ချိတ်ဆက်မရပါ',
+                          'Local Cache Engine ပြန်လည်စတင်နေပါသည်',
                           style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          '10.10.10.10 သို့မဟုတ် 192.168.1.50 ဆာဗာ Wi-Fi သို့ ချိတ်ဆက်ထားပါသလား စစ်ဆေးပါ',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
                         ),
                         const SizedBox(height: 16),
                         ElevatedButton.icon(
-                          onPressed: _connectToFastestServer,
+                          onPressed: _loadPortal,
                           icon: const Icon(Icons.refresh, color: Colors.black),
-                          label: const Text('ပြန်လည်ချိတ်ဆက်မည်', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
+                          label: const Text('ပြန်လည်ဖွင့်မည်', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
                           style: ElevatedButton.styleFrom(
                             backgroundColor: const Color(0xFF00E676),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
