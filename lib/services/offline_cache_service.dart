@@ -17,6 +17,8 @@ class OfflineCacheService {
     '192.168.1.50',
   ];
 
+  final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
+
   HttpServer? _server;
   Directory? _cacheRoot;
   Directory? _pagesDir;
@@ -76,9 +78,8 @@ class OfflineCacheService {
   }
 
   String _hashKey(String input) {
-    // 128-bit dual FNV-1a hash (Package အပိုမလိုဘဲ Collision ကင်းစေရန်)
-    int h1 = 0xcbf29ce484222325;
-    int h2 = 0x84222325cbf29ce4;
+    int h1 = 0x4bf29ce484222325;
+    int h2 = 0x24222325cbf29ce4;
     final bytes = utf8.encode(input);
     for (int i = 0; i < bytes.length; i++) {
       final b = bytes[i];
@@ -90,8 +91,15 @@ class OfflineCacheService {
     return '${h1.toRadixString(16).padLeft(16, '0')}${h2.toRadixString(16).padLeft(16, '0')}';
   }
 
+  Future<Uint8List> _readAllBytes(Stream<List<int>> stream) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
   Future<String?> _detectLiveUpstream() async {
-    // လက်ရှိချိတ်ထားပြီးသား Host ကို အရင်စစ်ဆေးမည်
     if (_activeUpstreamHost != null) {
       if (await _pingHost(_activeUpstreamHost!)) {
         return _activeUpstreamHost;
@@ -130,12 +138,17 @@ class OfflineCacheService {
     if (liveHost != null) {
       _activeUpstreamHost = liveHost;
       _isOnline = true;
-      // Offline မှ Online ပြန်ဖြစ်ချိန် သို့မဟုတ် စဖွင့်ချိန်တွင် Auto-Update စတင်မည်
+      if (onlineNotifier.value != true) {
+        onlineNotifier.value = true;
+      }
       if (!wasOnline || forceSync) {
         unawaited(syncCatalogInBackground(liveHost));
       }
     } else {
       _isOnline = false;
+      if (onlineNotifier.value != false) {
+        onlineNotifier.value = false;
+      }
     }
   }
 
@@ -173,7 +186,6 @@ class OfflineCacheService {
     final uri = request.uri;
     final path = uri.path;
 
-    // 1. Status Check Endpoint for UI
     if (path == '/__cache_status') {
       request.response.headers.contentType = ContentType.json;
       request.response.write(jsonEncode({
@@ -185,25 +197,22 @@ class OfflineCacheService {
       return;
     }
 
-    // 2. trailer.mp4 နှင့် ဇာတ်ကားဖိုင်အကြီးများကို Cache လုံးဝ မသိမ်းဘဲ တိုက်ရိုက် Stream လုပ်မည်
+    // trailer.mp4 နှင့် ဇာတ်ကားဖိုင်အကြီးများကို Cache လုံးဝ မသိမ်းဘဲ တိုက်ရိုက် Stream လုပ်မည်
     if (_isNeverCachedMedia(path)) {
       await _streamWithoutCaching(request);
       return;
     }
 
-    // 3. POST / PUT / DELETE Requests (Online ဖြစ်လျှင် Server ပို့မည်၊ Offline ဖြစ်လျှင် Cart/Sync အတွက် အဆင်ပြေအောင် ဖြေပေးမည်)
     if (request.method != 'GET' && request.method != 'HEAD') {
       await _handleMutationRequest(request);
       return;
     }
 
-    // 4. Posters / Thumbnails / Static Images -> Disk Cache ရှိလျှင် ချက်ချင်းထုတ်ပေးမည်
     if (_isImageAsset(path)) {
       await _handleCachedBinary(request);
       return;
     }
 
-    // 5. HTML Pages & JSON APIs -> Online ဖြစ်လျှင် Fresh ဆွဲပြီး သိမ်းမည်၊ Offline ဖြစ်လျှင် Cache မှ ထုတ်ပေးမည်
     await _handleCachedTextOrHtml(request);
   }
 
@@ -255,7 +264,7 @@ class OfflineCacheService {
   }
 
   Future<void> _handleMutationRequest(HttpRequest request) async {
-    final bodyBytes = await consolidateHttpClientResponseBytes(request);
+    final bodyBytes = await _readAllBytes(request);
     final host = _activeUpstreamHost ?? await _detectLiveUpstream();
 
     if (host != null) {
@@ -270,7 +279,7 @@ class OfflineCacheService {
         upReq.add(bodyBytes);
 
         final upResp = await upReq.close();
-        final respBytes = await consolidateHttpClientResponseBytes(upResp);
+        final respBytes = await _readAllBytes(upResp);
         request.response.statusCode = upResp.statusCode;
         if (upResp.headers.contentType != null) {
           request.response.headers.contentType = upResp.headers.contentType;
@@ -286,7 +295,6 @@ class OfflineCacheService {
       }
     }
 
-    // Offline ဖြစ်နေချိန် Cart / Identify / Sync API များ မပျက်စီးစေရန် Fallback Response ပြန်ပေးခြင်း
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.contentType = ContentType.json;
     request.response.write(jsonEncode({
@@ -340,7 +348,6 @@ class OfflineCacheService {
 
   Future<void> _handleCachedTextOrHtml(HttpRequest request) async {
     final uri = request.uri;
-    // device_id query မပါဘဲ Path အဓိကဖြင့် Cache Key ဖန်တီးခြင်း
     final cleanQuery = Map<String, String>.from(uri.queryParameters)..remove('device_id');
     final sortedKeys = cleanQuery.keys.toList()..sort();
     final normQuery = sortedKeys.map((k) => '$k=${cleanQuery[k]}').join('&');
@@ -362,11 +369,10 @@ class OfflineCacheService {
 
         final upResp = await upReq.close().timeout(const Duration(seconds: 6));
         if (upResp.statusCode == 200) {
-          final bodyBytes = await consolidateHttpClientResponseBytes(upResp);
+          final bodyBytes = await _readAllBytes(upResp);
           final bodyStr = utf8.decode(bodyBytes, allowMalformed: true);
           final contentType = upResp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
 
-          // စာမျက်နှာနှင့် JSON များကို ဖုန်းထဲ သိမ်းဆည်းခြင်း
           unawaited(_savePageCache(cacheFile, contentType, bodyStr));
 
           request.response.statusCode = 200;
@@ -384,7 +390,6 @@ class OfflineCacheService {
       }
     }
 
-    // Offline ဖြစ်နေပါက Cache ထဲမှ ဖတ်ပြီး ပြသပေးမည်
     if (await cacheFile.exists()) {
       try {
         final raw = jsonDecode(await cacheFile.readAsString());
@@ -403,7 +408,6 @@ class OfflineCacheService {
       } catch (_) {}
     }
 
-    // Offline ဖြစ်ပြီး တစ်ခါမှ မဝင်ဖူးသေးသော စာမျက်နှာဖြစ်ပါက
     if (uri.path.startsWith('/api/')) {
       request.response.statusCode = 200;
       request.response.headers.contentType = ContentType.json;
@@ -477,7 +481,6 @@ class OfflineCacheService {
       final devId = prefs.getString('device_id') ?? '';
       final userName = prefs.getString('customer_name') ?? '';
 
-      // 1. အဓိက စာမျက်နှာများကို Cache Update လုပ်ခြင်း
       final corePaths = [
         '/',
         '/folder/MOVIES',
@@ -495,7 +498,18 @@ class OfflineCacheService {
         await _prefetchTextPath(host, p, devId);
       }
 
-      // 2. Folder စာရင်းအားလုံးကို စစ်ဆေးပြီး အသစ်တိုးလာသည့် ပိုစတာနှင့် အသေးစိတ်စာမျက်နှာများကိုသာ Delta Sync လုပ်ခြင်း
+      // အဓိက Static ပုံများကို Cache သိမ်းခြင်း
+      for (final staticPath in ['/static/logo.png', '/static/animation/folder.jpg', '/static/folder.jpg']) {
+        if (!_isOnline) break;
+        final sUri = Uri.parse('http://$host:1000$staticPath');
+        final key = _hashKey('$staticPath?');
+        final binFile = File('${_postersDir!.path}/$key.bin');
+        final metaFile = File('${_postersDir!.path}/$key.meta');
+        if (!await binFile.exists()) {
+          await _fetchBytesFromUpstream(host, sUri, saveToFile: binFile, metaFile: metaFile);
+        }
+      }
+
       final foldersUri = Uri.parse('http://$host:1000/api/folders/all');
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
       final req = await client.getUrl(foldersUri);
@@ -535,7 +549,6 @@ class OfflineCacheService {
         }
       }
 
-      // 3. အသစ်/ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် Detail Page များကိုသာ Background မှ ဆွဲသိမ်းခြင်း
       const int batchSize = 3;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
         if (!_isOnline) break;
@@ -592,7 +605,7 @@ class OfflineCacheService {
       final req = await client.getUrl(fetchUri);
       final resp = await req.close().timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200) {
-        final bytes = await consolidateHttpClientResponseBytes(resp);
+        final bytes = await _readAllBytes(resp);
         final bodyStr = utf8.decode(bytes, allowMalformed: true);
         final ct = resp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
         await _savePageCache(cacheFile, ct, bodyStr);
@@ -618,7 +631,7 @@ class OfflineCacheService {
       final req = await client.getUrl(targetUri);
       final resp = await req.close().timeout(const Duration(seconds: 6));
       if (resp.statusCode == 200) {
-        final bytes = await consolidateHttpClientResponseBytes(resp);
+        final bytes = await _readAllBytes(resp);
         if (bytes.isNotEmpty) {
           final mime = resp.headers.contentType?.toString() ?? 'image/jpeg';
           await saveToFile.writeAsBytes(bytes);
