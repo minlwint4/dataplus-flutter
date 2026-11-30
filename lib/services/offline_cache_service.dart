@@ -91,10 +91,10 @@ class OfflineCacheService {
     return '${h1.toRadixString(16).padLeft(16, '0')}${h2.toRadixString(16).padLeft(16, '0')}';
   }
 
-  Future<Uint8List> _readAllBytes(Stream<List<int>> stream) async {
+  Future<Uint8List> _readAllBytes(Stream<dynamic> stream) async {
     final builder = BytesBuilder(copy: false);
     await for (final chunk in stream) {
-      builder.add(chunk);
+      builder.add(chunk as List<int>);
     }
     return builder.takeBytes();
   }
@@ -530,8 +530,8 @@ class OfflineCacheService {
         } catch (_) {}
       }
 
-      final Map<String, dynamic> newManifest = {};
-      final List> itemsToSync = [];
+      final newManifest = <String, dynamic>{};
+      final itemsToSync = >[];
 
       for (final rawItem in folders) {
         if (rawItem is! Map<String, dynamic>) continue;
