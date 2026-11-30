@@ -521,20 +521,20 @@ class OfflineCacheService {
       final body = await resp.transform(utf8.decoder).join();
       client.close();
 
-      final List<dynamic> folders = jsonDecode(body);
+      final List folders = jsonDecode(body);
       final manifestFile = File('${_cacheRoot!.path}/manifest.json');
-      Map<String, dynamic> oldManifest = {};
+      Map oldManifest = {};
       if (await manifestFile.exists()) {
         try {
           oldManifest = jsonDecode(await manifestFile.readAsString());
         } catch (_) {}
       }
 
-      final newManifest = <String, dynamic>{};
-      final itemsToSync = >[];
+      final newManifest = {};
+      final itemsToSync = [];
 
       for (final rawItem in folders) {
-        if (rawItem is! Map<String, dynamic>) continue;
+        if (rawItem is! Map) continue;
         final rel = (rawItem['relative_path'] ?? '').toString();
         if (rel.isEmpty) continue;
         final modTime = (rawItem['modified_time'] ?? 0).toString();
@@ -654,7 +654,7 @@ class OfflineCacheService {
       if (_postersDir == null || !await _postersDir!.exists()) return;
       final files = await _postersDir!.list().where((e) => e is File).cast<File>().toList();
       int total = 0;
-      final stats = <MapEntry<File, FileStat>>[];
+      final stats = [];
       for (final f in files) {
         final st = await f.stat();
         total += st.size;
@@ -662,12 +662,12 @@ class OfflineCacheService {
       }
       if (total <= maxCacheBytes) return;
 
-      stats.sort((a, b) => a.value.modified.compareTo(b.value.modified));
+      stats.sort((a, b) => (a.value as FileStat).modified.compareTo((b.value as FileStat).modified));
       for (final entry in stats) {
         if (total <= (maxCacheBytes * 0.8).toInt()) break;
         try {
-          await entry.key.delete();
-          total -= entry.value.size;
+          await (entry.key as File).delete();
+          total -= (entry.value as FileStat).size;
         } catch (_) {}
       }
     } catch (_) {}
