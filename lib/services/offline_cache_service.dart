@@ -70,7 +70,6 @@ class OfflineCacheService {
     if (!await _pagesDir!.exists()) await _pagesDir!.create(recursive: true);
     if (!await _postersDir!.exists()) await _postersDir!.create(recursive: true);
 
-    // ဖုန်း Gallery ထဲ ပိုစတာပုံများ မပေါ်စေရန် .nomedia ဖိုင် ထည့်သွင်းခြင်း
     try {
       final nomedia = File('${_cacheRoot!.path}/.nomedia');
       if (!await nomedia.exists()) {
@@ -91,6 +90,37 @@ class OfflineCacheService {
       h2 = (h2 * 0x100000001b3) & 0x7FFFFFFFFFFFFFFF;
     }
     return '${h1.toRadixString(16).padLeft(16, '0')}${h2.toRadixString(16).padLeft(16, '0')}';
+  }
+
+  // 🌟 Path နှင့် Query ကို တစ်သမတ်တည်း Normalize လုပ်ပေးခြင်း (%20, +, backslash ကွဲလွဲမှု လုံးဝမရှိစေရန်)
+  String _normalizeRouteKey(Uri uri) {
+    String decodedPath = uri.path;
+    try {
+      decodedPath = Uri.decodeComponent(uri.path);
+    } catch (_) {}
+    decodedPath = decodedPath.replaceAll('\\', '/');
+    if (decodedPath.length > 1 && decodedPath.endsWith('/')) {
+      decodedPath = decodedPath.substring(0, decodedPath.length - 1);
+    }
+
+    final cleanQuery = Map<String, String>.from(uri.queryParameters)..remove('device_id');
+    final sortedKeys = cleanQuery.keys.toList()..sort();
+    final normQuery = sortedKeys.map((k) => '$k=${cleanQuery[k]}').join('&');
+
+    return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
+  }
+
+  String _normalizeBinaryKey(Uri uri) {
+    String decodedPath = uri.path;
+    try {
+      decodedPath = Uri.decodeComponent(uri.path);
+    } catch (_) {}
+    final sortedKeys = uri.queryParameters.keys.toList()..sort();
+    final normQuery = sortedKeys.map((k) {
+      final val = (uri.queryParameters[k] ?? '').replaceAll('\\', '/');
+      return '$k=$val';
+    }).join('&');
+    return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
   }
 
   Future<Uint8List> _readAllBytes(Stream<dynamic> stream) async {
@@ -325,7 +355,6 @@ class OfflineCacheService {
       return;
     }
 
-    // trailer.mp4 နှင့် ဇာတ်ကားဖိုင်အကြီးများကို Cache လုံးဝ မသိမ်းဘဲ တိုက်ရိုက် Stream လုပ်မည်
     if (_isNeverCachedMedia(path)) {
       await _streamWithoutCaching(request);
       return;
@@ -336,7 +365,6 @@ class OfflineCacheService {
       return;
     }
 
-    // Offline ဖြစ်နေချိန် Cart API များကို ဖုန်းထဲရှိ Offline Cart မှ တိုက်ရိုက်ထုတ်ပေးမည်
     if (path == '/api/cart/get' || path == '/api/cart/count') {
       await _handleCartGetRequest(request);
       return;
@@ -379,7 +407,6 @@ class OfflineCacheService {
       }
     }
 
-    // Offline ဖြစ်နေပါက ဖုန်းထဲတွင် မှတ်ထားသော Cart စာရင်းကို ပြန်ပေးမည်
     final items = await _readOfflineCart();
     request.response.statusCode = 200;
     request.response.headers.contentType = ContentType.json;
@@ -453,7 +480,6 @@ class OfflineCacheService {
       } catch (_) {}
     }
 
-    // User Name ပါလာပါက ဖုန်းထဲတွင် အမြဲတမ်း သိမ်းဆည်းထားမည်
     if (path == '/api/user/sync_device' || path == '/api/user/identify' || path == '/api/user/update_name') {
       final incomingName = (payload['name'] ?? '').toString().trim();
       if (!_isInvalidUserName(incomingName)) {
@@ -508,11 +534,9 @@ class OfflineCacheService {
       }
     }
 
-    // ==================== OFFLINE MUTATION HANDLERS ====================
     request.response.statusCode = HttpStatus.ok;
     request.response.headers.contentType = ContentType.json;
 
-    // 1. Offline User Sync / Identify (သိမ်းထားပြီးသား User အတိုင်း တိုက်ရိုက် Login ဝင်ပေးခြင်း)
     if (path == '/api/user/sync_device') {
       final savedName = await _getSavedUserName();
       request.response.write(jsonEncode({
@@ -545,7 +569,6 @@ class OfflineCacheService {
       return;
     }
 
-    // 2. Offline Cart Add / Add Batch / Remove / Clear
     if (path == '/api/cart/add') {
       final p = (payload['path'] ?? '').toString().trim();
       final items = await _readOfflineCart();
@@ -603,7 +626,7 @@ class OfflineCacheService {
 
   Future<void> _handleCachedBinary(HttpRequest request) async {
     final uri = request.uri;
-    final key = _hashKey('${uri.path}?${uri.query}');
+    final key = _hashKey(_normalizeBinaryKey(uri));
     final cachedFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
 
@@ -643,10 +666,7 @@ class OfflineCacheService {
 
   Future<void> _handleCachedTextOrHtml(HttpRequest request) async {
     final uri = request.uri;
-    final cleanQuery = Map<String, String>.from(uri.queryParameters)..remove('device_id');
-    final sortedKeys = cleanQuery.keys.toList()..sort();
-    final normQuery = sortedKeys.map((k) => '$k=${cleanQuery[k]}').join('&');
-    final cacheKey = _hashKey(normQuery.isEmpty ? uri.path : '${uri.path}?$normQuery');
+    final cacheKey = _hashKey(_normalizeRouteKey(uri));
     final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
 
     final host = _activeUpstreamHost ?? await _detectLiveUpstream();
@@ -703,7 +723,6 @@ class OfflineCacheService {
       } catch (_) {}
     }
 
-    // Offline ဖြစ်ပြီး Cache မရှိသေးသော API များအတွက် ဘေးကင်းသော JSON ပြန်ပေးခြင်း
     if (uri.path.startsWith('/api/')) {
       request.response.statusCode = 200;
       request.response.headers.contentType = ContentType.json;
@@ -812,7 +831,7 @@ class OfflineCacheService {
       for (final staticPath in ['/static/logo.png', '/static/animation/folder.jpg', '/static/folder.jpg']) {
         if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
-        final key = _hashKey('$staticPath?');
+        final key = _hashKey(_normalizeBinaryKey(sUri));
         final binFile = File('${_postersDir!.path}/$key.bin');
         final metaFile = File('${_postersDir!.path}/$key.meta');
         if (!await binFile.exists()) {
@@ -873,7 +892,7 @@ class OfflineCacheService {
           if (poster.isNotEmpty) {
             final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
             final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
-            final key = _hashKey('/api/poster?$posterQuery');
+            final key = _hashKey(_normalizeBinaryKey(posterUri));
             final binFile = File('${_postersDir!.path}/$key.bin');
             final metaFile = File('${_postersDir!.path}/$key.meta');
             if (!await binFile.exists()) {
@@ -881,8 +900,25 @@ class OfflineCacheService {
             }
           }
 
-          final encodedRel = rel.split('/').map(Uri.encodeComponent).join('/');
-          await _prefetchTextPath(host, '/folder/$encodedRel', devId);
+          final cleanRel = rel.replaceAll('\\', '/');
+          final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
+          final detailHtml = await _prefetchTextPath(host, '/folder/$encodedRel', devId);
+
+          // HTML ထဲပါရှိသော Thumbnail ပုံများ (/api/thumbnail) ကိုပါ တစ်ခါတည်း Cache သိမ်းပေးခြင်း
+          if (detailHtml != null && detailHtml.isNotEmpty) {
+            final thumbMatches = RegExp(r'/api/thumbnail\?path=([^"&\s]+)').allMatches(detailHtml);
+            for (final m in thumbMatches) {
+              final rawThumbParam = m.group(1) ?? '';
+              if (rawThumbParam.isEmpty) continue;
+              final thumbUri = Uri.parse('http://$host:1000/api/thumbnail?path=$rawThumbParam');
+              final tKey = _hashKey(_normalizeBinaryKey(thumbUri));
+              final tBin = File('${_postersDir!.path}/$tKey.bin');
+              final tMeta = File('${_postersDir!.path}/$tKey.meta');
+              if (!await tBin.exists()) {
+                await _fetchBytesFromUpstream(host, thumbUri, saveToFile: tBin, metaFile: tMeta);
+              }
+            }
+          }
         }));
 
         await Future.delayed(const Duration(milliseconds: 80));
@@ -897,14 +933,11 @@ class OfflineCacheService {
     }
   }
 
-  Future<void> _prefetchTextPath(String host, String pathWithQuery, String devId) async {
+  Future<String?> _prefetchTextPath(String host, String pathWithQuery, String devId) async {
     HttpClient? client;
     try {
       final parsed = Uri.parse('http://$host:1000$pathWithQuery');
-      final cleanQuery = Map<String, String>.from(parsed.queryParameters)..remove('device_id');
-      final sortedKeys = cleanQuery.keys.toList()..sort();
-      final normQuery = sortedKeys.map((k) => '$k=${cleanQuery[k]}').join('&');
-      final cacheKey = _hashKey(normQuery.isEmpty ? parsed.path : '${parsed.path}?$normQuery');
+      final cacheKey = _hashKey(_normalizeRouteKey(parsed));
       final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
 
       final fetchQuery = Map<String, String>.from(parsed.queryParameters);
@@ -919,6 +952,8 @@ class OfflineCacheService {
         final bodyStr = utf8.decode(bytes, allowMalformed: true);
         final ct = resp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
         await _savePageCache(cacheFile, ct, bodyStr);
+        client.close();
+        return bodyStr;
       }
       client.close();
     } catch (_) {
@@ -926,6 +961,7 @@ class OfflineCacheService {
         client?.close();
       } catch (_) {}
     }
+    return null;
   }
 
   Future<Uint8List?> _fetchBytesFromUpstream(
