@@ -68,44 +68,179 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     _controller.loadRequest(Uri.parse('${OfflineCacheService.instance.localBaseUrl}/'));
   }
 
+  Future<void> _applyOfflineUiStateToWeb(bool isOffline) async {
+    await _controller.runJavaScript('''
+      (function() {
+        window.__DP_IS_OFFLINE = $isOffline;
+
+        function showDpLockToast(msg) {
+          var old = document.getElementById("dpLockToast");
+          if (old) old.remove();
+          var t = document.createElement("div");
+          t.id = "dpLockToast";
+          t.style.cssText = "position:fixed;bottom:76px;left:50%;transform:translateX(-50%);background:#7c2d12;border:1px solid #fb923c;color:#fff;padding:9px 18px;border-radius:24px;font-size:12px;font-weight:bold;z-index:999999;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.85);";
+          t.innerText = msg;
+          document.body.appendChild(t);
+          setTimeout(function() { if (t.parentElement) t.remove(); }, 2500);
+        }
+
+        // 1. Offline Badge ပြသခြင်း / ဖျောက်ခြင်း
+        var pill = document.getElementById("dpOfflinePill");
+        if (window.__DP_IS_OFFLINE) {
+          if (!pill && document.body) {
+            var d = document.createElement("div");
+            d.id = "dpOfflinePill";
+            d.style.cssText = "position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;";
+            d.innerText = "Offline (Cached)";
+            document.body.appendChild(d);
+          }
+        } else {
+          if (pill) pill.remove();
+        }
+
+        // 2. Offline ဖြစ်နေချိန် User Name ပြောင်းလဲခြင်းကို ပိတ်ထားခြင်း
+        if (!window.__origChangeUserName && typeof window.changeUserName === "function") {
+          window.__origChangeUserName = window.changeUserName;
+        }
+        if (typeof window.changeUserName === "function") {
+          window.changeUserName = function() {
+            if (window.__DP_IS_OFFLINE) {
+              showDpLockToast("Offline ဖြစ်နေပါသည် — ဆိုင် Wi-Fi ချိတ်ဆက်ပြီးမှ အမည်ပြောင်းနိုင်ပါမည်");
+              return;
+            }
+            if (window.__origChangeUserName) {
+              return window.__origChangeUserName.apply(this, arguments);
+            }
+          };
+        }
+
+        window.__applyDpOfflineLocks = function() {
+          var offline = !!window.__DP_IS_OFFLINE;
+
+          // Header ပေါ်ရှိ User Badge ကို မှိန်ထားခြင်း
+          var userBadge = document.getElementById("userBadge");
+          if (userBadge) {
+            userBadge.style.opacity = offline ? "0.6" : "1";
+          }
+
+          // Cart စာမျက်နှာရှိ "စာရင်းပို့မည်" ခလုတ်ကို မှိန်ပြီး နှိပ်မရအောင် ပိတ်ထားခြင်း
+          var allBtns = document.querySelectorAll("button, input[type='submit'], input[type='button'], a");
+          var foundCartSubmit = false;
+          for (var i = 0; i < allBtns.length; i++) {
+            var el = allBtns[i];
+            var txt = (el.innerText || el.value || "").trim();
+            var oc = (el.getAttribute("onclick") || "");
+            var isCartSendBtn = txt.indexOf("စာရင်းပို့မည်") !== -1 ||
+                                oc.indexOf("submitOrder") !== -1 ||
+                                oc.indexOf("sendOrder") !== -1;
+
+            if (isCartSendBtn) {
+              foundCartSubmit = true;
+              if (offline) {
+                el.setAttribute("data-dp-cart-locked", "1");
+                el.disabled = true;
+                el.style.opacity = "0.35";
+                el.style.filter = "grayscale(100%)";
+                el.style.pointerEvents = "none";
+                el.style.cursor = "not-allowed";
+
+                if (!document.getElementById("dpCartOfflineNote") && el.parentElement) {
+                  var note = document.createElement("div");
+                  note.id = "dpCartOfflineNote";
+                  note.style.cssText = "margin-top:8px;padding:7px 12px;border-radius:10px;background:rgba(180,83,9,0.22);border:1px solid rgba(251,191,36,0.5);color:#fbbf24;font-size:12px;font-weight:bold;text-align:center;";
+                  note.innerText = "Offline ဖြစ်နေပါသည် — ဆိုင် Wi-Fi ချိတ်ဆက်ပြီးမှ စာရင်းပို့နိုင်ပါမည်";
+                  el.parentElement.appendChild(note);
+                }
+              } else if (el.getAttribute("data-dp-cart-locked") === "1") {
+                el.removeAttribute("data-dp-cart-locked");
+                el.disabled = false;
+                el.style.opacity = "";
+                el.style.filter = "";
+                el.style.pointerEvents = "";
+                el.style.cursor = "";
+              }
+            }
+
+            // Profile စာမျက်နှာရှိ အမည်ပြောင်း/သိမ်း ခလုတ်များကို Offline တွင် ပိတ်ထားခြင်း
+            var isNameEditBtn = txt.indexOf("အမည်ပြောင်း") !== -1 ||
+                                txt.indexOf("အမည်သိမ်း") !== -1 ||
+                                oc.indexOf("updateName") !== -1 ||
+                                oc.indexOf("saveName") !== -1;
+            if (isNameEditBtn) {
+              if (offline) {
+                el.setAttribute("data-dp-name-locked", "1");
+                el.disabled = true;
+                el.style.opacity = "0.38";
+                el.style.pointerEvents = "none";
+              } else if (el.getAttribute("data-dp-name-locked") === "1") {
+                el.removeAttribute("data-dp-name-locked");
+                el.disabled = false;
+                el.style.opacity = "";
+                el.style.pointerEvents = "";
+              }
+            }
+          }
+
+          if (!offline || !foundCartSubmit) {
+            var oldNote = document.getElementById("dpCartOfflineNote");
+            if (oldNote) oldNote.remove();
+          }
+
+          // Profile စာမျက်နှာရှိ Name Input Box များကို Offline တွင် ပြင်မရအောင် ပိတ်ထားခြင်း
+          var nameInputs = document.querySelectorAll("#profileNameInput, #userNameInput, #editUserNameInput, input[name='user_name']");
+          for (var j = 0; j < nameInputs.length; j++) {
+            var inp = nameInputs[j];
+            if (offline) {
+              inp.setAttribute("data-dp-inp-locked", "1");
+              inp.disabled = true;
+              inp.style.opacity = "0.5";
+            } else if (inp.getAttribute("data-dp-inp-locked") === "1") {
+              inp.removeAttribute("data-dp-inp-locked");
+              inp.disabled = false;
+              inp.style.opacity = "";
+            }
+          }
+        };
+
+        window.__applyDpOfflineLocks();
+
+        if (!window.__dpOfflineObserverInstalled && document.body) {
+          window.__dpOfflineObserverInstalled = true;
+          var obs = new MutationObserver(function() {
+            if (window.__applyDpOfflineLocks) {
+              window.__applyDpOfflineLocks();
+            }
+          });
+          obs.observe(document.body, { childList: true, subtree: true });
+        }
+      })();
+    ''').catchError((_) {});
+  }
+
   void _onConnectivityChanged() {
     if (!mounted) return;
     final isOnline = OfflineCacheService.instance.isOnline;
 
+    _applyOfflineUiStateToWeb(!isOnline);
+
     if (isOnline) {
-      // Online ပြန်ဖြစ်သည်နှင့် Offline စာတန်းကို ဖျောက်ပြီး Cart ကို Server နှင့် Sync လုပ်မည်
       _controller.runJavaScript('''
         (function() {
-          var pill = document.getElementById('dpOfflinePill');
-          if (pill) pill.remove();
-          if (document.body && document.body.innerText.indexOf('ဤစာမျက်နှာကို ဖုန်းထဲတွင် Cache မသိမ်းရသေးပါ') !== -1) {
-            window.location.href = '/';
+          if (document.body && document.body.innerText.indexOf("ဤစာမျက်နှာကို ဖုန်းထဲတွင် Cache မသိမ်းရသေးပါ") !== -1) {
+            window.location.href = "/";
             return;
           }
           try {
-            var localCart = JSON.parse(localStorage.getItem('dp_cart') || '[]');
-            var devId = localStorage.getItem('dp_device_id') || '';
+            var localCart = JSON.parse(localStorage.getItem("dp_cart") || "[]");
+            var devId = localStorage.getItem("dp_device_id") || "";
             if (localCart.length > 0) {
-              fetch('/api/cart/add_batch?device_id=' + encodeURIComponent(devId), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+              fetch("/api/cart/add_batch?device_id=" + encodeURIComponent(devId), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ paths: localCart })
               }).catch(function(){});
             }
           } catch(e) {}
-        })();
-      ''').catchError((_) {});
-    } else {
-      // Offline ဖြစ်သွားပါက အပေါ်ညာဘက်ထောင့်တွင် Offline (Cached) စာတန်း ပြပေးမည်
-      _controller.runJavaScript('''
-        (function() {
-          if (!document.getElementById('dpOfflinePill') && document.body) {
-            var d = document.createElement('div');
-            d.id = 'dpOfflinePill';
-            d.style.cssText = 'position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;';
-            d.innerText = '📴 Offline (Cached)';
-            document.body.appendChild(d);
-          }
         })();
       ''').catchError((_) {});
     }
@@ -165,6 +300,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
       ..addJavaScriptChannel(
         'DataPlusUserBridge',
         onMessageReceived: (JavaScriptMessage message) {
+          if (!OfflineCacheService.instance.isOnline) return;
           final name = message.message.trim();
           if (name.isNotEmpty) {
             _saveUserNamePermanently(name);
@@ -256,21 +392,12 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                   }
                 }
 
-                if (isOffline && !document.getElementById('dpOfflinePill') && document.body) {
-                  var pill = document.createElement('div');
-                  pill.id = 'dpOfflinePill';
-                  pill.style.cssText = 'position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;';
-                  pill.innerText = '📴 Offline (Cached)';
-                  document.body.appendChild(pill);
-                }
-
-                // Offline ဖြစ်နေချိန် trailer.mp4 ဖွင့်ကြည့်ပါက အသိပေးစာ ပြပေးခြင်း
                 document.addEventListener('error', function(e) {
                   var el = e.target;
                   if (el && el.tagName === 'VIDEO' && isOffline) {
                     var msg = document.createElement('div');
                     msg.style.cssText = 'position:fixed;bottom:75px;left:50%;transform:translateX(-50%);background:#7c2d12;border:1px solid #fb923c;color:#fff;padding:10px 18px;border-radius:24px;font-size:12px;font-weight:bold;z-index:999999;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.8);';
-                    msg.innerText = '📡 ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Trailer ကြည့်ရှုနိုင်ပါမည်';
+                    msg.innerText = 'ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Trailer ကြည့်ရှုနိုင်ပါမည်';
                     document.body.appendChild(msg);
                     setTimeout(function() { if (msg.parentElement) msg.remove(); }, 3000);
                   }
@@ -278,6 +405,9 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
                 var origSetItem = localStorage.setItem;
                 localStorage.setItem = function(key, val) {
+                  if (window.__DP_IS_OFFLINE && (key === 'customer_name' || key === 'dp_user_name')) {
+                    return;
+                  }
                   origSetItem.apply(this, arguments);
                   if ((key === 'customer_name' || key === 'dp_user_name') && val && window.DataPlusUserBridge) {
                     window.DataPlusUserBridge.postMessage(val);
@@ -339,6 +469,8 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                 }, true);
               })();
             ''');
+
+            await _applyOfflineUiStateToWeb(isOfflineNow);
           },
         ),
       );
@@ -367,7 +499,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
         ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('📡 Offline ဖြစ်နေပါသည် — ဆိုင် Wi-Fi ချိတ်ဆက်ပြီးမှ ဒေါင်းလုဒ်ဆွဲနိုင်ပါမည်'),
+            content: Text('Offline ဖြစ်နေပါသည် — ဆိုင် Wi-Fi ချိတ်ဆက်ပြီးမှ ဒေါင်းလုဒ်ဆွဲနိုင်ပါမည်'),
             backgroundColor: Color(0xFFB45309),
           ),
         );
