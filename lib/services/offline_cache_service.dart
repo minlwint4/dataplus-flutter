@@ -10,7 +10,7 @@ class OfflineCacheService {
   static final OfflineCacheService instance = OfflineCacheService._();
 
   static const int localProxyPort = 18888;
-  static const int maxCacheBytes = 400 * 1024 * 1024; // 400 MB Max Limit
+  static const int maxCacheBytes = 1024 * 1024 * 1024; // 1 GB Max Limit
   static const List<String> _candidateHosts = [
     '127.0.0.1',
     '10.10.10.10',
@@ -111,7 +111,6 @@ class OfflineCacheService {
         .replaceAll('&gt;', '>');
   }
 
-  // Client-side Filter parameter များ (f, bookmarks, search) နှင့် device_id ကို ဖယ်ပြီး Path တူလျှင် Cache တန်းမိစေခြင်း
   String _normalizeRouteKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -142,7 +141,6 @@ class OfflineCacheService {
     return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
   }
 
-  // Poster / Thumbnail အတွက် v= timestamp မတူလျှင်ပင် ရှာတွေ့စေရန် path အဓိကဖြင့် Key ထုတ်ခြင်း
   String _normalizeBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -159,6 +157,29 @@ class OfflineCacheService {
       return '$decodedPath?path=${cleanP.toLowerCase()}';
     }
     return decodedPath;
+  }
+
+  Map<String, String> _parseBinaryMeta(String raw, String defaultMime) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map) {
+          return {
+            'mime': (decoded['mime'] ?? defaultMime).toString(),
+            'v': (decoded['v'] ?? '').toString(),
+            'last_modified': (decoded['last_modified'] ?? '').toString(),
+            'etag': (decoded['etag'] ?? '').toString(),
+          };
+        }
+      } catch (_) {}
+    }
+    return {
+      'mime': trimmed.isNotEmpty ? trimmed : defaultMime,
+      'v': '',
+      'last_modified': '',
+      'etag': '',
+    };
   }
 
   Future<Uint8List> _readAllBytes(Stream<dynamic> stream) async {
@@ -681,36 +702,67 @@ class OfflineCacheService {
     final key = _hashKey(_normalizeBinaryKey(uri));
     final cachedFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
+    final defaultMime = uri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
 
-    if (await cachedFile.exists() && await cachedFile.length() > 0) {
-      String mime = uri.path.endsWith('.png') ? 'image/png' : 'image/jpeg';
-      if (await metaFile.exists()) {
-        try {
-          mime = (await metaFile.readAsString()).trim();
-        } catch (_) {}
-      }
-      request.response.headers.set('Content-Type', mime);
-      request.response.headers.set('Cache-Control', 'public, max-age=604800');
-      await cachedFile.openRead().pipe(request.response);
-      return;
+    final bool hasLocalCache = await cachedFile.exists() && await cachedFile.length() > 0;
+    Map<String, String> meta = {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
+    if (await metaFile.exists()) {
+      try {
+        meta = _parseBinaryMeta(await metaFile.readAsString(), defaultMime);
+      } catch (_) {}
     }
 
     final host = _isOnline ? _activeUpstreamHost : null;
-    if (host != null) {
-      final bytes =
-          await _fetchBytesFromUpstream(host, uri, saveToFile: cachedFile, metaFile: metaFile);
-      if (bytes != null && bytes.isNotEmpty) {
-        String mime = uri.path.endsWith('.png') ? 'image/png' : 'image/jpeg';
-        if (await metaFile.exists()) {
-          try {
-            mime = (await metaFile.readAsString()).trim();
-          } catch (_) {}
-        }
-        request.response.headers.set('Content-Type', mime);
-        request.response.add(bytes);
-        await request.response.close();
+
+    // 1. Offline ဖြစ်နေပါက Disk Cache ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
+    if (host == null) {
+      if (hasLocalCache) {
+        request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
+        request.response.headers.set('Cache-Control', 'public, max-age=604800');
+        await cachedFile.openRead().pipe(request.response);
         return;
       }
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    // 2. Online ဖြစ်နေပါက folder.jpg အသစ်ပြောင်း/မပြောင်း စစ်ဆေးပြီး Update လုပ်ပေးမည်
+    final incomingV = (uri.queryParameters['v'] ?? '').trim();
+    final storedV = (meta['v'] ?? '').trim();
+    final bool versionChanged = incomingV.isNotEmpty && incomingV != storedV;
+
+    final bytes = await _fetchBytesFromUpstream(
+      host,
+      uri,
+      saveToFile: cachedFile,
+      metaFile: metaFile,
+      ifModifiedSince: (hasLocalCache && !versionChanged) ? meta['last_modified'] : null,
+      ifNoneMatch: (hasLocalCache && !versionChanged) ? meta['etag'] : null,
+      existingFile: hasLocalCache ? cachedFile : null,
+      existingMeta: meta,
+      timeoutMs: hasLocalCache ? 1800 : 5000,
+    );
+
+    if (bytes != null && bytes.isNotEmpty) {
+      String finalMime = meta['mime'] ?? defaultMime;
+      if (await metaFile.exists()) {
+        try {
+          finalMime = _parseBinaryMeta(await metaFile.readAsString(), defaultMime)['mime'] ?? finalMime;
+        } catch (_) {}
+      }
+      request.response.headers.set('Content-Type', finalMime);
+      request.response.headers.set('Cache-Control', 'no-cache');
+      request.response.add(bytes);
+      await request.response.close();
+      return;
+    }
+
+    // Network နှေးနေပါက ရှိပြီးသား Cache ပုံကို မပျက်စီးဘဲ ဆက်ပြပေးမည်
+    if (hasLocalCache) {
+      request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
+      await cachedFile.openRead().pipe(request.response);
+      return;
     }
 
     request.response.statusCode = HttpStatus.notFound;
@@ -855,6 +907,33 @@ class OfflineCacheService {
 ''';
   }
 
+  Future<void> _syncSingleBinaryAsset(String host, Uri assetUri, {bool forceRefresh = false}) async {
+    final key = _hashKey(_normalizeBinaryKey(assetUri));
+    final binFile = File('${_postersDir!.path}/$key.bin');
+    final metaFile = File('${_postersDir!.path}/$key.meta');
+    final defaultMime = assetUri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+
+    final bool exists = await binFile.exists() && await binFile.length() > 0;
+    Map<String, String> meta = {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
+    if (await metaFile.exists()) {
+      try {
+        meta = _parseBinaryMeta(await metaFile.readAsString(), defaultMime);
+      } catch (_) {}
+    }
+
+    await _fetchBytesFromUpstream(
+      host,
+      assetUri,
+      saveToFile: binFile,
+      metaFile: metaFile,
+      ifModifiedSince: (exists && !forceRefresh) ? meta['last_modified'] : null,
+      ifNoneMatch: (exists && !forceRefresh) ? meta['etag'] : null,
+      existingFile: exists ? binFile : null,
+      existingMeta: meta,
+      timeoutMs: 4000,
+    );
+  }
+
   // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host) async {
     if (_isSyncing) return;
@@ -896,15 +975,10 @@ class OfflineCacheService {
       for (final staticPath in staticAssets) {
         if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
-        final key = _hashKey(_normalizeBinaryKey(sUri));
-        final binFile = File('${_postersDir!.path}/$key.bin');
-        final metaFile = File('${_postersDir!.path}/$key.meta');
-        if (!await binFile.exists()) {
-          await _fetchBytesFromUpstream(host, sUri, saveToFile: binFile, metaFile: metaFile);
-        }
+        await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
-      // Home စာမျက်နှာရှိ MOVIES / SERIES Poster ပုံများကိုပါ Cache သိမ်းခြင်း
+      // Home စာမျက်နှာရှိ MOVIES / SERIES Poster ပုံများကိုပါ Update စစ်ဆေးသိမ်းဆည်းခြင်း
       final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
       if (homeHtml.isNotEmpty) {
         final homePosterMatches = RegExp(r'/api/poster\?path=([^"\s]+)').allMatches(homeHtml);
@@ -913,12 +987,7 @@ class OfflineCacheService {
           final rawQ = _unescapeHtmlAttr(m.group(1) ?? '');
           if (rawQ.isEmpty) continue;
           final pUri = Uri.parse('http://$host:1000/api/poster?path=$rawQ');
-          final key = _hashKey(_normalizeBinaryKey(pUri));
-          final binFile = File('${_postersDir!.path}/$key.bin');
-          final metaFile = File('${_postersDir!.path}/$key.meta');
-          if (!await binFile.exists()) {
-            await _fetchBytesFromUpstream(host, pUri, saveToFile: binFile, metaFile: metaFile);
-          }
+          await _syncSingleBinaryAsset(host, pUri, forceRefresh: false);
         }
       }
 
@@ -979,6 +1048,8 @@ class OfflineCacheService {
       }
 
       final List itemsToSync = [];
+      final List existingItemsForPosterCheck = [];
+
       for (final entry in uniqueFolders.entries) {
         final rel = entry.key.toString();
         final item = entry.value as Map;
@@ -995,12 +1066,15 @@ class OfflineCacheService {
             prev == null || prev['modified_time'].toString() != modTime || !pageExists;
         if (isChanged) {
           itemsToSync.add(item);
+        } else {
+          existingItemsForPosterCheck.add(item);
         }
       }
 
       _syncTotalCount = itemsToSync.length;
       _syncDoneCount = 0;
 
+      // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို ဆွဲသိမ်းခြင်း
       const int batchSize = 5;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
         if (!_isOnline) break;
@@ -1015,12 +1089,7 @@ class OfflineCacheService {
           if (poster.isNotEmpty) {
             final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
             final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
-            final key = _hashKey(_normalizeBinaryKey(posterUri));
-            final binFile = File('${_postersDir!.path}/$key.bin');
-            final metaFile = File('${_postersDir!.path}/$key.meta');
-            if (!await binFile.exists()) {
-              await _fetchBytesFromUpstream(host, posterUri, saveToFile: binFile, metaFile: metaFile);
-            }
+            await _syncSingleBinaryAsset(host, posterUri, forceRefresh: true);
           }
 
           final cleanRel = rel.replaceAll('\\', '/');
@@ -1035,12 +1104,7 @@ class OfflineCacheService {
               final rawThumbParam = _unescapeHtmlAttr(m.group(1) ?? '');
               if (rawThumbParam.isEmpty) continue;
               final thumbUri = Uri.parse('http://$host:1000/api/thumbnail?path=$rawThumbParam');
-              final tKey = _hashKey(_normalizeBinaryKey(thumbUri));
-              final tBin = File('${_postersDir!.path}/$tKey.bin');
-              final tMeta = File('${_postersDir!.path}/$tKey.meta');
-              if (!await tBin.exists()) {
-                await _fetchBytesFromUpstream(host, thumbUri, saveToFile: tBin, metaFile: tMeta);
-              }
+              await _syncSingleBinaryAsset(host, thumbUri, forceRefresh: false);
             }
           }
           _syncDoneCount++;
@@ -1052,6 +1116,28 @@ class OfflineCacheService {
           } catch (_) {}
         }
         await Future.delayed(const Duration(milliseconds: 40));
+      }
+
+      // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း (304 Not Modified သုံးထားသဖြင့် အလွန်မြန်သည်)
+      const int checkBatchSize = 8;
+      for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
+        if (!_isOnline) break;
+        final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
+            ? i + checkBatchSize
+            : existingItemsForPosterCheck.length;
+        final batch = existingItemsForPosterCheck.sublist(i, end);
+
+        await Future.wait(batch.map((item) async {
+          final mod = item['modified_time'];
+          final poster = (item['poster'] ?? '').toString();
+          if (poster.isNotEmpty) {
+            final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
+            final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
+            await _syncSingleBinaryAsset(host, posterUri, forceRefresh: false);
+          }
+        }));
+
+        await Future.delayed(const Duration(milliseconds: 25));
       }
 
       await manifestFile.writeAsString(jsonEncode(manifest));
@@ -1099,20 +1185,56 @@ class OfflineCacheService {
     Uri uri, {
     required File saveToFile,
     required File metaFile,
+    String? ifModifiedSince,
+    String? ifNoneMatch,
+    File? existingFile,
+    Map<String, String>? existingMeta,
+    int timeoutMs = 5000,
   }) async {
     HttpClient? client;
     try {
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
       final targetUri =
           Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
       final req = await client.getUrl(targetUri);
-      final resp = await req.close().timeout(const Duration(seconds: 6));
+
+      if (ifModifiedSince != null && ifModifiedSince.isNotEmpty) {
+        req.headers.set('If-Modified-Since', ifModifiedSince);
+      }
+      if (ifNoneMatch != null && ifNoneMatch.isNotEmpty) {
+        req.headers.set('If-None-Match', ifNoneMatch);
+      }
+
+      final resp = await req.close().timeout(Duration(milliseconds: timeoutMs));
+
+      if (resp.statusCode == HttpStatus.notModified &&
+          existingFile != null &&
+          await existingFile.exists()) {
+        await resp.drain();
+        client.close();
+
+        final incomingV = uri.queryParameters['v'] ?? '';
+        if (incomingV.isNotEmpty && existingMeta != null && existingMeta['v'] != incomingV) {
+          existingMeta['v'] = incomingV;
+          try {
+            await metaFile.writeAsString(jsonEncode(existingMeta));
+          } catch (_) {}
+        }
+        return await existingFile.readAsBytes();
+      }
+
       if (resp.statusCode == 200) {
         final bytes = await _readAllBytes(resp);
         if (bytes.isNotEmpty) {
           final mime = resp.headers.contentType?.toString() ?? 'image/jpeg';
+          final metaObj = {
+            'mime': mime,
+            'v': uri.queryParameters['v'] ?? '',
+            'last_modified': resp.headers.value('last-modified') ?? '',
+            'etag': resp.headers.value('etag') ?? '',
+          };
           await saveToFile.writeAsBytes(bytes);
-          await metaFile.writeAsString(mime);
+          await metaFile.writeAsString(jsonEncode(metaObj));
         }
         client.close();
         return bytes;
@@ -1129,7 +1251,11 @@ class OfflineCacheService {
   Future<void> _enforceCacheSizeLimit() async {
     try {
       if (_postersDir == null || !await _postersDir!.exists()) return;
-      final files = await _postersDir!.list().where((e) => e is File).cast<File>().toList();
+      final files = await _postersDir!
+          .list()
+          .where((e) => e is File && e.path.endsWith('.bin'))
+          .cast<File>()
+          .toList();
       int total = 0;
       final List stats = [];
       for (final f in files) {
@@ -1143,7 +1269,13 @@ class OfflineCacheService {
       for (final entry in stats) {
         if (total <= (maxCacheBytes * 0.8).toInt()) break;
         try {
-          await (entry.key as File).delete();
+          final binFile = entry.key as File;
+          final metaPath = '${binFile.path.substring(0, binFile.path.length - 4)}.meta';
+          await binFile.delete();
+          final mFile = File(metaPath);
+          if (await mFile.exists()) {
+            await mFile.delete();
+          }
           total -= (entry.value as FileStat).size;
         } catch (_) {}
       }
