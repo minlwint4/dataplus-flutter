@@ -38,8 +38,10 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   static const String internalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
-  String sdDownloadPath = '';
+  static const int minThreads24G = 3; // 2.4GHz Wi-Fi အတွက် Thread 3 ခု
+  static const int maxThreads5G = 8;  // 5GHz Wi-Fi / LAN အတွက် Thread 8 ခု
 
+  String sdDownloadPath = '';
   String storageTarget = 'internal';
 
   final List<DownloadItem> downloads = [];
@@ -62,7 +64,6 @@ class DownloadEngine extends ChangeNotifier {
     return internalDownloadPath;
   }
 
-  // 🌟 Native Android FLAG_KEEP_SCREEN_ON သို့ လှမ်းခေါ်ပြီး Screen မပိတ်အောင် ထိန်းခြင်း
   Future<void> _setKeepScreenOn(bool enable) async {
     try {
       const channel = MethodChannel('com.dataplus/storage');
@@ -70,7 +71,6 @@ class DownloadEngine extends ChangeNotifier {
     } catch (_) {}
   }
 
-  // 🌟 Background ရောက်သွားချိန် ဒေါင်းလုဒ်မရပ်စေရန် Foreground Service ဖွင့်/ပိတ်ခြင်း
   Future<void> _startBackgroundService({String? title, String? desc}) async {
     try {
       const channel = MethodChannel('com.dataplus/storage');
@@ -95,7 +95,9 @@ class DownloadEngine extends ChangeNotifier {
     }
     final noMedia = File('${dir.path}/.nomedia');
     if (!await noMedia.exists()) {
-      try { await noMedia.create(); } catch (_) {}
+      try {
+        await noMedia.create();
+      } catch (_) {}
     }
   }
 
@@ -137,8 +139,10 @@ class DownloadEngine extends ChangeNotifier {
         for (var f in files) {
           if (f is File) {
             final name = f.path.split('/').last;
-            // 🌟 .device_id သို့မဟုတ် hidden/temp ဖိုင်များကို Finish စာရင်းထဲ မထည့်ပါ
-            if (name.startsWith('.') || name == '.nomedia' || name.endsWith('.tmp') || name.contains('.part')) {
+            if (name.startsWith('.') ||
+                name == '.nomedia' ||
+                name.endsWith('.tmp') ||
+                name.contains('.part')) {
               continue;
             }
 
@@ -166,7 +170,7 @@ class DownloadEngine extends ChangeNotifier {
   Future<void> setStorageTarget(String target) async {
     if (target == 'sdcard' && !isSdAvailable) return;
     storageTarget = target;
-    
+
     await _ensureDirectoryAndNoMedia(currentActivePath);
 
     for (var item in downloads) {
@@ -304,14 +308,18 @@ class DownloadEngine extends ChangeNotifier {
         final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
         final file = File('$folder/${item.name}');
         if (file.existsSync()) {
-          try { file.deleteSync(); } catch (_) {}
+          try {
+            file.deleteSync();
+          } catch (_) {}
         }
         final altFolder = (folder == internalDownloadPath)
             ? '$sdDownloadPath/Download/.Dataplus'
             : internalDownloadPath;
         final altFile = File('$altFolder/${item.name}');
         if (altFile.existsSync()) {
-          try { altFile.deleteSync(); } catch (_) {}
+          try {
+            altFile.deleteSync();
+          } catch (_) {}
         }
         _cleanupTempFiles(folder, item.name);
       }
@@ -349,10 +357,11 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   void removeAll(String currentTab) {
-    final toRemove = downloads.where((d) =>
-      (currentTab == 'Finished' && d.status == 'finished') ||
-      (currentTab == 'Queue' && d.status != 'finished')
-    ).toList();
+    final toRemove = downloads
+        .where((d) =>
+            (currentTab == 'Finished' && d.status == 'finished') ||
+            (currentTab == 'Queue' && d.status != 'finished'))
+        .toList();
     for (var it in toRemove) {
       it.isCanceled = true;
       final folder = it.savePath.isNotEmpty ? it.savePath : currentActivePath;
@@ -442,104 +451,180 @@ class DownloadEngine extends ChangeNotifier {
     } catch (_) {}
 
     if (totalBytes > 5 * 1024 * 1024 && !item.name.toLowerCase().endsWith('.apk')) {
-       canMultiThread = true;
+      canMultiThread = true;
     }
 
     if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || item.name.toLowerCase().endsWith('.apk')) {
       await _downloadSingleStream(item, client, totalBytes);
     } else {
-      await _downloadMultiPartDirect(item, totalBytes);
+      await _downloadMultiPartAdaptive(item, totalBytes);
     }
     client.close();
   }
 
-  Future<void> _downloadMultiPartDirect(DownloadItem item, int totalBytes) async {
+  Future<void> _downloadMultiPartAdaptive(DownloadItem item, int totalBytes) async {
     item.sizeBytes = totalBytes;
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
     final finalFile = File('$folder/${item.name}');
 
     if (tempFile.existsSync()) {
-      try { tempFile.deleteSync(); } catch (_) {}
+      try {
+        tempFile.deleteSync();
+      } catch (_) {}
     }
 
     final raf = await tempFile.open(mode: FileMode.write);
-    try { raf.truncateSync(totalBytes); } catch (_) {}
+    try {
+      raf.truncateSync(totalBytes);
+    } catch (_) {}
 
-    // 🌟 Thread 9 ခုဖြင့် ပြိုင်တူ ဆွဲမည်
-    const numThreads = 9;
-    final partSize = totalBytes ~/ numThreads;
-    final parts = List.generate(numThreads, (i) {
-      final s = i * partSize;
-      final e = (i == numThreads - 1) ? (totalBytes - 1) : (s + partSize - 1);
-      return {'idx': i, 'start': s, 'end': e};
-    });
+    // ဖိုင်အရွယ်အစားအလိုက် Byte Range Chunk များ ခွဲဝေခြင်း (2MB သို့မဟုတ် 4MB)
+    final int chunkSize = (totalBytes < 64 * 1024 * 1024) ? (2 * 1024 * 1024) : (4 * 1024 * 1024);
+    final List chunkQueue = [];
+    for (int offset = 0; offset < totalBytes; offset += chunkSize) {
+      final int end = (offset + chunkSize - 1 < totalBytes) ? (offset + chunkSize - 1) : (totalBytes - 1);
+      chunkQueue.add({'start': offset, 'end': end});
+    }
 
-    List<int> bytesDownloaded = List.filled(numThreads, 0);
+    int nextChunkIdx = 0;
+    int targetThreads = minThreads24G; // 2.4GHz အတွက် 3 Threads ဖြင့် အရင်စတင်မည်
+    int activeWorkers = 0;
+    int lowSpeedTicks = 0;
+    int totalDownloaded = 0;
     int lastDownloaded = 0;
     int lastTime = DateTime.now().millisecondsSinceEpoch;
 
+    Object? workerError;
+    bool aborted = false;
+    final allDoneCompleter = Completer<void>();
+
+    final pClient = HttpClient()
+      ..maxConnectionsPerHost = maxThreads5G + 2
+      ..idleTimeout = const Duration(seconds: 15);
+
+    late void Function() ensureWorkers;
+
+    Future<void> runWorker() async {
+      try {
+        while (!item.isPaused && !item.isCanceled && !aborted) {
+          if (activeWorkers > targetThreads) {
+            break;
+          }
+          if (nextChunkIdx >= chunkQueue.length) {
+            break;
+          }
+
+          final chunkInfo = chunkQueue[nextChunkIdx++] as Map;
+          final int start = chunkInfo['start'] as int;
+          final int end = chunkInfo['end'] as int;
+          int writePos = start;
+
+          final req = await pClient.getUrl(Uri.parse(item.url));
+          req.headers.add(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+          final resp = await req.close();
+
+          if (resp.statusCode != HttpStatus.partialContent && resp.statusCode != HttpStatus.ok) {
+            throw HttpException('Chunk $start-$end failed: ${resp.statusCode}');
+          }
+
+          await for (var data in resp) {
+            if (item.isPaused || item.isCanceled || aborted) break;
+            raf.setPositionSync(writePos);
+            raf.writeFromSync(data);
+            writePos += data.length;
+            totalDownloaded += data.length;
+          }
+        }
+      } catch (e) {
+        workerError ??= e;
+        aborted = true;
+      } finally {
+        activeWorkers--;
+        if (activeWorkers <= 0) {
+          if (!allDoneCompleter.isCompleted) {
+            allDoneCompleter.complete();
+          }
+        } else if (!item.isPaused && !item.isCanceled && !aborted && nextChunkIdx < chunkQueue.length) {
+          ensureWorkers();
+        }
+      }
+    }
+
+    ensureWorkers = () {
+      while (activeWorkers < targetThreads &&
+          nextChunkIdx < chunkQueue.length &&
+          !item.isPaused &&
+          !item.isCanceled &&
+          !aborted) {
+        activeWorkers++;
+        unawaited(runWorker());
+      }
+    };
+
     final timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-      final currentBytes = bytesDownloaded.reduce((a, b) => a + b);
       final now = DateTime.now().millisecondsSinceEpoch;
       final dt = (now - lastTime) / 1000.0;
       if (dt > 0) {
-        final speedBytes = (currentBytes - lastDownloaded) / dt;
+        final speedBytes = (totalDownloaded - lastDownloaded) / dt;
         final speedMb = speedBytes / (1024 * 1024);
-        item.speed = "${speedMb.toStringAsFixed(1)} MB/s";
-        item.progress = (currentBytes / totalBytes).clamp(0.0, 0.99);
+
+        // 🌟 Wi-Fi မြန်နှုန်းအလိုက် 3 Threads (2.4GHz) နှင့် 8 Threads (5GHz/LAN) အလိုအလျောက် ပြောင်းလဲခြင်း
+        if (speedMb >= 10.0) {
+          lowSpeedTicks = 0;
+          if (targetThreads != maxThreads5G) {
+            targetThreads = maxThreads5G;
+            ensureWorkers();
+          }
+        } else if (targetThreads == maxThreads5G && speedMb > 0.1 && speedMb < 6.5) {
+          lowSpeedTicks++;
+          if (lowSpeedTicks >= 2) {
+            targetThreads = minThreads24G;
+            lowSpeedTicks = 0;
+          }
+        }
+
+        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${targetThreads}T)";
+        item.progress = (totalDownloaded / totalBytes).clamp(0.0, 0.99);
 
         if (speedBytes > 0) {
-          final remSec = ((totalBytes - currentBytes) / speedBytes).round();
+          final remSec = ((totalBytes - totalDownloaded) / speedBytes).round();
           item.eta = "${remSec ~/ 60}:${(remSec % 60).toString().padLeft(2, '0')}";
         }
-        lastDownloaded = currentBytes;
+        lastDownloaded = totalDownloaded;
         lastTime = now;
         notifyListeners();
       }
     });
 
-    Future<void> downloadPart(Map p) async {
-      final pClient = HttpClient();
-      int writePos = p['start'];
-      try {
-        final req = await pClient.getUrl(Uri.parse(item.url));
-        req.headers.add(HttpHeaders.rangeHeader, 'bytes=${p['start']}-${p['end']}');
-        final resp = await req.close();
-
-        if (resp.statusCode != HttpStatus.partialContent && resp.statusCode != HttpStatus.ok) {
-          throw HttpException('Part ${p['idx']} failed: ${resp.statusCode}');
-        }
-
-        await for (var chunk in resp) {
-          if (item.isPaused || item.isCanceled) break;
-          raf.setPositionSync(writePos);
-          raf.writeFromSync(chunk);
-          writePos += chunk.length;
-          bytesDownloaded[p['idx']] += chunk.length;
-        }
-      } finally {
-        pClient.close();
-      }
-    }
-
     try {
-      await Future.wait(parts.map((p) => downloadPart(p)));
+      ensureWorkers();
+      await allDoneCompleter.future;
+      if (workerError != null && !item.isPaused && !item.isCanceled) {
+        throw workerError!;
+      }
       await raf.flush();
     } finally {
       timer.cancel();
-      try { raf.closeSync(); } catch (_) {}
+      pClient.close(force: true);
+      try {
+        raf.closeSync();
+      } catch (_) {}
     }
 
     if (item.isCanceled || item.isPaused) {
       if (item.isCanceled && tempFile.existsSync()) {
-        try { tempFile.deleteSync(); } catch (_) {}
+        try {
+          tempFile.deleteSync();
+        } catch (_) {}
       }
       return;
     }
 
     if (finalFile.existsSync()) {
-      try { finalFile.deleteSync(); } catch (_) {}
+      try {
+        finalFile.deleteSync();
+      } catch (_) {}
     }
     await tempFile.rename(finalFile.path);
   }
