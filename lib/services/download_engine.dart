@@ -30,6 +30,20 @@ class DownloadItem {
   });
 }
 
+class DuplicateItem {
+  final String url;
+  final String name;
+  final int existingSizeBytes;
+  bool selected;
+
+  DuplicateItem({
+    required this.url,
+    required this.name,
+    this.existingSizeBytes = 0,
+    this.selected = true,
+  });
+}
+
 class DownloadEngine extends ChangeNotifier {
   static final DownloadEngine _instance = DownloadEngine._internal();
   factory DownloadEngine() => _instance;
@@ -45,7 +59,10 @@ class DownloadEngine extends ChangeNotifier {
   String storageTarget = 'internal';
 
   final List<DownloadItem> downloads = [];
+  final List<DuplicateItem> duplicateQueue = [];
   bool isDownloading = false;
+
+  bool get hasDuplicates => duplicateQueue.isNotEmpty;
 
   final ValueNotifier<String> activeTab = ValueNotifier<String>('Queue');
   VoidCallback? onAllDownloadsFinished;
@@ -192,38 +209,132 @@ class DownloadEngine extends ChangeNotifier {
     return totalQueuedBytes > activeFree && totalQueuedBytes > 0;
   }
 
+  String _extractFilename(String cleanUrl) {
+    String filename = '';
+    final uri = Uri.parse(cleanUrl);
+    if (uri.path.contains('/api/download/apk')) {
+      final appName = uri.queryParameters['app'] ?? 'dataplus';
+      filename = "$appName.apk";
+    } else {
+      filename = Uri.decodeComponent(cleanUrl.split('/').last.split('?').first);
+    }
+    if (filename.isEmpty || filename == 'apk') {
+      filename = "file_${DateTime.now().millisecondsSinceEpoch}.mp4";
+    }
+    return filename;
+  }
+
   void addUrls(List<String> urls) {
-    bool added = false;
+    bool addedNew = false;
+    bool addedDup = false;
+
     for (var u in urls) {
       final cleanUrl = u.trim();
-      if (cleanUrl.startsWith('http') && !downloads.any((d) => d.url == cleanUrl)) {
-        String filename = '';
-        final uri = Uri.parse(cleanUrl);
+      if (!cleanUrl.startsWith('http')) continue;
 
-        if (uri.path.contains('/api/download/apk')) {
-          final appName = uri.queryParameters['app'] ?? 'dataplus';
-          filename = "$appName.apk";
-        } else {
-          filename = Uri.decodeComponent(cleanUrl.split('/').last.split('?').first);
-        }
+      final filename = _extractFilename(cleanUrl);
+      final lowerName = filename.toLowerCase();
 
-        if (filename.isEmpty || filename == 'apk') {
-          filename = "file_${DateTime.now().millisecondsSinceEpoch}.mp4";
-        }
-
-        downloads.add(DownloadItem(
-          url: cleanUrl,
-          name: filename,
-          date: "${DateTime.now().hour}:${DateTime.now().minute.toString().padLeft(2, '0')}",
-          savePath: currentActivePath,
-        ));
-        added = true;
+      // လက်ရှိ Queue ထဲတွင် ဒေါင်းနေဆဲ / တန်းစီနေဆဲ ဖြစ်ပါက ထပ်မထည့်ပါ
+      if (downloads.any((d) =>
+          (d.url == cleanUrl || d.name.toLowerCase() == lowerName) &&
+          d.status != 'finished')) {
+        continue;
       }
+
+      // Finished စာရင်း သို့မဟုတ် Storage ထဲတွင် ဖိုင်ရှိပြီးသား ဟုတ်/မဟုတ် စစ်ဆေးခြင်း
+      DownloadItem? existingFinished;
+      for (var d in downloads) {
+        if (d.status == 'finished' && d.name.toLowerCase() == lowerName) {
+          existingFinished = d;
+          break;
+        }
+      }
+
+      final diskFile = File('$currentActivePath/$filename');
+      final bool existsOnDisk = diskFile.existsSync();
+
+      if (existingFinished != null || existsOnDisk) {
+        if (!duplicateQueue.any((dup) => dup.name.toLowerCase() == lowerName)) {
+          int existingSize = existingFinished?.sizeBytes ?? 0;
+          if (existingSize <= 0 && existsOnDisk) {
+            try {
+              existingSize = diskFile.lengthSync();
+            } catch (_) {}
+          }
+          duplicateQueue.add(DuplicateItem(
+            url: cleanUrl,
+            name: filename,
+            existingSizeBytes: existingSize,
+            selected: true,
+          ));
+          addedDup = true;
+        }
+        continue;
+      }
+
+      downloads.add(DownloadItem(
+        url: cleanUrl,
+        name: filename,
+        date: "${DateTime.now().hour}:${DateTime.now().minute.toString().padLeft(2, '0')}",
+        savePath: currentActivePath,
+      ));
+      addedNew = true;
     }
-    if (added) {
-      activeTab.value = 'Queue';
-      _fetchSizes();
+
+    if (addedNew || addedDup) {
+      if (addedNew) {
+        activeTab.value = 'Queue';
+        _fetchSizes();
+      }
       notifyListeners();
+    }
+  }
+
+  // 🌟 ရှိပြီးသား ဖိုင်များကို ကျော်သွားရန် (Ignore)
+  void ignoreDuplicates(List<DuplicateItem> items) {
+    final namesToRemove = items.map((e) => e.name.toLowerCase()).toSet();
+    duplicateQueue.removeWhere((d) => namesToRemove.contains(d.name.toLowerCase()));
+    notifyListeners();
+  }
+
+  // 🌟 ရှိပြီးသား ဖိုင်များကို ဖျက်ပြီး အသစ်ပြန်ဒေါင်းရန် (Overwrite)
+  void overwriteDuplicates(List<DuplicateItem> items, {bool autoStart = false}) {
+    if (items.isEmpty) return;
+    final namesToOverwrite = items.map((e) => e.name.toLowerCase()).toSet();
+
+    duplicateQueue.removeWhere((d) => namesToOverwrite.contains(d.name.toLowerCase()));
+
+    for (var dup in items) {
+      final lowerName = dup.name.toLowerCase();
+
+      // Finished စာရင်းထဲမှ အဟောင်းကို ဖယ်ရှားခြင်း
+      downloads.removeWhere((d) => d.status == 'finished' && d.name.toLowerCase() == lowerName);
+
+      // Storage ထဲရှိ ဖိုင်အဟောင်းနှင့် temp ဖိုင်များကို ဖျက်ခြင်း
+      final folder = currentActivePath;
+      final oldFile = File('$folder/${dup.name}');
+      if (oldFile.existsSync()) {
+        try {
+          oldFile.deleteSync();
+        } catch (_) {}
+      }
+      _cleanupTempFiles(folder, dup.name);
+
+      downloads.add(DownloadItem(
+        url: dup.url,
+        name: dup.name,
+        date: "${DateTime.now().hour}:${DateTime.now().minute.toString().padLeft(2, '0')}",
+        savePath: folder,
+      ));
+    }
+
+    activeTab.value = 'Queue';
+    _fetchSizes();
+    notifyListeners();
+
+    if (autoStart && !isDownloading) {
+      _startWorker();
     }
   }
 
@@ -257,7 +368,7 @@ class DownloadEngine extends ChangeNotifier {
   Future<void> _fetchSizes() async {
     final client = HttpClient();
     for (var item in downloads) {
-      if (item.sizeBytes == 0) {
+      if (item.sizeBytes == 0 && item.status != 'finished') {
         try {
           final req = await client.headUrl(Uri.parse(item.url));
           final resp = await req.close();
@@ -487,7 +598,7 @@ class DownloadEngine extends ChangeNotifier {
     }
 
     int nextChunkIdx = 0;
-    int targetThreads = minThreads24G; // 2.4GHz အတွက် 3 Threads ဖြင့် စတင်မည်
+    int targetThreads = minThreads24G;
     int activeWorkers = 0;
     int lowSpeedTicks = 0;
     int totalDownloaded = 0;
