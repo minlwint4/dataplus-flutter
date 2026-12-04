@@ -42,6 +42,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
   bool _wasDownloading = false;
   bool _isVoucherShowing = false;
+  bool _isDuplicateDialogShowing = false;
   VideoPlayerController? _voiceController;
 
   @override
@@ -51,6 +52,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     engine.activeTab.addListener(_handleTabChange);
     engine.addListener(_handleEngineStateChange);
     _updateOrientations(currentTab);
+
+    if (engine.hasDuplicates) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _triggerDuplicateDialog();
+      });
+    }
   }
 
   void _handleTabChange() {
@@ -63,6 +70,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   }
 
   void _handleEngineStateChange() {
+    if (engine.hasDuplicates && !_isDuplicateDialogShowing && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _triggerDuplicateDialog();
+      });
+    }
+
     final bool isDownloading = engine.downloads.any((d) => d.status == 'downloading' || engine.isDownloading);
     final int qCount = engine.downloads.where((d) => d.status != 'finished').length;
     final int fCount = engine.downloads.where((d) => d.status == 'finished').length;
@@ -72,6 +85,201 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     } else if (_wasDownloading && qCount == 0 && fCount > 0) {
       _wasDownloading = false;
       _triggerVoucherAndVoice();
+    }
+  }
+
+  // 🌟 Finished / Storage ထဲတွင် ရှိပြီးသား ဖိုင်အမည်တူ တွေ့ရှိပါက Overwrite / Ignore ရွေးချယ်ခိုင်းခြင်း
+  Future<void> _triggerDuplicateDialog() async {
+    if (!mounted || !engine.hasDuplicates || _isDuplicateDialogShowing) return;
+    _isDuplicateDialogShowing = true;
+
+    try {
+      await showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (context, setModalState) {
+            final dups = List<DuplicateItem>.from(engine.duplicateQueue);
+            final selectedCount = dups.where((d) => d.selected).length;
+            final allSelected = dups.isNotEmpty && selectedCount == dups.length;
+
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1E232B),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: const BorderSide(color: Color(0xFFD97706), width: 1.2),
+              ),
+              titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+              contentPadding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+              title: Row(
+                children: [
+                  const Icon(Icons.file_copy_rounded, color: Color(0xFFF59E0B), size: 22),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      "ဖိုင်ရှိပြီးသား တွေ့ရှိပါသည် (${dups.length})",
+                      style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      "အောက်ပါဖိုင်များသည် Finished / Storage ထဲတွင် ရှိပြီးသား ဖြစ်နေပါသည်။ အစားထိုးဒေါင်းမည် (Overwrite) လား ကျော်သွားမည် (Ignore) လား ရွေးချယ်ပါ -",
+                      style: TextStyle(color: Color(0xFFC9D1D9), fontSize: 12),
+                    ),
+                    if (dups.length > 1) ...[
+                      const SizedBox(height: 6),
+                      InkWell(
+                        onTap: () {
+                          setModalState(() {
+                            final nextVal = !allSelected;
+                            for (var item in dups) {
+                              item.selected = nextVal;
+                            }
+                          });
+                        },
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: Checkbox(
+                                value: allSelected,
+                                activeColor: const Color(0xFF00E676),
+                                side: const BorderSide(color: Color(0xFF8B949E)),
+                                onChanged: (val) {
+                                  setModalState(() {
+                                    final nextVal = val ?? false;
+                                    for (var item in dups) {
+                                      item.selected = nextVal;
+                                    }
+                                  });
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Text(
+                              "အားလုံး ရွေးချယ်မည် (Select All)",
+                              style: TextStyle(color: Color(0xFF58A6FF), fontSize: 12, fontWeight: FontWeight.bold),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 240),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0F1824),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFF30363D)),
+                        ),
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: dups.length,
+                          separatorBuilder: (_, __) => const Divider(color: Color(0xFF21262D), height: 1),
+                          itemBuilder: (context, idx) {
+                            final dup = dups[idx];
+                            return CheckboxListTile(
+                              value: dup.selected,
+                              dense: true,
+                              controlAffinity: ListTileControlAffinity.leading,
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+                              activeColor: const Color(0xFF00E676),
+                              checkColor: Colors.black,
+                              title: Text(
+                                dup.name,
+                                style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: dup.existingSizeBytes > 0
+                                  ? Text(
+                                      "ရှိပြီးသားဆိုဒ်: ${_formatBytes(dup.existingSizeBytes)}",
+                                      style: const TextStyle(color: Color(0xFF8B949E), fontSize: 10.5),
+                                    )
+                                  : null,
+                              onChanged: (val) {
+                                setModalState(() {
+                                  dup.selected = val ?? false;
+                                });
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actionsPadding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+              actions: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Color(0xFF8B949E)),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        onPressed: () {
+                          engine.ignoreDuplicates(dups);
+                          if (engine.downloads.where((d) => d.status != 'finished').isEmpty) {
+                            DownloaderScreen.hasPendingVoucher = false;
+                          }
+                          Navigator.pop(ctx);
+                        },
+                        icon: const Icon(Icons.skip_next_rounded, size: 17, color: Color(0xFFC9D1D9)),
+                        label: const Text(
+                          "Ignore (ကျော်မည်)",
+                          style: TextStyle(color: Color(0xFFC9D1D9), fontWeight: FontWeight.bold, fontSize: 12),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFD97706),
+                          disabledBackgroundColor: const Color(0xFF30363D),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        onPressed: selectedCount > 0
+                            ? () {
+                                final toOverwrite = dups.where((d) => d.selected).toList();
+                                final toIgnore = dups.where((d) => !d.selected).toList();
+                                if (toIgnore.isNotEmpty) {
+                                  engine.ignoreDuplicates(toIgnore);
+                                }
+                                engine.overwriteDuplicates(toOverwrite, autoStart: true);
+                                Navigator.pop(ctx);
+                              }
+                            : null,
+                        icon: const Icon(Icons.refresh_rounded, size: 17, color: Colors.white),
+                        label: Text(
+                          dups.length > 1 ? "Overwrite ($selectedCount)" : "Overwrite (အစားထိုးမည်)",
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      _isDuplicateDialogShowing = false;
     }
   }
 
@@ -602,7 +810,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     .toList();
                 if (urls.isNotEmpty) {
                   engine.addUrls(urls);
-                  engine.startAllQueued();
+                  if (engine.downloads.any((d) => d.status == 'queued')) {
+                    engine.startAllQueued();
+                  }
                 }
               }
               Navigator.pop(ctx);
@@ -961,7 +1171,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   // 🌟 Finished ထဲမှ ဗီဒီယိုများကို Playlist အနေဖြင့် ပေးပို့၍ Built-in Player ဖြင့် ဖွင့်ခြင်း
   Future<void> _openDownloadedFile(DownloadItem item) async {
     final finishedList = engine.downloads.where((d) => d.status == 'finished' && !d.name.toLowerCase().endsWith('.apk')).toList();
-    final int index = finishedList.indexWhere((d) => d.name == item.name);
 
     final folder = item.savePath.isNotEmpty ? item.savePath : engine.currentActivePath;
     var file = File('$folder/${item.name}');
@@ -987,7 +1196,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       return;
     }
 
-    // ဆောက်လုပ်ထားသော playlist ဖိုင်များ စာရင်းကို File objects အဖြစ် ပြောင်းလဲခြင်း
     List<File> playlistFiles = [];
     for (var d in finishedList) {
       final fFolder = d.savePath.isNotEmpty ? d.savePath : engine.currentActivePath;
@@ -1644,7 +1852,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     if (!mounted) return;
     if (_controller != null && _controller!.value.isInitialized) {
       DataPlusVideoPlayerScreen._savedPositions[widget.playlist[_currentIndex].path] = _controller!.value.position;
-      
+
       // ဗီဒီယို ပြီးဆုံးသွားပါက နောက်တစ်ကားသို့ အလိုအလျောက် ကူးပြောင်းပေးခြင်း
       if (_controller!.value.position >= _controller!.value.duration && !_controller!.value.isPlaying) {
         if (_currentIndex < widget.playlist.length - 1) {
