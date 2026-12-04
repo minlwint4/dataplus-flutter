@@ -479,7 +479,6 @@ class DownloadEngine extends ChangeNotifier {
       raf.truncateSync(totalBytes);
     } catch (_) {}
 
-    // ဖိုင်အရွယ်အစားအလိုက် Byte Range Chunk များ ခွဲဝေခြင်း (2MB သို့မဟုတ် 4MB)
     final int chunkSize = (totalBytes < 64 * 1024 * 1024) ? (2 * 1024 * 1024) : (4 * 1024 * 1024);
     final List chunkQueue = [];
     for (int offset = 0; offset < totalBytes; offset += chunkSize) {
@@ -488,7 +487,7 @@ class DownloadEngine extends ChangeNotifier {
     }
 
     int nextChunkIdx = 0;
-    int targetThreads = minThreads24G; // 2.4GHz အတွက် 3 Threads ဖြင့် အရင်စတင်မည်
+    int targetThreads = minThreads24G; // 2.4GHz အတွက် 3 Threads ဖြင့် စတင်မည်
     int activeWorkers = 0;
     int lowSpeedTicks = 0;
     int totalDownloaded = 0;
@@ -522,6 +521,7 @@ class DownloadEngine extends ChangeNotifier {
 
           final req = await pClient.getUrl(Uri.parse(item.url));
           req.headers.add(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+          req.headers.add('X-Threads', '$targetThreads');
           final resp = await req.close();
 
           if (resp.statusCode != HttpStatus.partialContent && resp.statusCode != HttpStatus.ok) {
@@ -569,7 +569,6 @@ class DownloadEngine extends ChangeNotifier {
         final speedBytes = (totalDownloaded - lastDownloaded) / dt;
         final speedMb = speedBytes / (1024 * 1024);
 
-        // 🌟 Wi-Fi မြန်နှုန်းအလိုက် 3 Threads (2.4GHz) နှင့် 8 Threads (5GHz/LAN) အလိုအလျောက် ပြောင်းလဲခြင်း
         if (speedMb >= 10.0) {
           lowSpeedTicks = 0;
           if (targetThreads != maxThreads5G) {
@@ -635,6 +634,7 @@ class DownloadEngine extends ChangeNotifier {
     final finalFile = File('$folder/${item.name}');
 
     final req = await client.getUrl(Uri.parse(item.url));
+    req.headers.add('X-Threads', '1');
     final resp = await req.close();
     if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
       throw HttpException('Failed: ${resp.statusCode}');
@@ -654,7 +654,7 @@ class DownloadEngine extends ChangeNotifier {
       if (dt > 0) {
         final speedBytes = (downloaded - lastDownloaded) / dt;
         final speedMb = speedBytes / (1024 * 1024);
-        item.speed = "${speedMb.toStringAsFixed(1)} MB/s";
+        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (1T)";
         if (totalLen > 0) {
           item.progress = (downloaded / totalLen).clamp(0.0, 0.99);
           if (speedBytes > 0) {
