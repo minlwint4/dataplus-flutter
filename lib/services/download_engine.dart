@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dp_stream_proxy.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -57,10 +58,9 @@ class DownloadEngine extends ChangeNotifier {
   static const int minThreads24G = 3; // 2.4GHz Wi-Fi အတွက် Thread 3 ခု
   static const int maxThreads5G = 8;  // 5GHz Wi-Fi / LAN အတွက် Thread 8 ခု
 
-  // 🔒 4KB Header XOR Scrambling (Flutter ဘက်တွင် တိုက်ရိုက် Scramble လုပ်၍ သိမ်းဆည်းမည်)
+  // 🔒 4KB Header XOR Scrambling bound to the phone's device_id
   static const int _scrambleHeaderSize = 4096;
-  static const String _scrambleKey = 'DP_MEDIA_LOCK_2026_KEY_#9481@X7!';
-  static final Uint8List _scrambleKeyBytes = Uint8List.fromList(utf8.encode(_scrambleKey));
+  Uint8List? _activeDeviceKeyBytes;
 
   String sdDownloadPath = '';
   String storageTarget = 'internal';
@@ -88,16 +88,21 @@ class DownloadEngine extends ChangeNotifier {
     return internalDownloadPath;
   }
 
+  Future<void> _ensureDeviceKeyReady() async {
+    _activeDeviceKeyBytes ??= await DpStreamProxy().getDeviceKeyBytes();
+  }
+
   List<int> _scrambleChunkIfNeeded(List<int> data, int offset, bool enable) {
-    if (!enable || offset >= _scrambleHeaderSize || data.isEmpty) {
+    final keyBytes = _activeDeviceKeyBytes;
+    if (!enable || keyBytes == null || keyBytes.isEmpty || offset >= _scrambleHeaderSize || data.isEmpty) {
       return data;
     }
     final int remaining = _scrambleHeaderSize - offset;
     final int limit = data.length < remaining ? data.length : remaining;
     final Uint8List out = Uint8List.fromList(data);
-    final int keyLen = _scrambleKeyBytes.length;
+    final int keyLen = keyBytes.length;
     for (int i = 0; i < limit; i++) {
-      out[i] = out[i] ^ _scrambleKeyBytes[(offset + i) % keyLen];
+      out[i] = out[i] ^ keyBytes[(offset + i) % keyLen];
     }
     return out;
   }
@@ -566,6 +571,7 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   Future<void> _downloadSmartEngine(DownloadItem item) async {
+    await _ensureDeviceKeyReady();
     final client = HttpClient();
     int totalBytes = item.sizeBytes;
     bool canMultiThread = false;
