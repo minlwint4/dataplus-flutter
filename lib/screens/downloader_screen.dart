@@ -12,6 +12,7 @@ import 'package:screen_brightness/screen_brightness.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
 import '../services/download_engine.dart';
 import '../services/dp_stream_proxy.dart';
+import '../services/watch_history_service.dart';
 import '../main.dart';
 
 class DownloaderScreen extends StatefulWidget {
@@ -42,6 +43,7 @@ class DownloaderScreen extends StatefulWidget {
 
 class _DownloaderScreenState extends State<DownloaderScreen> {
   final engine = DownloadEngine();
+  final watchHistory = WatchHistoryService();
   late String currentTab;
 
   bool _wasDownloading = false;
@@ -55,12 +57,20 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     currentTab = engine.activeTab.value;
     engine.activeTab.addListener(_handleTabChange);
     engine.addListener(_handleEngineStateChange);
+    watchHistory.addListener(_handleWatchHistoryChanged);
+    watchHistory.init();
     _updateOrientations(currentTab);
 
     if (engine.hasDuplicates) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _triggerDuplicateDialog();
       });
+    }
+  }
+
+  void _handleWatchHistoryChanged() {
+    if (mounted) {
+      setState(() {});
     }
   }
 
@@ -638,6 +648,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   @override
   void dispose() {
     _stopVoicePlayback();
+    watchHistory.removeListener(_handleWatchHistoryChanged);
     engine.removeListener(_handleEngineStateChange);
     engine.activeTab.removeListener(_handleTabChange);
     SystemChrome.setPreferredOrientations([
@@ -1085,7 +1096,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   Future<void> _openDownloadedFile(DownloadItem item) async {
     final finishedList = engine.downloads
         .where((d) => d.status == 'finished' && !d.name.toLowerCase().endsWith('.apk'))
-        .toList();
+        .toList()
+      ..sort((a, b) => DownloadEngine.naturalCompare(a.name, b.name));
 
     final folder = item.savePath.isNotEmpty ? item.savePath : engine.currentActivePath;
     var file = File('$folder/${item.name}');
@@ -1159,6 +1171,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           (currentTab == 'Finished' && d.status == 'finished') ||
           (currentTab == 'Queue' && d.status != 'finished')
         ).toList();
+        if (currentTab == 'Finished') {
+          currentList.sort((a, b) => DownloadEngine.naturalCompare(a.name, b.name));
+        }
+        final selectedItems = currentList.where((d) => d.isSelected).toList();
 
         final totalQueueBytes = engine.downloads
             .where((d) => d.status != 'finished')
@@ -1371,31 +1387,58 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                               minimumSize: const Size(0, 28),
                               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
                             ),
-                            onPressed: () {
-                              setState(() {
-                                final selectVal = !currentList.every((d) => d.isSelected);
-                                for (var d in currentList) {
-                                  d.isSelected = selectVal;
-                                }
-                              });
-                            },
-                            child: const Text("Select All", style: TextStyle(color: Color(0xFF58A6FF), fontSize: 11)),
+                            onPressed: currentList.isEmpty
+                                ? null
+                                : () {
+                                    setState(() {
+                                      final selectVal = !currentList.every((d) => d.isSelected);
+                                      for (var d in currentList) {
+                                        d.isSelected = selectVal;
+                                      }
+                                    });
+                                  },
+                            child: Text(
+                              currentList.isNotEmpty && currentList.every((d) => d.isSelected)
+                                  ? "Unselect"
+                                  : "Select All",
+                              style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 11),
+                            ),
                           ),
                           const SizedBox(width: 8),
                           IconButton(
                             onPressed: () {
-                              final selectedItems = currentList.where((d) => d.isSelected).toList();
-                              final itemsToDelete = selectedItems.isNotEmpty ? selectedItems : currentList;
-                              if (itemsToDelete.isNotEmpty) {
-                                _confirmDelete(
-                                  items: itemsToDelete,
-                                  title: currentTab == 'Finished' ? "ဗီဒီယိုစာရင်း ရှင်းလင်းမည်" : "ဆိုင်းငံ့စာရင်း ရှင်းလင်းမည်",
-                                  isFinishedTab: currentTab == 'Finished',
+                              if (selectedItems.isEmpty) {
+                                ScaffoldMessenger.of(context).clearSnackBars();
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      "⚠️ ဖျက်မည့်ဖိုင်ကို အရင်ရွေးချယ်ပါ (အားလုံးဖျက်လိုပါက Select All ကို အရင်နှိပ်ပါ)",
+                                      style: TextStyle(color: Colors.white, fontSize: 12),
+                                    ),
+                                    backgroundColor: Color(0xFF1E293B),
+                                    duration: Duration(seconds: 2),
+                                  ),
                                 );
+                                return;
                               }
+                              _confirmDelete(
+                                items: selectedItems,
+                                title: currentTab == 'Finished'
+                                    ? "ရွေးထားသော ဗီဒီယိုများ ဖျက်မည် (${selectedItems.length})"
+                                    : "ရွေးထားသော ဆိုင်းငံ့စာရင်း ဖျက်မည် (${selectedItems.length})",
+                                isFinishedTab: currentTab == 'Finished',
+                              );
                             },
-                            icon: const Icon(Icons.delete_sweep_rounded, color: Color(0xFFF85149), size: 26),
-                            tooltip: "Clear All",
+                            icon: Icon(
+                              Icons.delete_sweep_rounded,
+                              color: selectedItems.isNotEmpty
+                                  ? const Color(0xFFF85149)
+                                  : const Color(0xFF6E7681),
+                              size: 26,
+                            ),
+                            tooltip: selectedItems.isNotEmpty
+                                ? "ရွေးထားသည်များ ဖျက်မည် (${selectedItems.length})"
+                                : "ဖျက်မည့်ဖိုင်ကို အရင်ရွေးပါ",
                             padding: EdgeInsets.zero,
                             constraints: const BoxConstraints(),
                           ),
@@ -1529,9 +1572,53 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                         ),
                                       ] else ...[
                                         const SizedBox(height: 4),
-                                        Padding(
-                                          padding: const EdgeInsets.only(left: 38),
-                                          child: Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                        Builder(
+                                          builder: (_) {
+                                            final wp = isApk ? null : watchHistory.getProgress(item.name);
+                                            String fmtMs(int ms) {
+                                              final d = Duration(milliseconds: ms);
+                                              final h = d.inHours;
+                                              final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+                                              final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+                                              return h > 0 ? "$h:$m:$s" : "$m:$s";
+                                            }
+                                            return Padding(
+                                              padding: const EdgeInsets.only(left: 38),
+                                              child: Column(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                children: [
+                                                  Row(
+                                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                    children: [
+                                                      Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                                      if (wp != null && wp.isCompleted)
+                                                        const Text(
+                                                          "ကြည့်ပြီး ✓",
+                                                          style: TextStyle(color: Color(0xFF00E676), fontSize: 10.5, fontWeight: FontWeight.bold),
+                                                        )
+                                                      else if (wp != null && wp.hasResumePoint)
+                                                        Text(
+                                                          "ကြည့်လက်စ ${fmtMs(wp.posMs)} / ${fmtMs(wp.durMs)}",
+                                                          style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 10.5, fontWeight: FontWeight.w600),
+                                                        ),
+                                                    ],
+                                                  ),
+                                                  if (wp != null && (wp.hasResumePoint || wp.isCompleted)) ...[
+                                                    const SizedBox(height: 4),
+                                                    ClipRRect(
+                                                      borderRadius: BorderRadius.circular(2),
+                                                      child: LinearProgressIndicator(
+                                                        value: wp.isCompleted ? 1.0 : wp.ratio,
+                                                        backgroundColor: const Color(0xFF21262D),
+                                                        color: wp.isCompleted ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
+                                                        minHeight: 3,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            );
+                                          },
                                         ),
                                       ],
                                     ],
@@ -1645,8 +1732,6 @@ class DataPlusVideoPlayerScreen extends StatefulWidget {
     required this.initialIndex,
   });
 
-  static final Map<String, Duration> _savedPositions = {};
-
   @override
   State<DataPlusVideoPlayerScreen> createState() => _DataPlusVideoPlayerScreenState();
 }
@@ -1711,7 +1796,16 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _initNativeControlsAndStart();
   }
 
+  void _saveCurrentWatchPosition({bool flushNow = false}) {
+    if (_duration <= Duration.zero || _currentIndex < 0 || _currentIndex >= widget.playlist.length) {
+      return;
+    }
+    final fileName = widget.playlist[_currentIndex].path.split('/').last;
+    WatchHistoryService().updateProgress(fileName, _position, _duration, flushNow: flushNow);
+  }
+
   Future<void> _initNativeControlsAndStart() async {
+    await WatchHistoryService().init();
     // Allow libmpv software audio boost up to 200% (like MX Player SW boost)
     try {
       if (_player.platform is NativePlayer) {
@@ -1758,7 +1852,9 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _subs.add(_player.stream.playing.listen((playing) {
       if (!mounted) return;
       setState(() => _isPlaying = playing);
-      if (playing && _showControls) {
+      if (!playing) {
+        _saveCurrentWatchPosition(flushNow: true);
+      } else if (_showControls) {
         _startHideTimer();
       }
     }));
@@ -1778,21 +1874,25 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       });
       if (!_didRestorePosition && dur > const Duration(seconds: 10)) {
         _didRestorePosition = true;
-        final file = widget.playlist[_currentIndex];
-        final savedPos = DataPlusVideoPlayerScreen._savedPositions[file.path];
-        if (savedPos != null && savedPos > const Duration(seconds: 2) && savedPos < dur - const Duration(seconds: 5)) {
-          _player.seek(savedPos);
-          _showHud(Icons.restore_rounded, "ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${_formatDuration(savedPos)})");
+        final fileName = widget.playlist[_currentIndex].path.split('/').last;
+        final wp = WatchHistoryService().getProgress(fileName);
+        if (wp != null && wp.hasResumePoint) {
+          final savedPos = Duration(milliseconds: wp.posMs);
+          if (savedPos > const Duration(seconds: 2) && savedPos < dur - const Duration(seconds: 5)) {
+            _player.seek(savedPos);
+            _showHud(Icons.restore_rounded, "ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${_formatDuration(savedPos)})");
+          }
         }
       }
     }));
 
     _subs.add(_player.stream.position.listen((pos) {
       if (!mounted) return;
+      _position = pos;
       if (_duration > Duration.zero) {
-        DataPlusVideoPlayerScreen._savedPositions[widget.playlist[_currentIndex].path] = pos;
+        _saveCurrentWatchPosition(flushNow: false);
       }
-      setState(() => _position = pos);
+      setState(() {});
     }));
 
     _subs.add(_player.stream.tracks.listen((tracks) {
@@ -1807,6 +1907,10 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
     _subs.add(_player.stream.completed.listen((completed) {
       if (!mounted || !completed || _isAdvancingNext) return;
+      if (_duration > Duration.zero) {
+        final fileName = widget.playlist[_currentIndex].path.split('/').last;
+        WatchHistoryService().markCompleted(fileName, _duration);
+      }
       if (_currentIndex < widget.playlist.length - 1) {
         _isAdvancingNext = true;
         _playNext();
@@ -1978,6 +2082,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
   void _playPrevious() {
     if (_currentIndex > 0) {
+      _saveCurrentWatchPosition(flushNow: true);
       _currentIndex--;
       _loadCurrentVideo();
     } else {
@@ -1987,6 +2092,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
   void _playNext() {
     if (_currentIndex < widget.playlist.length - 1) {
+      _saveCurrentWatchPosition(flushNow: true);
       _currentIndex++;
       _loadCurrentVideo();
     } else {
@@ -2185,6 +2291,8 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
   @override
   void dispose() {
+    _saveCurrentWatchPosition(flushNow: true);
+    WatchHistoryService().flushSync();
     _hideTimer?.cancel();
     _hudTimer?.cancel();
     for (final s in _subs) {
