@@ -17,7 +17,9 @@ class OfflineCacheService {
     '192.168.1.50',
   ];
 
-  static const String _userNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
+  static const String _hiddenSystemDir = '/storage/emulated/0/Download/.Dataplus';
+  static const String _userNameFilePath = '/storage/emulated/0/Download/.Dataplus/user_name.txt';
+  static const String _oldUserNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
 
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
 
@@ -53,7 +55,25 @@ class OfflineCacheService {
 
   Future<void> _initDirectories() async {
     try {
-      final base = Directory('/storage/emulated/0/Download/DataPlus/.cache');
+      final hiddenParent = Directory(_hiddenSystemDir);
+      if (!await hiddenParent.exists()) {
+        await hiddenParent.create(recursive: true);
+      }
+      final parentNoMedia = File('${hiddenParent.path}/.nomedia');
+      if (!await parentNoMedia.exists()) {
+        try { await parentNoMedia.writeAsString(''); } catch (_) {}
+      }
+
+      final base = Directory('$_hiddenSystemDir/.cache');
+      final oldBase = Directory('/storage/emulated/0/Download/DataPlus/.cache');
+
+      // Migrate existing cache folder from Download/DataPlus/.cache to Download/.Dataplus/.cache
+      if (!await base.exists() && await oldBase.exists()) {
+        try {
+          await oldBase.rename(base.path);
+        } catch (_) {}
+      }
+
       if (!await base.exists()) {
         await base.create(recursive: true);
       }
@@ -223,6 +243,15 @@ class OfflineCacheService {
           return fName;
         }
       }
+
+      final oldF = File(_oldUserNameFilePath);
+      if (await oldF.exists()) {
+        final fName = (await oldF.readAsString()).trim();
+        if (!_isInvalidUserName(fName)) {
+          await _saveUserName(fName);
+          return fName;
+        }
+      }
     } catch (_) {}
 
     return '';
@@ -238,11 +267,15 @@ class OfflineCacheService {
     } catch (_) {}
 
     try {
-      final dir = Directory('/storage/emulated/0/Download/DataPlus');
+      final dir = Directory(_hiddenSystemDir);
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
       await File(_userNameFilePath).writeAsString(clean);
+      final oldF = File(_oldUserNameFilePath);
+      if (await oldF.exists()) {
+        try { await oldF.delete(); } catch (_) {}
+      }
     } catch (_) {}
   }
 
