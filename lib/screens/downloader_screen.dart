@@ -653,56 +653,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     return "${mb.toStringAsFixed(1)} MB";
   }
 
-  Future<void> _openDefaultAppsSettings() async {
-    final List<AndroidIntent> candidateIntents = [
-      const AndroidIntent(
-        action: 'android.intent.action.MAIN',
-        package: 'com.miui.securitycenter',
-        componentName: 'com.miui.appmanager.AppManagerMainActivity',
-        flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
-      ),
-      const AndroidIntent(
-        action: 'android.settings.MANAGE_DEFAULT_APPS_SETTINGS',
-        flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
-      ),
-      const AndroidIntent(
-        action: 'android.settings.MANAGE_APPLICATIONS_SETTINGS',
-        flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
-      ),
-      const AndroidIntent(
-        action: 'android.settings.APPLICATION_SETTINGS',
-        flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
-      ),
-      const AndroidIntent(
-        action: 'android.settings.SETTINGS',
-        flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
-      ),
-    ];
-
-    for (final intent in candidateIntents) {
-      try {
-        final bool? canResolve = await intent.canResolveActivity();
-        if (canResolve == true) {
-          await intent.launch();
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  "ℹ️ ညာဘက်အပေါ်ထောင့် (⋮) > 'Other settings' > 'Default apps' ကို နှိပ်၍ Play video ကို ရွေးပါ",
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                ),
-                duration: Duration(seconds: 5),
-                backgroundColor: Color(0xFF1E293B),
-              ),
-            );
-          }
-          return;
-        }
-      } catch (_) {}
-    }
-  }
-
   Future<void> _showAddUrlDialog() async {
     final textController = TextEditingController();
     try {
@@ -907,35 +857,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         label: const Text("Update စစ်မည်", style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold)),
                       )
                     ],
-                  ),
-                  const Divider(color: Color(0xFF30363D), height: 18),
-                  const Text(
-                    "Default Apps (Video Player / Browser ရွေးရန်):",
-                    style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 3),
-                  const Text(
-                    "Manage apps > (⋮) Other settings > Default apps သို့ ဖွင့်ရန်:",
-                    style: TextStyle(color: Color(0xFF8B949E), fontSize: 11),
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF8B5CF6),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                      ),
-                      onPressed: () async {
-                        await _openDefaultAppsSettings();
-                      },
-                      icon: const Icon(Icons.video_settings_rounded, size: 16, color: Colors.white),
-                      label: const Text(
-                        "Default Apps (Play video / Browser) ရွေးမည်",
-                        style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold),
-                      ),
-                    ),
                   ),
                   const Divider(color: Color(0xFF30363D), height: 18),
                   Column(
@@ -1170,13 +1091,16 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     var file = File('$folder/${item.name}');
 
     if (!await file.exists()) {
-      final altFolder = (folder == DownloadEngine.internalDownloadPath)
-          ? '${engine.sdDownloadPath}/Download/.Dataplus'
-          : DownloadEngine.internalDownloadPath;
-      final altFile = File('$altFolder/${item.name}');
-      if (await altFile.exists()) {
-        file = altFile;
-      } else {
+      bool found = false;
+      for (final candidateDir in engine.allSearchPaths) {
+        final altFile = File('$candidateDir/${item.name}');
+        if (await altFile.exists()) {
+          file = altFile;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('⚠️ ဖုန်းထဲတွင် ဖိုင်မတွေ့ရှိတော့ပါ။')));
         }
@@ -1195,11 +1119,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       final fFolder = d.savePath.isNotEmpty ? d.savePath : engine.currentActivePath;
       var fFile = File('$fFolder/${d.name}');
       if (!fFile.existsSync()) {
-        final altFolder = (fFolder == DownloadEngine.internalDownloadPath)
-            ? '${engine.sdDownloadPath}/Download/.Dataplus'
-            : DownloadEngine.internalDownloadPath;
-        final altFile = File('$altFolder/${d.name}');
-        if (altFile.existsSync()) fFile = altFile;
+        for (final candidateDir in engine.allSearchPaths) {
+          final altFile = File('$candidateDir/${d.name}');
+          if (altFile.existsSync()) {
+            fFile = altFile;
+            break;
+          }
+        }
       }
       if (fFile.existsSync()) {
         playlistFiles.add(fFile);
