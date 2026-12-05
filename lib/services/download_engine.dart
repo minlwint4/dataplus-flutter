@@ -162,16 +162,19 @@ class DownloadEngine extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _ensureDirectoryAndNoMedia(String path) async {
+  Future<void> _ensureDownloadDirectory(String path) async {
     final dir = Directory(path);
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    final noMedia = File('${dir.path}/.nomedia');
-    if (!await noMedia.exists()) {
-      try {
-        await noMedia.create();
-      } catch (_) {}
+    // DataPlus ဖိုဒါ (Internal / SD) ထဲတွင် အရင်ဗားရှင်းမှ ကျန်ခဲ့သော .nomedia ရှိပါက ဖျက်ပေးမည်
+    if (path.endsWith('/DataPlus')) {
+      final noMedia = File('${dir.path}/.nomedia');
+      if (await noMedia.exists()) {
+        try {
+          await noMedia.delete();
+        } catch (_) {}
+      }
     }
   }
 
@@ -192,7 +195,18 @@ class DownloadEngine extends ChangeNotifier {
           storageTarget = 'internal';
         }
 
-        await _ensureDirectoryAndNoMedia(currentActivePath);
+        await _ensureDownloadDirectory(currentActivePath);
+        if (isSdAvailable && sdDownloadPath.isNotEmpty) {
+          final sdDataPlus = Directory('$sdDownloadPath/Download/DataPlus');
+          if (await sdDataPlus.exists()) {
+            final sdNoMedia = File('${sdDataPlus.path}/.nomedia');
+            if (await sdNoMedia.exists()) {
+              try {
+                await sdNoMedia.delete();
+              } catch (_) {}
+            }
+          }
+        }
         await _scanLocalFiles();
         notifyListeners();
       }
@@ -239,7 +253,7 @@ class DownloadEngine extends ChangeNotifier {
     if (target == 'sdcard' && !isSdAvailable) return;
     storageTarget = target;
 
-    await _ensureDirectoryAndNoMedia(currentActivePath);
+    await _ensureDownloadDirectory(currentActivePath);
 
     for (var item in downloads) {
       if (item.status == 'queued' || item.status == 'paused') {
@@ -568,7 +582,7 @@ class DownloadEngine extends ChangeNotifier {
         notifyListeners();
 
         try {
-          await _ensureDirectoryAndNoMedia(item.savePath);
+          await _ensureDownloadDirectory(item.savePath);
           await _downloadSmartEngine(item);
           if (!item.isPaused && !item.isCanceled) {
             item.status = 'finished';
