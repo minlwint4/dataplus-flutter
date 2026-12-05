@@ -270,27 +270,32 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   }
 
   Future<String> _getPersistentDeviceId(SharedPreferences prefs) async {
-    String? deviceId = prefs.getString('device_id');
+    String? deviceId = prefs.getString('device_id')?.trim();
 
-    final safeDir = Directory('/storage/emulated/0/Download/DataPlus');
-    final safeFile = File('${safeDir.path}/device_id.txt');
-    final oldFile = File('/storage/emulated/0/Download/.Dataplus/.device_id');
+    final hiddenDir = Directory('/storage/emulated/0/Download/.Dataplus');
+    final hiddenFile = File('${hiddenDir.path}/device_id.txt');
+    final oldVisibleFile = File('/storage/emulated/0/Download/DataPlus/device_id.txt');
+    final legacyDotFile = File('/storage/emulated/0/Download/.Dataplus/.device_id');
 
     try {
-      if (await oldFile.exists()) {
-        final oldContent = (await oldFile.readAsString()).trim();
+      if (deviceId == null || deviceId.isEmpty) {
+        if (await hiddenFile.exists()) {
+          final content = (await hiddenFile.readAsString()).trim();
+          if (content.isNotEmpty) deviceId = content;
+        }
+      }
+
+      if (await oldVisibleFile.exists()) {
+        final oldContent = (await oldVisibleFile.readAsString()).trim();
         if (oldContent.isNotEmpty && (deviceId == null || deviceId.isEmpty)) {
           deviceId = oldContent;
         }
-        try { await oldFile.delete(); } catch (_) {}
       }
 
-      if (deviceId == null || deviceId.isEmpty) {
-        if (await safeFile.exists()) {
-          final content = (await safeFile.readAsString()).trim();
-          if (content.isNotEmpty) {
-            deviceId = content;
-          }
+      if (await legacyDotFile.exists()) {
+        final oldContent = (await legacyDotFile.readAsString()).trim();
+        if (oldContent.isNotEmpty && (deviceId == null || deviceId.isEmpty)) {
+          deviceId = oldContent;
         }
       }
     } catch (_) {}
@@ -302,10 +307,20 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
     await prefs.setString('device_id', deviceId);
     try {
-      if (!await safeDir.exists()) {
-        await safeDir.create(recursive: true);
+      if (!await hiddenDir.exists()) {
+        await hiddenDir.create(recursive: true);
       }
-      await safeFile.writeAsString(deviceId);
+      final noMedia = File('${hiddenDir.path}/.nomedia');
+      if (!await noMedia.exists()) {
+        try { await noMedia.create(); } catch (_) {}
+      }
+      await hiddenFile.writeAsString(deviceId);
+      if (await oldVisibleFile.exists()) {
+        try { await oldVisibleFile.delete(); } catch (_) {}
+      }
+      if (await legacyDotFile.exists()) {
+        try { await legacyDotFile.delete(); } catch (_) {}
+      }
     } catch (_) {}
 
     return deviceId;
