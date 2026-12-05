@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dp_stream_proxy.dart';
+import 'watch_history_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -55,6 +56,30 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   static const String internalDownloadPath = '/storage/emulated/0/Download/DataPlus';
+
+  /// Natural alphanumeric comparator so "Ep 2.mp4" comes before "Ep 10.mp4".
+  static final RegExp _naturalTokenRegex = RegExp(r'(\d+|\D+)');
+  static int naturalCompare(String a, String b) {
+    final aTokens = _naturalTokenRegex.allMatches(a).map((m) => m.group(0)!).toList();
+    final bTokens = _naturalTokenRegex.allMatches(b).map((m) => m.group(0)!).toList();
+    final minLen = aTokens.length < bTokens.length ? aTokens.length : bTokens.length;
+
+    for (int i = 0; i < minLen; i++) {
+      final at = aTokens[i];
+      final bt = bTokens[i];
+      final aNum = BigInt.tryParse(at);
+      final bNum = BigInt.tryParse(bt);
+      if (aNum != null && bNum != null) {
+        final cmp = aNum.compareTo(bNum);
+        if (cmp != 0) return cmp;
+        if (at.length != bt.length) return at.length.compareTo(bt.length);
+      } else {
+        final cmp = at.toLowerCase().compareTo(bt.toLowerCase());
+        if (cmp != 0) return cmp;
+      }
+    }
+    return aTokens.length.compareTo(bTokens.length);
+  }
   static const String legacyInternalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
   static const Set<String> _allowedFinishedExtensions = {
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
@@ -505,6 +530,7 @@ class DownloadEngine extends ChangeNotifier {
           }
           _cleanupTempFiles(folder, item.name);
         }
+        WatchHistoryService().removeByFileName(item.name);
       }
       downloads.remove(item);
     }
