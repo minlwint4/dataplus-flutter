@@ -25,6 +25,9 @@ dependencies:
   screen_brightness: ^0.2.2+1
   flutter_volume_controller: ^1.3.4
 
+dependency_overrides:
+  media_kit_libs_android_video: 1.3.6
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
