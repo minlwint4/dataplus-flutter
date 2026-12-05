@@ -54,7 +54,12 @@ class DownloadEngine extends ChangeNotifier {
     updateStorageInfo();
   }
 
-  static const String internalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
+  static const String internalDownloadPath = '/storage/emulated/0/Download/DataPlus';
+  static const String legacyInternalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
+  static const Set<String> _allowedFinishedExtensions = {
+    '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
+    '.wmv', '.m4v', '.3gp', '.mpg', '.mpeg', '.mp3', '.m4a', '.apk',
+  };
   static const int minThreads24G = 3; // 2.4GHz Wi-Fi အတွက် Thread 3 ခု
   static const int maxThreads5G = 8;  // 5GHz Wi-Fi / LAN အတွက် Thread 8 ခု
 
@@ -83,9 +88,35 @@ class DownloadEngine extends ChangeNotifier {
 
   String get currentActivePath {
     if (storageTarget == 'sdcard' && isSdAvailable && sdDownloadPath.isNotEmpty) {
-      return '$sdDownloadPath/Download/.Dataplus';
+      return '$sdDownloadPath/Download/DataPlus';
     }
     return internalDownloadPath;
+  }
+
+  List<String> get allSearchPaths {
+    final paths = <String>[
+      internalDownloadPath,
+      legacyInternalDownloadPath,
+    ];
+    if (isSdAvailable && sdDownloadPath.isNotEmpty) {
+      paths.add('$sdDownloadPath/Download/DataPlus');
+      paths.add('$sdDownloadPath/Download/.Dataplus');
+    }
+    return paths;
+  }
+
+  bool _isAllowedFinishedFile(String name) {
+    final lower = name.toLowerCase();
+    if (lower.startsWith('.') ||
+        lower == '.nomedia' ||
+        lower == 'dataplus_update.apk' ||
+        lower.endsWith('.tmp') ||
+        lower.contains('.part')) {
+      return false;
+    }
+    final dot = lower.lastIndexOf('.');
+    if (dot == -1) return false;
+    return _allowedFinishedExtensions.contains(lower.substring(dot));
   }
 
   Future<void> _ensureDeviceKeyReady() async {
@@ -169,10 +200,7 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   Future<void> _scanLocalFiles() async {
-    final paths = [internalDownloadPath];
-    if (isSdAvailable && sdDownloadPath.isNotEmpty) {
-      paths.add('$sdDownloadPath/Download/.Dataplus');
-    }
+    final paths = allSearchPaths;
 
     bool hasNew = false;
     for (var path in paths) {
@@ -182,14 +210,11 @@ class DownloadEngine extends ChangeNotifier {
         for (var f in files) {
           if (f is File) {
             final name = f.path.split('/').last;
-            if (name.startsWith('.') ||
-                name == '.nomedia' ||
-                name.endsWith('.tmp') ||
-                name.contains('.part')) {
+            if (!_isAllowedFinishedFile(name)) {
               continue;
             }
 
-            if (!downloads.any((d) => d.name == name && d.status == 'finished')) {
+            if (!downloads.any((d) => d.name.toLowerCase() == name.toLowerCase() && d.status == 'finished')) {
               final stat = f.statSync();
               downloads.add(DownloadItem(
                 url: 'local_file',
@@ -280,8 +305,18 @@ class DownloadEngine extends ChangeNotifier {
         }
       }
 
-      final diskFile = File('$currentActivePath/$filename');
-      final bool existsOnDisk = diskFile.existsSync();
+      File diskFile = File('$currentActivePath/$filename');
+      bool existsOnDisk = diskFile.existsSync();
+      if (!existsOnDisk) {
+        for (final p in allSearchPaths) {
+          final candidate = File('$p/$filename');
+          if (candidate.existsSync()) {
+            diskFile = candidate;
+            existsOnDisk = true;
+            break;
+          }
+        }
+      }
 
       if (existingFinished != null || existsOnDisk) {
         if (!duplicateQueue.any((dup) => dup.name.toLowerCase() == lowerName)) {
@@ -338,13 +373,15 @@ class DownloadEngine extends ChangeNotifier {
       downloads.removeWhere((d) => d.status == 'finished' && d.name.toLowerCase() == lowerName);
 
       final folder = currentActivePath;
-      final oldFile = File('$folder/${dup.name}');
-      if (oldFile.existsSync()) {
-        try {
-          oldFile.deleteSync();
-        } catch (_) {}
+      for (final p in allSearchPaths) {
+        final oldFile = File('$p/${dup.name}');
+        if (oldFile.existsSync()) {
+          try {
+            oldFile.deleteSync();
+          } catch (_) {}
+        }
+        _cleanupTempFiles(p, dup.name);
       }
-      _cleanupTempFiles(folder, dup.name);
 
       downloads.add(DownloadItem(
         url: dup.url,
@@ -440,24 +477,20 @@ class DownloadEngine extends ChangeNotifier {
 
   void deleteFinishedItems(List<DownloadItem> items, {required bool deleteActualFile}) {
     for (var item in items) {
-      if (deleteActualFile) {
-        final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
-        final file = File('$folder/${item.name}');
-        if (file.existsSync()) {
-          try {
-            file.deleteSync();
-          } catch (_) {}
+      if (deleteActualFile && _isAllowedFinishedFile(item.name)) {
+        final foldersToCheck = <String>{
+          if (item.savePath.isNotEmpty) item.savePath,
+          ...allSearchPaths,
+        };
+        for (final folder in foldersToCheck) {
+          final file = File('$folder/${item.name}');
+          if (file.existsSync()) {
+            try {
+              file.deleteSync();
+            } catch (_) {}
+          }
+          _cleanupTempFiles(folder, item.name);
         }
-        final altFolder = (folder == internalDownloadPath)
-            ? '$sdDownloadPath/Download/.Dataplus'
-            : internalDownloadPath;
-        final altFile = File('$altFolder/${item.name}');
-        if (altFile.existsSync()) {
-          try {
-            altFile.deleteSync();
-          } catch (_) {}
-        }
-        _cleanupTempFiles(folder, item.name);
       }
       downloads.remove(item);
     }
