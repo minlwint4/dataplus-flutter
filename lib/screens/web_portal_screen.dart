@@ -32,8 +32,11 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     'http://127.0.0.1:1000',
   ];
 
-  static const String _userNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
-  static const String _deviceIdFilePath = '/storage/emulated/0/Download/DataPlus/device_id.txt';
+  static const String _hiddenSystemDir = '/storage/emulated/0/Download/.Dataplus';
+  static const String _userNameFilePath = '/storage/emulated/0/Download/.Dataplus/user_name.txt';
+  static const String _oldUserNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
+  static const String _deviceIdFilePath = '/storage/emulated/0/Download/.Dataplus/device_id.txt';
+  static const String _oldVisibleDeviceIdFilePath = '/storage/emulated/0/Download/DataPlus/device_id.txt';
   static const String _oldDeviceIdFilePath = '/storage/emulated/0/Download/.Dataplus/.device_id';
 
   @override
@@ -249,27 +252,30 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   Future<String> _getPersistentDeviceId() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      String? deviceId = prefs.getString('device_id');
+      String? deviceId = prefs.getString('device_id')?.trim();
 
-      final safeDir = Directory('/storage/emulated/0/Download/DataPlus');
-      final safeFile = File(_deviceIdFilePath);
-      final oldFile = File(_oldDeviceIdFilePath);
+      final hiddenDir = Directory(_hiddenSystemDir);
+      final hiddenFile = File(_deviceIdFilePath);
+      final oldVisibleFile = File(_oldVisibleDeviceIdFilePath);
+      final oldDotFile = File(_oldDeviceIdFilePath);
 
       try {
-        if (await oldFile.exists()) {
-          final oldContent = (await oldFile.readAsString()).trim();
+        if (deviceId == null || deviceId.isEmpty) {
+          if (await hiddenFile.exists()) {
+            final content = (await hiddenFile.readAsString()).trim();
+            if (content.isNotEmpty) deviceId = content;
+          }
+        }
+        if (await oldVisibleFile.exists()) {
+          final oldContent = (await oldVisibleFile.readAsString()).trim();
           if (oldContent.isNotEmpty && (deviceId == null || deviceId.isEmpty)) {
             deviceId = oldContent;
           }
-          try { await oldFile.delete(); } catch (_) {}
         }
-
-        if (deviceId == null || deviceId.isEmpty) {
-          if (await safeFile.exists()) {
-            final content = (await safeFile.readAsString()).trim();
-            if (content.isNotEmpty) {
-              deviceId = content;
-            }
+        if (await oldDotFile.exists()) {
+          final oldContent = (await oldDotFile.readAsString()).trim();
+          if (oldContent.isNotEmpty && (deviceId == null || deviceId.isEmpty)) {
+            deviceId = oldContent;
           }
         }
       } catch (_) {}
@@ -281,10 +287,20 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
       await prefs.setString('device_id', deviceId);
       try {
-        if (!await safeDir.exists()) {
-          await safeDir.create(recursive: true);
+        if (!await hiddenDir.exists()) {
+          await hiddenDir.create(recursive: true);
         }
-        await safeFile.writeAsString(deviceId);
+        final noMedia = File('${hiddenDir.path}/.nomedia');
+        if (!await noMedia.exists()) {
+          try { await noMedia.create(); } catch (_) {}
+        }
+        await hiddenFile.writeAsString(deviceId);
+        if (await oldVisibleFile.exists()) {
+          try { await oldVisibleFile.delete(); } catch (_) {}
+        }
+        if (await oldDotFile.exists()) {
+          try { await oldDotFile.delete(); } catch (_) {}
+        }
       } catch (_) {}
 
       return deviceId;
@@ -672,12 +688,16 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('customer_name', cleanName);
 
-      final dir = Directory('/storage/emulated/0/Download/DataPlus');
+      final dir = Directory(_hiddenSystemDir);
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
       final file = File(_userNameFilePath);
       await file.writeAsString(cleanName);
+      final oldFile = File(_oldUserNameFilePath);
+      if (await oldFile.exists()) {
+        try { await oldFile.delete(); } catch (_) {}
+      }
     } catch (_) {}
   }
 
@@ -691,6 +711,15 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
       if (await file.exists()) {
         final name = (await file.readAsString()).trim();
         if (name.isNotEmpty && name.toUpperCase() != 'GUEST') return name;
+      }
+
+      final oldFile = File(_oldUserNameFilePath);
+      if (await oldFile.exists()) {
+        final name = (await oldFile.readAsString()).trim();
+        if (name.isNotEmpty && name.toUpperCase() != 'GUEST') {
+          await _saveUserNamePermanently(name);
+          return name;
+        }
       }
     } catch (_) {}
     return null;
