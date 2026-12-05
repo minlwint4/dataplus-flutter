@@ -8,6 +8,8 @@ import 'package:android_intent_plus/android_intent.dart';
 import 'package:android_intent_plus/flag.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:screen_brightness/screen_brightness.dart';
+import 'package:flutter_volume_controller/flutter_volume_controller.dart';
 import '../services/download_engine.dart';
 import '../services/dp_stream_proxy.dart';
 import '../main.dart';
@@ -1793,24 +1795,29 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       }
     } catch (_) {}
 
-    // Read current Android hardware brightness if native channel supports it
+    // Read current Android hardware brightness via screen_brightness plugin (no MainActivity.kt needed)
     try {
-      final b = await _platformChannel.invokeMethod('getBrightness');
-      if (b is num) {
-        _hasNativeBrightness = true;
-        _brightness = b.toDouble().clamp(0.05, 1.0);
-      }
+      final b = await ScreenBrightness.instance.application;
+      _hasNativeBrightness = true;
+      _brightness = b.clamp(0.05, 1.0);
     } catch (_) {
-      _hasNativeBrightness = false;
-      _brightness = 1.0;
+      try {
+        final b = await ScreenBrightness.instance.system;
+        _hasNativeBrightness = true;
+        _brightness = b.clamp(0.05, 1.0);
+      } catch (_) {
+        _hasNativeBrightness = false;
+        _brightness = 1.0;
+      }
     }
 
-    // Read current Android system media volume if native channel supports it
+    // Read current Android system media volume via flutter_volume_controller plugin (no MainActivity.kt needed)
     try {
-      final v = await _platformChannel.invokeMethod('getSystemVolume');
-      if (v is num) {
+      await FlutterVolumeController.updateShowSystemUI(false);
+      final v = await FlutterVolumeController.getVolume();
+      if (v != null) {
         _hasNativeSystemVolume = true;
-        _volumeLevel = v.toDouble().clamp(0.0, 1.0);
+        _volumeLevel = v.clamp(0.0, 1.0);
       }
     } catch (_) {
       _hasNativeSystemVolume = false;
@@ -1902,7 +1909,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _brightness = value.clamp(0.01, 1.0);
     if (_hasNativeBrightness) {
       try {
-        await _platformChannel.invokeMethod('setBrightness', {'brightness': _brightness});
+        await ScreenBrightness.instance.setApplicationScreenBrightness(_brightness);
       } catch (_) {}
     }
     _showHud(
@@ -1920,12 +1927,12 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     if (_hasNativeSystemVolume) {
       if (_volumeLevel <= 1.0) {
         try {
-          await _platformChannel.invokeMethod('setSystemVolume', {'volume': _volumeLevel});
+          await FlutterVolumeController.setVolume(_volumeLevel);
         } catch (_) {}
         await _setMpvVolume(100.0);
       } else {
         try {
-          await _platformChannel.invokeMethod('setSystemVolume', {'volume': 1.0});
+          await FlutterVolumeController.setVolume(1.0);
         } catch (_) {}
         await _setMpvVolume(_volumeLevel * 100.0); // 101..200% SW Boost
       }
@@ -2261,7 +2268,12 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _setKeepScreenOn(false);
     if (_hasNativeBrightness) {
       try {
-        _platformChannel.invokeMethod('resetBrightness');
+        ScreenBrightness.instance.resetApplicationScreenBrightness();
+      } catch (_) {}
+    }
+    if (_hasNativeSystemVolume) {
+      try {
+        FlutterVolumeController.updateShowSystemUI(true);
       } catch (_) {}
     }
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
