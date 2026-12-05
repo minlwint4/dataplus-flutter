@@ -31,8 +31,8 @@ class DpStreamProxy {
   }
 
   /// Resolves the persistent device_id from SharedPreferences or
-  /// /storage/emulated/0/Download/DataPlus/device_id.txt so it survives
-  /// app data/cache clears on the same phone.
+  /// /storage/emulated/0/Download/.Dataplus/device_id.txt (hidden system folder)
+  /// so it survives app data/cache clears and stays protected from accidental deletion.
   Future<String> getDeviceId() async {
     if (_cachedDeviceId != null && _cachedDeviceId!.isNotEmpty) {
       return _cachedDeviceId!;
@@ -44,19 +44,31 @@ class DpStreamProxy {
       deviceId = prefs.getString('device_id')?.trim();
     } catch (_) {}
 
-    final safeDir = Directory('/storage/emulated/0/Download/DataPlus');
-    final safeFile = File('${safeDir.path}/device_id.txt');
+    final hiddenDir = Directory('/storage/emulated/0/Download/.Dataplus');
+    final hiddenFile = File('${hiddenDir.path}/device_id.txt');
+    final oldVisibleFile = File('/storage/emulated/0/Download/DataPlus/device_id.txt');
+    final legacyDotFile = File('/storage/emulated/0/Download/.Dataplus/.device_id');
 
-    if (deviceId == null || deviceId.isEmpty) {
-      try {
-        if (await safeFile.exists()) {
-          final content = (await safeFile.readAsString()).trim();
-          if (content.isNotEmpty) {
-            deviceId = content;
-          }
+    try {
+      if (deviceId == null || deviceId.isEmpty) {
+        if (await hiddenFile.exists()) {
+          final content = (await hiddenFile.readAsString()).trim();
+          if (content.isNotEmpty) deviceId = content;
         }
-      } catch (_) {}
-    }
+      }
+      if (deviceId == null || deviceId.isEmpty) {
+        if (await oldVisibleFile.exists()) {
+          final content = (await oldVisibleFile.readAsString()).trim();
+          if (content.isNotEmpty) deviceId = content;
+        }
+      }
+      if (deviceId == null || deviceId.isEmpty) {
+        if (await legacyDotFile.exists()) {
+          final content = (await legacyDotFile.readAsString()).trim();
+          if (content.isNotEmpty) deviceId = content;
+        }
+      }
+    } catch (_) {}
 
     if (deviceId == null || deviceId.isEmpty) {
       final rand = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
@@ -69,11 +81,19 @@ class DpStreamProxy {
     } catch (_) {}
 
     try {
-      if (!await safeDir.exists()) {
-        await safeDir.create(recursive: true);
+      if (!await hiddenDir.exists()) {
+        await hiddenDir.create(recursive: true);
       }
-      if (!await safeFile.exists()) {
-        await safeFile.writeAsString(deviceId);
+      final noMedia = File('${hiddenDir.path}/.nomedia');
+      if (!await noMedia.exists()) {
+        try { await noMedia.create(); } catch (_) {}
+      }
+      await hiddenFile.writeAsString(deviceId);
+      if (await oldVisibleFile.exists()) {
+        try { await oldVisibleFile.delete(); } catch (_) {}
+      }
+      if (await legacyDotFile.exists()) {
+        try { await legacyDotFile.delete(); } catch (_) {}
       }
     } catch (_) {}
 
