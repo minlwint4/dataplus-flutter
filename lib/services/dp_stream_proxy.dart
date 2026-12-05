@@ -3,29 +3,92 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Local loopback HTTP server (127.0.0.1) that transparently unscrambles
-/// the first 4 KB (4096 bytes) of DATA PLUS XOR-scrambled video files on-the-fly.
-/// - Supports HTTP 206 Partial Content (Range requests) for instant seeking.
-/// - Auto-detects whether a file is 4KB-scrambled or legacy unscrambled so both play seamlessly.
+/// the first 4 KB (4096 bytes) of DATA PLUS XOR-scrambled video files on-the-fly
+/// using a key derived from the local phone's persistent device_id.
 class DpStreamProxy {
   static final DpStreamProxy _instance = DpStreamProxy._internal();
   factory DpStreamProxy() => _instance;
   DpStreamProxy._internal();
 
   static const int headerSize = 4096;
-  static const String scrambleKey = 'DP_MEDIA_LOCK_2026_KEY_#9481@X7!';
-  static final Uint8List _keyBytes = Uint8List.fromList(utf8.encode(scrambleKey));
+  static const String baseSecret = 'DP_MEDIA_LOCK_2026_KEY_#9481@X7!';
 
   HttpServer? _server;
   final Map<String, File> _registeredFiles = {};
   final Map<String, bool> _scrambledCache = {};
   late final String _sessionToken = _generateToken();
+  String? _cachedDeviceId;
+  Uint8List? _cachedKeyBytes;
 
   String _generateToken() {
     final rnd = Random.secure();
     final bytes = List<int>.generate(12, (_) => rnd.nextInt(256));
     return base64UrlEncode(bytes).replaceAll('=', '');
+  }
+
+  /// Resolves the persistent device_id from SharedPreferences or
+  /// /storage/emulated/0/Download/DataPlus/device_id.txt so it survives
+  /// app data/cache clears on the same phone.
+  Future<String> getDeviceId() async {
+    if (_cachedDeviceId != null && _cachedDeviceId!.isNotEmpty) {
+      return _cachedDeviceId!;
+    }
+
+    String? deviceId;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      deviceId = prefs.getString('device_id')?.trim();
+    } catch (_) {}
+
+    final safeDir = Directory('/storage/emulated/0/Download/DataPlus');
+    final safeFile = File('${safeDir.path}/device_id.txt');
+
+    if (deviceId == null || deviceId.isEmpty) {
+      try {
+        if (await safeFile.exists()) {
+          final content = (await safeFile.readAsString()).trim();
+          if (content.isNotEmpty) {
+            deviceId = content;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (deviceId == null || deviceId.isEmpty) {
+      final rand = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+      deviceId = 'dp_${rand}_${DateTime.now().millisecond}';
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('device_id', deviceId);
+    } catch (_) {}
+
+    try {
+      if (!await safeDir.exists()) {
+        await safeDir.create(recursive: true);
+      }
+      if (!await safeFile.exists()) {
+        await safeFile.writeAsString(deviceId);
+      }
+    } catch (_) {}
+
+    _cachedDeviceId = deviceId;
+    return deviceId;
+  }
+
+  Future<Uint8List> getDeviceKeyBytes() async {
+    if (_cachedKeyBytes != null && _cachedKeyBytes!.isNotEmpty) {
+      return _cachedKeyBytes!;
+    }
+    final devId = await getDeviceId();
+    final digest = sha256.convert(utf8.encode('$baseSecret::$devId'));
+    _cachedKeyBytes = Uint8List.fromList(digest.bytes);
+    return _cachedKeyBytes!;
   }
 
   Future<void> _ensureStarted() async {
@@ -34,12 +97,12 @@ class DpStreamProxy {
     _server!.listen(_handleRequest);
   }
 
-  /// Registers a local file and returns a playable http://127.0.0.1:<port>/... URL.
   Future<String> getPlayableUrl(File file) async {
     await _ensureStarted();
+    await getDeviceKeyBytes();
     final id = base64UrlEncode(utf8.encode(file.path)).replaceAll('=', '');
     _registeredFiles[id] = file;
-    _scrambledCache.remove(id); // re-check in case file was overwritten
+    _scrambledCache.remove(id);
     final ext = _extractExtension(file.path);
     return 'http://127.0.0.1:${_server!.port}/v/$_sessionToken/$id$ext';
   }
@@ -68,46 +131,37 @@ class DpStreamProxy {
     return 'application/octet-stream';
   }
 
-  /// Checks known container magic bytes (MP4, MKV, AVI, FLV, WMV, TS, OGG, ID3).
   bool _hasKnownMediaMagic(Uint8List b) {
     if (b.length < 12) return false;
-    // MP4 / MOV / M4V / 3GP: bytes 4..7 == 'ftyp' or 'moov' or 'mdat' or 'free' or 'wide'
     final box = String.fromCharCodes(b.sublist(4, 8));
     if (box == 'ftyp' || box == 'moov' || box == 'mdat' || box == 'free' || box == 'wide') {
       return true;
     }
-    // Matroska / MKV / WebM (EBML): 1A 45 DF A3
     if (b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3) {
       return true;
     }
-    // AVI / WAV: 'RIFF'
     if (b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46) {
       return true;
     }
-    // FLV: 'FLV'
     if (b[0] == 0x46 && b[1] == 0x4C && b[2] == 0x56) {
       return true;
     }
-    // ASF / WMV: 30 26 B2 75 8E 66 CF 11
     if (b[0] == 0x30 && b[1] == 0x26 && b[2] == 0xB2 && b[3] == 0x75) {
       return true;
     }
-    // MPEG-PS / VOB: 00 00 01 BA
     if (b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x01 && (b[3] == 0xBA || b[3] == 0xB3)) {
       return true;
     }
-    // OGG: 'OggS'
     if (b[0] == 0x4F && b[1] == 0x67 && b[2] == 0x67 && b[3] == 0x53) {
       return true;
     }
-    // MPEG-TS sync byte 0x47 at 0 (and optionally 188)
     if (b[0] == 0x47 && (b.length <= 188 || b[188] == 0x47)) {
       return true;
     }
     return false;
   }
 
-  Future<bool> _detectIsScrambled(String id, File file) async {
+  Future<bool> _detectIsScrambled(String id, File file, Uint8List keyBytes) async {
     final cached = _scrambledCache[id];
     if (cached != null) return cached;
 
@@ -122,9 +176,9 @@ class DpStreamProxy {
           scrambled = false;
         } else {
           final xored = Uint8List(raw.length);
-          final keyLen = _keyBytes.length;
+          final keyLen = keyBytes.length;
           for (int i = 0; i < raw.length; i++) {
-            xored[i] = raw[i] ^ _keyBytes[i % keyLen];
+            xored[i] = raw[i] ^ keyBytes[i % keyLen];
           }
           scrambled = _hasKnownMediaMagic(xored);
         }
@@ -164,8 +218,9 @@ class DpStreamProxy {
         return;
       }
 
+      final keyBytes = await getDeviceKeyBytes();
       final totalLength = await file.length();
-      final isScrambled = await _detectIsScrambled(id, file);
+      final isScrambled = await _detectIsScrambled(id, file, keyBytes);
       final mime = _guessMimeType(file.path);
 
       resp.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
@@ -186,7 +241,6 @@ class DpStreamProxy {
             start = parsedStart;
             end = (parsedEnd != null && parsedEnd < totalLength) ? parsedEnd : (totalLength - 1);
           } else if (parsedEnd != null) {
-            // suffix range: bytes=-500
             start = (totalLength - parsedEnd).clamp(0, totalLength - 1);
             end = totalLength - 1;
           }
@@ -218,8 +272,8 @@ class DpStreamProxy {
         await raf.setPosition(start);
         int currentPos = start;
         int remaining = contentLength;
-        const int chunkSize = 256 * 1024; // 256 KB streaming chunks
-        final int keyLen = _keyBytes.length;
+        const int chunkSize = 256 * 1024;
+        final int keyLen = keyBytes.length;
 
         while (remaining > 0) {
           final toRead = remaining < chunkSize ? remaining : chunkSize;
@@ -231,7 +285,7 @@ class DpStreamProxy {
                 ? (headerSize - currentPos)
                 : bytes.length;
             for (int i = 0; i < limit; i++) {
-              bytes[i] = bytes[i] ^ _keyBytes[(currentPos + i) % keyLen];
+              bytes[i] = bytes[i] ^ keyBytes[(currentPos + i) % keyLen];
             }
           }
 
@@ -241,7 +295,6 @@ class DpStreamProxy {
         }
         await resp.flush();
       } catch (_) {
-        // Client closed connection early (normal during seeking)
       } finally {
         try {
           await raf.close();
