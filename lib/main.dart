@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'screens/web_portal_screen.dart';
@@ -12,6 +13,7 @@ const String kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized();
   if (Platform.isAndroid) {
     if (!await Permission.storage.isGranted) {
       await Permission.storage.request();
