@@ -27,29 +27,23 @@ jobs:
           mkdir -p ~/.gradle/init.d
           cat << 'EOF' > ~/.gradle/init.d/mirror.init.gradle
           def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def patchRepos = { repos ->
+              repos.all { ArtifactRepository repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def url = repo.url.toString()
+                      if (url.contains("repo.maven.apache.org") || url.contains("repo1.maven.org")) {
+                          repo.setUrl(mirrorUrl)
+                      }
+                  }
+              }
+          }
+          beforeSettings { settings ->
+              try { patchRepos(settings.pluginManagement.repositories) } catch (ignored) {}
+              try { patchRepos(settings.dependencyResolutionManagement.repositories) } catch (ignored) {}
+          }
           allprojects {
-              buildscript {
-                  repositories {
-                      all { ArtifactRepository repo ->
-                          if (repo instanceof MavenArtifactRepository) {
-                              def url = repo.url.toString()
-                              if (url.contains("repo.maven.apache.org") || url.contains("repo1.maven.org")) {
-                                  repo.setUrl(mirrorUrl)
-                              }
-                          }
-                      }
-                  }
-              }
-              repositories {
-                  all { ArtifactRepository repo ->
-                      if (repo instanceof MavenArtifactRepository) {
-                          def url = repo.url.toString()
-                          if (url.contains("repo.maven.apache.org") || url.contains("repo1.maven.org")) {
-                              repo.setUrl(mirrorUrl)
-                          }
-                      }
-                  }
-              }
+              patchRepos(buildscript.repositories)
+              patchRepos(repositories)
           }
           EOF
 
@@ -81,6 +75,13 @@ jobs:
           echo "flutter.buildMode=release" >> android/local.properties
           echo "flutter.versionName=1.0.0" >> android/local.properties
           echo "flutter.versionCode=1" >> android/local.properties
+
+          if [ -d "$FLUTTER_ROOT/packages/flutter_tools/gradle" ]; then
+            find "$FLUTTER_ROOT/packages/flutter_tools/gradle" -name "*.gradle" -exec sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }\n    mavenCentral()|g' {} + || true
+            find "$FLUTTER_ROOT/packages/flutter_tools/gradle" -name "*.gradle.kts" -exec sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }\n    mavenCentral()|g' {} + || true
+          fi
+          find android -name "*.gradle" -exec sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }\n    mavenCentral()|g' {} + || true
+          find android -name "*.gradle.kts" -exec sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }\n    mavenCentral()|g' {} + || true
 
           # 🌟 settings.gradle နှင့် build.gradle ထဲရှိ Single-quote / Double-quote Kotlin version အားလုံးကို 1.9.24 ပြောင်းခြင်း
           find android -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"']?[[:space:]]+version[[:space:]]+[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
