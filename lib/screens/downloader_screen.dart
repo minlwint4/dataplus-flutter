@@ -6,8 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:android_intent_plus/flag.dart';
-import 'package:video_player/video_player.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import '../services/download_engine.dart';
+import '../services/dp_stream_proxy.dart';
 import '../main.dart';
 
 class DownloaderScreen extends StatefulWidget {
@@ -43,7 +45,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   bool _wasDownloading = false;
   bool _isVoucherShowing = false;
   bool _isDuplicateDialogShowing = false;
-  VideoPlayerController? _voiceController;
+  Player? _voicePlayer;
 
   @override
   void initState() {
@@ -336,42 +338,42 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       if (files.isEmpty || !mounted) return;
 
       await _stopVoicePlayback();
+      final player = Player();
+      _voicePlayer = player;
 
       for (final relativeUrl in files) {
-        if (!_isVoucherShowing || !mounted) break;
+        if (!_isVoucherShowing || !mounted || _voicePlayer != player) break;
         final fullUrl = '$workingServer$relativeUrl';
 
         try {
-          final controller = VideoPlayerController.networkUrl(Uri.parse(fullUrl));
-          _voiceController = controller;
-          await controller.initialize();
-          await controller.play();
-
-          final dur = controller.value.duration;
-          final startTime = DateTime.now();
-
-          while (controller.value.isPlaying &&
-              DateTime.now().difference(startTime) < dur + const Duration(milliseconds: 400)) {
-            if (!_isVoucherShowing || !mounted) break;
-            await Future.delayed(const Duration(milliseconds: 50));
-          }
-
-          await controller.dispose();
-          if (_voiceController == controller) {
-            _voiceController = null;
-          }
-          await Future.delayed(const Duration(milliseconds: 50));
+          final done = Completer<void>();
+          late StreamSubscription<bool> sub;
+          sub = player.stream.completed.listen((completed) {
+            if (completed && !done.isCompleted) {
+              done.complete();
+            }
+          });
+          await player.open(Media(fullUrl), play: true);
+          await done.future.timeout(const Duration(seconds: 8), onTimeout: () {});
+          await sub.cancel();
+          await Future.delayed(const Duration(milliseconds: 60));
         } catch (_) {}
+      }
+
+      if (_voicePlayer == player) {
+        _voicePlayer = null;
+        await player.dispose();
       }
     } catch (_) {}
   }
 
   Future<void> _stopVoicePlayback() async {
     try {
-      if (_voiceController != null) {
-        await _voiceController!.pause();
-        await _voiceController!.dispose();
-        _voiceController = null;
+      final p = _voicePlayer;
+      _voicePlayer = null;
+      if (p != null) {
+        await p.stop();
+        await p.dispose();
       }
     } catch (_) {}
   }
@@ -512,20 +514,16 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 ],
               ),
               const SizedBox(height: 12),
-
               if (movieCount > 0) ...[
                 Text(
                   "MOVIES ($movieCount)",
                   style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 12.5, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 4),
-                if (mBundleCount > 0)
-                  _buildVoucherRow("$mBundleCount x 250", "$mBundlePrice"),
-                if (mRemCount > 0)
-                  _buildVoucherRow("$mRemCount x 300", "$mRemPrice"),
+                if (mBundleCount > 0) _buildVoucherRow("$mBundleCount x 250", "$mBundlePrice"),
+                if (mRemCount > 0) _buildVoucherRow("$mRemCount x 300", "$mRemPrice"),
                 const SizedBox(height: 10),
               ],
-
               if (seriesCount > 0) ...[
                 Text(
                   "SERIES ($seriesCount)",
@@ -535,16 +533,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 if (seriesCount >= 40)
                   _buildVoucherRow("$seriesCount x 100", "$seriesTotal")
                 else ...[
-                  if (sBundleCount > 0)
-                    _buildVoucherRow("$sBundleCount x 120", "$sBundlePrice"),
-                  if (sRemCount > 0)
-                    _buildVoucherRow("$sRemCount x 150", "$sRemPrice"),
+                  if (sBundleCount > 0) _buildVoucherRow("$sBundleCount x 120", "$sBundlePrice"),
+                  if (sRemCount > 0) _buildVoucherRow("$sRemCount x 150", "$sRemPrice"),
                 ],
                 const SizedBox(height: 10),
               ],
-
               const Divider(color: Color(0xFF30363D), height: 16),
-
               _buildVoucherRow("TOTAL", "$grandTotal Ks", isTotal: true),
             ],
           ),
@@ -785,9 +779,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () {
-              textController.clear();
-            },
+            onPressed: () => textController.clear(),
             child: const Text("ပယ်ဖျက်", style: TextStyle(color: Color(0xFF8B949E))),
           ),
           TextButton(
@@ -1150,10 +1142,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     }
   }
 
-  static Future<void> openInExternalPlayer(BuildContext context, File file) async {
-    final bool isApk = file.path.toLowerCase().endsWith('.apk');
-    final mimeType = isApk ? 'application/vnd.android.package-archive' : 'video/*';
-
+  static Future<void> openApkInstaller(BuildContext context, File file) async {
+    const mimeType = 'application/vnd.android.package-archive';
     try {
       const channel = MethodChannel('com.dataplus/storage');
       await channel.invokeMethod('openFile', {
@@ -1168,9 +1158,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     }
   }
 
-  // 🌟 Finished ထဲမှ ဗီဒီယိုများကို Playlist အနေဖြင့် ပေးပို့၍ Built-in Player ဖြင့် ဖွင့်ခြင်း
+  // 🌟 Finished ထဲမှ ဗီဒီယိုများကို Built-in All-Format MediaKit Player ဖြင့်သာ ဖွင့်ခြင်း
   Future<void> _openDownloadedFile(DownloadItem item) async {
-    final finishedList = engine.downloads.where((d) => d.status == 'finished' && !d.name.toLowerCase().endsWith('.apk')).toList();
+    final finishedList = engine.downloads
+        .where((d) => d.status == 'finished' && !d.name.toLowerCase().endsWith('.apk'))
+        .toList();
 
     final folder = item.savePath.isNotEmpty ? item.savePath : engine.currentActivePath;
     var file = File('$folder/${item.name}');
@@ -1192,11 +1184,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
     final bool isApk = item.name.toLowerCase().endsWith('.apk');
     if (isApk) {
-      await openInExternalPlayer(context, file);
+      await openApkInstaller(context, file);
       return;
     }
 
-    List<File> playlistFiles = [];
+    final List<File> playlistFiles = [];
     for (var d in finishedList) {
       final fFolder = d.savePath.isNotEmpty ? d.savePath : engine.currentActivePath;
       var fFile = File('$fFolder/${d.name}');
@@ -1709,7 +1701,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 }
 
 // ============================================================================
-// 🎬 DATA PLUS BUILT-IN MX PLAYER STYLE VIDEO PLAYER (WITH PLAYLIST PREV/NEXT)
+// 🎬 DATA PLUS ALL-FORMAT MX-STYLE PLAYER (MEDIA_KIT / LIBMPV + 4KB XOR DECRYPT)
+//    • Supports MP4, MKV, AVI, MOV, FLV, WMV, H.264 8/10-bit, H.265, AC3, DTS
+//    • Real Hardware Screen Brightness (0% - 100%) via Android Window Brightness
+//    • System Volume (0% - 100%) + MX-style SW Audio Boost (101% - 200%)
+//    • HW/SW Decoder Toggle + Audio/Subtitle Track Selector + Playlist Prev/Next
 // ============================================================================
 class DataPlusVideoPlayerScreen extends StatefulWidget {
   final List<File> playlist;
@@ -1728,42 +1724,258 @@ class DataPlusVideoPlayerScreen extends StatefulWidget {
 }
 
 class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
+  static const MethodChannel _platformChannel = MethodChannel('com.dataplus/storage');
+
   late int _currentIndex;
-  VideoPlayerController? _controller;
-  bool _isInitialized = false;
+  late final Player _player;
+  late final VideoController _videoController;
+
+  bool _isReady = false;
+  bool _isPlaying = false;
+  bool _isBuffering = true;
   bool _hasError = false;
   String _errorText = '';
+
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  Tracks _tracks = const Tracks();
+  Track _activeTrack = const Track();
 
   bool _showControls = true;
   bool _isLocked = false;
   bool _isLandscape = true;
+  bool _useHardwareDecode = true;
   Timer? _hideTimer;
 
   int _aspectMode = 0; // 0 = Fit, 1 = Stretch, 2 = Zoom
   double _playbackSpeed = 1.0;
 
-  double _volume = 1.0;
-  double _brightness = 1.0;
+  // 🔊 MX-style Volume: 0.0..1.0 = System Volume (0-100%), 1.0..2.0 = SW Boost (101-200%)
+  double _volumeLevel = 1.0;
+  bool _hasNativeSystemVolume = false;
+
+  // ☀️ MX-style Hardware Brightness: 0.01..1.0 (0% - 100% real screen brightness)
+  double _brightness = 0.7;
+  bool _hasNativeBrightness = false;
+
+  // Center / Side HUD
   String? _centerHudText;
   IconData? _centerHudIcon;
+  double? _hudBarValue; // 0.0..1.0 for brightness, 0.0..2.0 for volume
+  bool _hudIsVolume = false;
   Timer? _hudTimer;
 
   Duration? _dragSeekTarget;
+  bool _didRestorePosition = false;
+  bool _isAdvancingNext = false;
+
+  final List<StreamSubscription> _subs = [];
 
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
+    _player = Player();
+    _videoController = VideoController(_player);
+
     _enterFullscreenLandscape();
     _setKeepScreenOn(true);
-    _loadCurrentVideo();
+    _initNativeControlsAndStart();
+  }
+
+  Future<void> _initNativeControlsAndStart() async {
+    // Allow libmpv software audio boost up to 200% (like MX Player SW boost)
+    try {
+      if (_player.platform is NativePlayer) {
+        final native = _player.platform as NativePlayer;
+        await native.setProperty('volume-max', '200');
+        await native.setProperty('hwdec', 'auto-safe');
+      }
+    } catch (_) {}
+
+    // Read current Android hardware brightness if native channel supports it
+    try {
+      final b = await _platformChannel.invokeMethod('getBrightness');
+      if (b is num) {
+        _hasNativeBrightness = true;
+        _brightness = b.toDouble().clamp(0.05, 1.0);
+      }
+    } catch (_) {
+      _hasNativeBrightness = false;
+      _brightness = 1.0;
+    }
+
+    // Read current Android system media volume if native channel supports it
+    try {
+      final v = await _platformChannel.invokeMethod('getSystemVolume');
+      if (v is num) {
+        _hasNativeSystemVolume = true;
+        _volumeLevel = v.toDouble().clamp(0.0, 1.0);
+      }
+    } catch (_) {
+      _hasNativeSystemVolume = false;
+      _volumeLevel = 1.0;
+    }
+
+    _attachPlayerStreams();
+    await _loadCurrentVideo();
+  }
+
+  void _attachPlayerStreams() {
+    _subs.add(_player.stream.playing.listen((playing) {
+      if (!mounted) return;
+      setState(() => _isPlaying = playing);
+      if (playing && _showControls) {
+        _startHideTimer();
+      }
+    }));
+
+    _subs.add(_player.stream.buffering.listen((buffering) {
+      if (!mounted) return;
+      setState(() => _isBuffering = buffering);
+    }));
+
+    _subs.add(_player.stream.duration.listen((dur) {
+      if (!mounted) return;
+      setState(() {
+        _duration = dur;
+        if (dur > Duration.zero) {
+          _isReady = true;
+        }
+      });
+      if (!_didRestorePosition && dur > const Duration(seconds: 10)) {
+        _didRestorePosition = true;
+        final file = widget.playlist[_currentIndex];
+        final savedPos = DataPlusVideoPlayerScreen._savedPositions[file.path];
+        if (savedPos != null && savedPos > const Duration(seconds: 2) && savedPos < dur - const Duration(seconds: 5)) {
+          _player.seek(savedPos);
+          _showHud(Icons.restore_rounded, "ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${_formatDuration(savedPos)})");
+        }
+      }
+    }));
+
+    _subs.add(_player.stream.position.listen((pos) {
+      if (!mounted) return;
+      if (_duration > Duration.zero) {
+        DataPlusVideoPlayerScreen._savedPositions[widget.playlist[_currentIndex].path] = pos;
+      }
+      setState(() => _position = pos);
+    }));
+
+    _subs.add(_player.stream.tracks.listen((tracks) {
+      if (!mounted) return;
+      setState(() => _tracks = tracks);
+    }));
+
+    _subs.add(_player.stream.track.listen((track) {
+      if (!mounted) return;
+      setState(() => _activeTrack = track);
+    }));
+
+    _subs.add(_player.stream.completed.listen((completed) {
+      if (!mounted || !completed || _isAdvancingNext) return;
+      if (_currentIndex < widget.playlist.length - 1) {
+        _isAdvancingNext = true;
+        _playNext();
+      }
+    }));
+
+    _subs.add(_player.stream.error.listen((err) {
+      if (!mounted || err.trim().isEmpty) return;
+      // Ignore benign mpv warnings; show only if video never initialized
+      if (!_isReady && _duration == Duration.zero) {
+        setState(() {
+          _hasError = true;
+          _errorText = err;
+        });
+      }
+    }));
   }
 
   Future<void> _setKeepScreenOn(bool enable) async {
     try {
-      const channel = MethodChannel('com.dataplus/storage');
-      await channel.invokeMethod('keepScreenOn', {'enable': enable});
+      await _platformChannel.invokeMethod('keepScreenOn', {'enable': enable});
     } catch (_) {}
+  }
+
+  Future<void> _applyBrightness(double value) async {
+    _brightness = value.clamp(0.01, 1.0);
+    if (_hasNativeBrightness) {
+      try {
+        await _platformChannel.invokeMethod('setBrightness', {'brightness': _brightness});
+      } catch (_) {}
+    }
+    _showHud(
+      _brightness <= 0.15 ? Icons.brightness_low_rounded : (_brightness >= 0.75 ? Icons.brightness_high_rounded : Icons.brightness_medium_rounded),
+      "အလင်းအမှောင်: ${(_brightness * 100).round()}%",
+      barValue: _brightness,
+      isVolume: false,
+    );
+  }
+
+  Future<void> _applyVolume(double value) async {
+    _volumeLevel = value.clamp(0.0, 2.0); // 0% to 200% (MX Player Boost!)
+    final int pct = (_volumeLevel * 100).round();
+
+    if (_hasNativeSystemVolume) {
+      if (_volumeLevel <= 1.0) {
+        try {
+          await _platformChannel.invokeMethod('setSystemVolume', {'volume': _volumeLevel});
+        } catch (_) {}
+        await _setMpvVolume(100.0);
+      } else {
+        try {
+          await _platformChannel.invokeMethod('setSystemVolume', {'volume': 1.0});
+        } catch (_) {}
+        await _setMpvVolume(_volumeLevel * 100.0); // 101..200% SW Boost
+      }
+    } else {
+      // Fallback: full 0..200% software amplification via libmpv
+      await _setMpvVolume(_volumeLevel * 100.0);
+    }
+
+    final bool isBoosted = pct > 100;
+    _showHud(
+      pct == 0 ? Icons.volume_off_rounded : (isBoosted ? Icons.campaign_rounded : Icons.volume_up_rounded),
+      isBoosted ? "အသံ: $pct% (BOOST)" : "အသံ: $pct%",
+      barValue: _volumeLevel,
+      isVolume: true,
+    );
+  }
+
+  Future<void> _setMpvVolume(double volPercent) async {
+    final clamped = volPercent.clamp(0.0, 200.0);
+    try {
+      if (_player.platform is NativePlayer) {
+        final native = _player.platform as NativePlayer;
+        await native.setProperty('volume-max', '200');
+        await native.setProperty('volume', clamped.toStringAsFixed(0));
+      } else {
+        await _player.setVolume(clamped.clamp(0.0, 100.0));
+      }
+    } catch (_) {
+      try {
+        await _player.setVolume(clamped.clamp(0.0, 100.0));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _toggleDecoder() async {
+    _useHardwareDecode = !_useHardwareDecode;
+    try {
+      if (_player.platform is NativePlayer) {
+        final native = _player.platform as NativePlayer;
+        await native.setProperty('hwdec', _useHardwareDecode ? 'auto-safe' : 'no');
+      }
+    } catch (_) {}
+    if (mounted) {
+      setState(() {});
+      _showHud(
+        Icons.memory_rounded,
+        _useHardwareDecode ? "Decoder: HW+ (Hardware)" : "Decoder: SW (Software)",
+      );
+      _startHideTimer();
+    }
   }
 
   void _enterFullscreenLandscape() {
@@ -1792,32 +2004,33 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   }
 
   Future<void> _loadCurrentVideo() async {
+    _didRestorePosition = false;
+    _isAdvancingNext = false;
     setState(() {
-      _isInitialized = false;
+      _isReady = false;
+      _isBuffering = true;
       _hasError = false;
+      _errorText = '';
+      _position = Duration.zero;
+      _duration = Duration.zero;
     });
 
-    await _controller?.dispose();
-
-    final file = widget.playlist[_currentIndex];
-    _controller = VideoPlayerController.file(file);
-
     try {
-      await _controller!.initialize();
-      final savedPos = DataPlusVideoPlayerScreen._savedPositions[file.path];
-      if (savedPos != null && savedPos < _controller!.value.duration - const Duration(seconds: 5)) {
-        await _controller!.seekTo(savedPos);
-        _showHud(Icons.restore, "ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${_formatDuration(savedPos)})");
+      final file = widget.playlist[_currentIndex];
+      final localUrl = await DpStreamProxy().getPlayableUrl(file);
+
+      await _player.open(Media(localUrl), play: true);
+      await _player.setRate(_playbackSpeed);
+      if (_volumeLevel > 1.0) {
+        await _setMpvVolume(_volumeLevel * 100.0);
+      } else if (!_hasNativeSystemVolume) {
+        await _setMpvVolume(_volumeLevel * 100.0);
+      } else {
+        await _setMpvVolume(100.0);
       }
-      await _controller!.setVolume(_volume);
-      await _controller!.setPlaybackSpeed(_playbackSpeed);
-      await _controller!.play();
-      _controller!.addListener(_onControllerUpdate);
 
       if (mounted) {
-        setState(() {
-          _isInitialized = true;
-        });
+        setState(() => _isReady = true);
         _startHideTimer();
       }
     } catch (e) {
@@ -1835,7 +2048,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       _currentIndex--;
       _loadCurrentVideo();
     } else {
-      _showHud(Icons.skip_previous, "ပထမဆုံး ဇာတ်ကား ဖြစ်ပါသည်");
+      _showHud(Icons.skip_previous_rounded, "ပထမဆုံး ဇာတ်ကား ဖြစ်ပါသည်");
     }
   }
 
@@ -1844,29 +2057,14 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       _currentIndex++;
       _loadCurrentVideo();
     } else {
-      _showHud(Icons.skip_next, "နောက်ဆုံး ဇာတ်ကား ဖြစ်ပါသည်");
+      _showHud(Icons.skip_next_rounded, "နောက်ဆုံး ဇာတ်ကား ဖြစ်ပါသည်");
     }
-  }
-
-  void _onControllerUpdate() {
-    if (!mounted) return;
-    if (_controller != null && _controller!.value.isInitialized) {
-      DataPlusVideoPlayerScreen._savedPositions[widget.playlist[_currentIndex].path] = _controller!.value.position;
-
-      // ဗီဒီယို ပြီးဆုံးသွားပါက နောက်တစ်ကားသို့ အလိုအလျောက် ကူးပြောင်းပေးခြင်း
-      if (_controller!.value.position >= _controller!.value.duration && !_controller!.value.isPlaying) {
-        if (_currentIndex < widget.playlist.length - 1) {
-          _playNext();
-        }
-      }
-    }
-    setState(() {});
   }
 
   void _startHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _controller != null && _controller!.value.isPlaying) {
+      if (mounted && _isPlaying) {
         setState(() {
           _showControls = false;
         });
@@ -1883,30 +2081,31 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     }
   }
 
-  void _showHud(IconData icon, String text) {
+  void _showHud(IconData icon, String text, {double? barValue, bool isVolume = false}) {
     _hudTimer?.cancel();
     setState(() {
       _centerHudIcon = icon;
       _centerHudText = text;
+      _hudBarValue = barValue;
+      _hudIsVolume = isVolume;
     });
-    _hudTimer = Timer(const Duration(milliseconds: 900), () {
+    _hudTimer = Timer(const Duration(milliseconds: 1000), () {
       if (mounted) {
         setState(() {
           _centerHudText = null;
           _centerHudIcon = null;
+          _hudBarValue = null;
         });
       }
     });
   }
 
   void _seekRelative(Duration offset) {
-    if (!_isInitialized || _controller == null) return;
-    final current = _controller!.value.position;
-    final total = _controller!.value.duration;
-    var target = current + offset;
+    if (!_isReady || _duration == Duration.zero) return;
+    var target = _position + offset;
     if (target < Duration.zero) target = Duration.zero;
-    if (target > total) target = total;
-    _controller!.seekTo(target);
+    if (target > _duration) target = _duration;
+    _player.seek(target);
     _showHud(
       offset.isNegative ? Icons.replay_10_rounded : Icons.forward_10_rounded,
       "${offset.isNegative ? '-10s' : '+10s'} (${_formatDuration(target)})",
@@ -1924,12 +2123,115 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   }
 
   void _cycleSpeed() {
-    final speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+    const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
     final nextIdx = (speeds.indexOf(_playbackSpeed) + 1) % speeds.length;
     _playbackSpeed = speeds[nextIdx];
-    _controller?.setPlaybackSpeed(_playbackSpeed);
+    _player.setRate(_playbackSpeed);
     _showHud(Icons.speed_rounded, "အမြန်နှုန်း ${_playbackSpeed}x");
     _startHideTimer();
+  }
+
+  void _showAudioAndSubtitleSheet() {
+    _hideTimer?.cancel();
+    final audioList = _tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+    final subList = _tracks.subtitle.where((t) => t.id != 'auto' && t.id != 'no').toList();
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF161B22),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                "🔊 အသံလိုင်း (Audio Track)",
+                style: TextStyle(color: Color(0xFF00E676), fontWeight: FontWeight.bold, fontSize: 13.5),
+              ),
+              const SizedBox(height: 4),
+              if (audioList.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Text("မူရင်းအသံလိုင်း (Default)", style: TextStyle(color: Colors.white70, fontSize: 12)),
+                )
+              else
+                ...audioList.map((t) {
+                  final selected = _activeTrack.audio.id == t.id;
+                  final label = [
+                    if (t.title != null && t.title!.isNotEmpty) t.title!,
+                    if (t.language != null && t.language!.isNotEmpty) t.language!.toUpperCase(),
+                    'Track #${t.id}',
+                  ].join(' • ');
+                  return ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                      color: selected ? const Color(0xFF00E676) : Colors.white54,
+                      size: 18,
+                    ),
+                    title: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+                    onTap: () {
+                      _player.setAudioTrack(t);
+                      Navigator.pop(ctx);
+                      _showHud(Icons.audiotrack_rounded, "Audio: $label");
+                    },
+                  );
+                }),
+              const Divider(color: Color(0xFF30363D), height: 18),
+              const Text(
+                "💬 စာတန်းထိုး (Subtitles)",
+                style: TextStyle(color: Color(0xFF58A6FF), fontWeight: FontWeight.bold, fontSize: 13.5),
+              ),
+              const SizedBox(height: 4),
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  _activeTrack.subtitle.id == 'no' ? Icons.radio_button_checked : Icons.radio_button_off,
+                  color: _activeTrack.subtitle.id == 'no' ? const Color(0xFF00E676) : Colors.white54,
+                  size: 18,
+                ),
+                title: const Text("ပိတ်ထားမည် (Off)", style: TextStyle(color: Colors.white, fontSize: 12.5)),
+                onTap: () {
+                  _player.setSubtitleTrack(SubtitleTrack.no());
+                  Navigator.pop(ctx);
+                  _showHud(Icons.subtitles_off_rounded, "စာတန်းထိုး ပိတ်ထားသည်");
+                },
+              ),
+              ...subList.map((t) {
+                final selected = _activeTrack.subtitle.id == t.id;
+                final label = [
+                  if (t.title != null && t.title!.isNotEmpty) t.title!,
+                  if (t.language != null && t.language!.isNotEmpty) t.language!.toUpperCase(),
+                  'Sub #${t.id}',
+                ].join(' • ');
+                return ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                    color: selected ? const Color(0xFF00E676) : Colors.white54,
+                    size: 18,
+                  ),
+                  title: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+                  onTap: () {
+                    _player.setSubtitleTrack(t);
+                    Navigator.pop(ctx);
+                    _showHud(Icons.subtitles_rounded, "Subtitle: $label");
+                  },
+                );
+              }),
+            ],
+          ),
+        ),
+      ),
+    ).then((_) => _startHideTimer());
   }
 
   String _formatDuration(Duration d) {
@@ -1942,52 +2244,28 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     return "$minutes:$seconds";
   }
 
+  BoxFit get _currentBoxFit {
+    if (_aspectMode == 1) return BoxFit.fill;
+    if (_aspectMode == 2) return BoxFit.cover;
+    return BoxFit.contain;
+  }
+
   @override
   void dispose() {
     _hideTimer?.cancel();
     _hudTimer?.cancel();
-    _controller?.removeListener(_onControllerUpdate);
-    _controller?.dispose();
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _player.dispose();
     _setKeepScreenOn(false);
+    if (_hasNativeBrightness) {
+      try {
+        _platformChannel.invokeMethod('resetBrightness');
+      } catch (_) {}
+    }
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
-  }
-
-  Widget _buildVideoSurface() {
-    if (_controller == null) return Container();
-    final videoWidth = _controller!.value.size.width;
-    final videoHeight = _controller!.value.size.height;
-
-    if (_aspectMode == 1) {
-      return SizedBox.expand(
-        child: FittedBox(
-          fit: BoxFit.fill,
-          child: SizedBox(
-            width: videoWidth,
-            height: videoHeight,
-            child: VideoPlayer(_controller!),
-          ),
-        ),
-      );
-    } else if (_aspectMode == 2) {
-      return SizedBox.expand(
-        child: FittedBox(
-          fit: BoxFit.cover,
-          child: SizedBox(
-            width: videoWidth,
-            height: videoHeight,
-            child: VideoPlayer(_controller!),
-          ),
-        ),
-      );
-    }
-
-    return Center(
-      child: AspectRatio(
-        aspectRatio: _controller!.value.aspectRatio,
-        child: VideoPlayer(_controller!),
-      ),
-    );
   }
 
   @override
@@ -1995,15 +2273,36 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     final size = MediaQuery.of(context).size;
     final currentFile = widget.playlist[_currentIndex];
     final title = currentFile.path.split('/').last;
+    final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds.toDouble() : 1.0;
+    final curMs = _position.inMilliseconds.toDouble().clamp(0.0, maxMs);
 
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          if (_isInitialized && _controller != null)
-            _buildVideoSurface()
-          else if (_hasError)
+          if (!_hasError)
+            Video(
+              controller: _videoController,
+              controls: NoVideoControls,
+              fit: _currentBoxFit,
+              fill: Colors.black,
+              wakelock: false,
+              subtitleViewConfiguration: const SubtitleViewConfiguration(
+                style: TextStyle(
+                  height: 1.35,
+                  fontSize: 22.0,
+                  color: Color(0xFFF0FE09),
+                  fontWeight: FontWeight.w600,
+                  shadows: [
+                    Shadow(offset: Offset(1.2, 1.2), blurRadius: 3.0, color: Colors.black),
+                  ],
+                ),
+                textAlign: TextAlign.center,
+                padding: EdgeInsets.fromLTRB(16, 0, 16, 28),
+              ),
+            )
+          else
             Center(
               child: Padding(
                 padding: const EdgeInsets.all(24.0),
@@ -2013,7 +2312,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                     const Icon(Icons.error_outline, color: Colors.orangeAccent, size: 48),
                     const SizedBox(height: 12),
                     const Text(
-                      "ဤဗီဒီယို Format ကို ပြင်ပ Player ဖြင့် ဖွင့်ရန် လိုအပ်ပါသည်",
+                      "ဤဗီဒီယိုကို ဖွင့်ရာတွင် ပြဿနာဖြစ်ပေါ်နေပါသည်",
                       style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
                       textAlign: TextAlign.center,
                     ),
@@ -2021,121 +2320,157 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                     Text(
                       _errorText,
                       style: const TextStyle(color: Colors.white54, fontSize: 11),
-                      maxLines: 2,
+                      maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
                     ),
                     const SizedBox(height: 16),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF1F6FEB)),
-                      onPressed: () {
-                        _DownloaderScreenState.openInExternalPlayer(context, currentFile);
-                      },
-                      icon: const Icon(Icons.open_in_new, color: Colors.white),
-                      label: const Text("MX / ပြင်ပ Player ဖြင့် ဖွင့်မည်", style: TextStyle(color: Colors.white)),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF1F6FEB)),
+                          onPressed: () {
+                            _useHardwareDecode = false;
+                            _loadCurrentVideo();
+                          },
+                          icon: const Icon(Icons.memory_rounded, color: Colors.white),
+                          label: const Text("SW Decoder ဖြင့် ပြန်ဖွင့်မည်", style: TextStyle(color: Colors.white)),
+                        ),
+                        const SizedBox(width: 10),
+                        OutlinedButton(
+                          onPressed: () => Navigator.of(context).pop(),
+                          child: const Text("ပြန်ထွက်မည်", style: TextStyle(color: Colors.white70)),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
-            )
-          else
+            ),
+
+          if (_isBuffering && !_hasError)
             const Center(
               child: CircularProgressIndicator(color: Color(0xFF00E676)),
             ),
 
-          if (_brightness < 1.0)
+          // Software dimming fallback only when native brightness channel is unavailable
+          if (!_hasNativeBrightness && _brightness < 1.0)
             IgnorePointer(
               child: Container(
                 color: Colors.black.withOpacity(((1.0 - _brightness) * 0.82).clamp(0.0, 0.82)),
               ),
             ),
 
-          if (_isInitialized)
+          // Gesture layer (Tap, Double-tap Seek, Vertical Brightness/Volume Boost, Horizontal Seek)
+          if (!_hasError)
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggleControls,
               onDoubleTapDown: (details) {
-                if (_isLocked || _controller == null) return;
+                if (_isLocked) return;
                 final dx = details.localPosition.dx;
-                if (dx < size.width * 0.4) {
+                if (dx < size.width * 0.38) {
                   _seekRelative(const Duration(seconds: -10));
-                } else if (dx > size.width * 0.6) {
+                } else if (dx > size.width * 0.62) {
                   _seekRelative(const Duration(seconds: 10));
                 } else {
-                  if (_controller!.value.isPlaying) {
-                    _controller!.pause();
-                    _showHud(Icons.pause_rounded, "ခေတ္တရပ်ထားသည်");
-                  } else {
-                    _controller!.play();
-                    _showHud(Icons.play_arrow_rounded, "ဆက်ဖွင့်နေသည်");
-                  }
+                  _player.playOrPause();
+                  _showHud(
+                    _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    _isPlaying ? "ခေတ္တရပ်ထားသည်" : "ဆက်ဖွင့်နေသည်",
+                  );
                 }
               },
               onVerticalDragUpdate: (details) {
                 if (_isLocked) return;
-                final delta = -details.primaryDelta! / (size.height * 0.65);
+                final delta = -(details.primaryDelta ?? 0.0) / (size.height * 0.55);
                 final isLeftSide = details.localPosition.dx < size.width / 2;
                 if (isLeftSide) {
-                  _brightness = (_brightness + delta).clamp(0.05, 1.0);
-                  _showHud(Icons.brightness_6_rounded, "အလင်းအမှောင်: ${(_brightness * 100).round()}%");
+                  _applyBrightness(_brightness + delta);
                 } else {
-                  _volume = (_volume + delta).clamp(0.0, 1.0);
-                  _controller?.setVolume(_volume);
-                  _showHud(
-                    _volume == 0 ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-                    "အသံ: ${(_volume * 100).round()}%",
-                  );
+                  // Right side: 0% to 200% (0.0 .. 2.0) for MX-style Boost
+                  _applyVolume(_volumeLevel + (delta * 1.5));
                 }
               },
               onHorizontalDragStart: (_) {
-                if (_isLocked || _controller == null) return;
-                _dragSeekTarget = _controller!.value.position;
+                if (_isLocked || _duration == Duration.zero) return;
+                _dragSeekTarget = _position;
               },
               onHorizontalDragUpdate: (details) {
-                if (_isLocked || _dragSeekTarget == null || _controller == null) return;
-                final totalSec = _controller!.value.duration.inSeconds;
-                final seekDeltaSec = (details.primaryDelta! / size.width) * (totalSec > 600 ? 180 : 90);
+                if (_isLocked || _dragSeekTarget == null || _duration == Duration.zero) return;
+                final totalSec = _duration.inSeconds;
+                final seekDeltaSec = ((details.primaryDelta ?? 0.0) / size.width) * (totalSec > 600 ? 180 : 90);
                 final nextMillis = (_dragSeekTarget!.inMilliseconds + (seekDeltaSec * 1000).round())
-                    .clamp(0, _controller!.value.duration.inMilliseconds);
+                    .clamp(0, _duration.inMilliseconds);
                 _dragSeekTarget = Duration(milliseconds: nextMillis);
                 _showHud(
                   Icons.fast_forward_rounded,
-                  "${_formatDuration(_dragSeekTarget!)} / ${_formatDuration(_controller!.value.duration)}",
+                  "${_formatDuration(_dragSeekTarget!)} / ${_formatDuration(_duration)}",
                 );
               },
               onHorizontalDragEnd: (_) {
-                if (_isLocked || _dragSeekTarget == null || _controller == null) return;
-                _controller!.seekTo(_dragSeekTarget!);
+                if (_isLocked || _dragSeekTarget == null) return;
+                _player.seek(_dragSeekTarget!);
                 _dragSeekTarget = null;
                 _startHideTimer();
               },
               child: const SizedBox.expand(),
             ),
 
+          // MX-style Center HUD (with Boost color indicator when Volume > 100%)
           if (_centerHudText != null)
             Center(
               child: IgnorePointer(
                 child: Container(
+                  width: _hudBarValue != null ? 195 : null,
                   padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                   decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.75),
+                    color: Colors.black.withOpacity(0.78),
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: Colors.white24),
+                    border: Border.all(
+                      color: (_hudIsVolume && (_hudBarValue ?? 0) > 1.0)
+                          ? const Color(0xFFF59E0B)
+                          : Colors.white24,
+                    ),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (_centerHudIcon != null)
-                        Icon(_centerHudIcon, color: const Color(0xFF00E676), size: 34),
+                        Icon(
+                          _centerHudIcon,
+                          color: (_hudIsVolume && (_hudBarValue ?? 0) > 1.0)
+                              ? const Color(0xFFF59E0B)
+                              : const Color(0xFF00E676),
+                          size: 34,
+                        ),
                       const SizedBox(height: 6),
                       Text(
                         _centerHudText!,
                         style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 14,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.bold,
                         ),
+                        textAlign: TextAlign.center,
                       ),
+                      if (_hudBarValue != null) ...[
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: _hudIsVolume
+                                ? (_hudBarValue! / 2.0).clamp(0.0, 1.0)
+                                : _hudBarValue!.clamp(0.0, 1.0),
+                            minHeight: 6,
+                            backgroundColor: Colors.white24,
+                            color: (_hudIsVolume && _hudBarValue! > 1.0)
+                                ? const Color(0xFFF59E0B)
+                                : const Color(0xFF00E676),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -2154,9 +2489,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
                   ),
                   onPressed: () {
-                    setState(() {
-                      _isLocked = false;
-                    });
+                    setState(() => _isLocked = false);
                     _showHud(Icons.lock_open_rounded, "သော့ပြန်ဖွင့်ပြီး");
                     _startHideTimer();
                   },
@@ -2166,13 +2499,14 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               ),
             ),
 
-          if (!_isLocked && _showControls && _isInitialized && _controller != null) ...[
+          if (!_isLocked && _showControls && !_hasError) ...[
+            // Top Controls Bar
             Positioned(
               top: 0,
               left: 0,
               right: 0,
               child: Container(
-                padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 14),
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
@@ -2194,40 +2528,59 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                           title,
                           style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 14.5,
+                            fontSize: 14,
                             fontWeight: FontWeight.bold,
                           ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      // HW / SW Decoder Switch (MX Player style)
+                      InkWell(
+                        onTap: _toggleDecoder,
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          margin: const EdgeInsets.symmetric(horizontal: 3),
+                          decoration: BoxDecoration(
+                            color: Colors.white12,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: _useHardwareDecode ? const Color(0xFF00E676) : const Color(0xFFF59E0B),
+                              width: 1,
+                            ),
+                          ),
+                          child: Text(
+                            _useHardwareDecode ? "HW+" : "SW",
+                            style: TextStyle(
+                              color: _useHardwareDecode ? const Color(0xFF00E676) : const Color(0xFFF59E0B),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ),
+                      ),
+                      // Audio / Subtitle Tracks
+                      IconButton(
+                        onPressed: _showAudioAndSubtitleSheet,
+                        tooltip: "Audio / Subtitles",
+                        icon: const Icon(Icons.subtitles_rounded, color: Colors.white, size: 20),
+                      ),
+                      // Playback Speed
                       TextButton.icon(
                         onPressed: _cycleSpeed,
-                        icon: const Icon(Icons.speed, color: Color(0xFF00E676), size: 18),
+                        style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6)),
+                        icon: const Icon(Icons.speed, color: Color(0xFF00E676), size: 17),
                         label: Text(
                           "${_playbackSpeed}x",
                           style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
                         ),
                       ),
+                      // Screen Rotation
                       IconButton(
                         onPressed: _toggleOrientation,
                         tooltip: "မျက်နှာပြင် လှည့်မည်",
                         icon: const Icon(Icons.screen_rotation_rounded, color: Colors.white, size: 20),
-                      ),
-                      TextButton.icon(
-                        style: TextButton.styleFrom(
-                          backgroundColor: Colors.white12,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        ),
-                        onPressed: () {
-                          _controller?.pause();
-                          _DownloaderScreenState.openInExternalPlayer(context, currentFile);
-                        },
-                        icon: const Icon(Icons.open_in_new_rounded, color: Color(0xFF58A6FF), size: 15),
-                        label: const Text(
-                          "MX ဖြင့်ဖွင့်",
-                          style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
-                        ),
                       ),
                     ],
                   ),
@@ -2235,6 +2588,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               ),
             ),
 
+            // Bottom Controls Bar
             Positioned(
               bottom: 0,
               left: 0,
@@ -2256,7 +2610,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                       Row(
                         children: [
                           Text(
-                            _formatDuration(_controller!.value.position),
+                            _formatDuration(_position),
                             style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
                           ),
                           Expanded(
@@ -2269,33 +2623,28 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                                 thumbColor: const Color(0xFF00E676),
                               ),
                               child: Slider(
-                                value: _controller!.value.position.inMilliseconds
-                                    .toDouble()
-                                    .clamp(0.0, _controller!.value.duration.inMilliseconds.toDouble().clamp(1.0, double.infinity)),
+                                value: curMs,
                                 min: 0.0,
-                                max: _controller!.value.duration.inMilliseconds.toDouble().clamp(1.0, double.infinity),
+                                max: maxMs,
                                 onChanged: (val) {
-                                  _controller!.seekTo(Duration(milliseconds: val.round()));
+                                  _player.seek(Duration(milliseconds: val.round()));
                                   _startHideTimer();
                                 },
                               ),
                             ),
                           ),
                           Text(
-                            _formatDuration(_controller!.value.duration),
+                            _formatDuration(_duration),
                             style: const TextStyle(color: Colors.white70, fontSize: 12),
                           ),
                         ],
                       ),
-
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           IconButton(
                             onPressed: () {
-                              setState(() {
-                                _isLocked = true;
-                              });
+                              setState(() => _isLocked = true);
                               _showHud(Icons.lock_rounded, "မျက်နှာပြင် သော့ခတ်ထားသည်");
                             },
                             tooltip: "Lock Screen",
@@ -2303,7 +2652,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                           ),
                           Row(
                             children: [
-                              // 🌟 Previous Video Button
                               IconButton(
                                 onPressed: _currentIndex > 0 ? _playPrevious : null,
                                 icon: Icon(
@@ -2321,11 +2669,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                               const SizedBox(width: 8),
                               InkWell(
                                 onTap: () {
-                                  if (_controller!.value.isPlaying) {
-                                    _controller!.pause();
-                                  } else {
-                                    _controller!.play();
-                                  }
+                                  _player.playOrPause();
                                   _startHideTimer();
                                 },
                                 borderRadius: BorderRadius.circular(30),
@@ -2336,7 +2680,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                                     shape: BoxShape.circle,
                                   ),
                                   child: Icon(
-                                    _controller!.value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                    _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
                                     color: Colors.black,
                                     size: 28,
                                   ),
@@ -2348,7 +2692,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                                 icon: const Icon(Icons.forward_10_rounded, color: Colors.white, size: 26),
                               ),
                               const SizedBox(width: 8),
-                              // 🌟 Next Video Button
                               IconButton(
                                 onPressed: _currentIndex < widget.playlist.length - 1 ? _playNext : null,
                                 icon: Icon(
