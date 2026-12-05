@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -55,6 +57,11 @@ class DownloadEngine extends ChangeNotifier {
   static const int minThreads24G = 3; // 2.4GHz Wi-Fi အတွက် Thread 3 ခု
   static const int maxThreads5G = 8;  // 5GHz Wi-Fi / LAN အတွက် Thread 8 ခု
 
+  // 🔒 4KB Header XOR Scrambling (Flutter ဘက်တွင် တိုက်ရိုက် Scramble လုပ်၍ သိမ်းဆည်းမည်)
+  static const int _scrambleHeaderSize = 4096;
+  static const String _scrambleKey = 'DP_MEDIA_LOCK_2026_KEY_#9481@X7!';
+  static final Uint8List _scrambleKeyBytes = Uint8List.fromList(utf8.encode(_scrambleKey));
+
   String sdDownloadPath = '';
   String storageTarget = 'internal';
 
@@ -79,6 +86,20 @@ class DownloadEngine extends ChangeNotifier {
       return '$sdDownloadPath/Download/.Dataplus';
     }
     return internalDownloadPath;
+  }
+
+  List<int> _scrambleChunkIfNeeded(List<int> data, int offset, bool enable) {
+    if (!enable || offset >= _scrambleHeaderSize || data.isEmpty) {
+      return data;
+    }
+    final int remaining = _scrambleHeaderSize - offset;
+    final int limit = data.length < remaining ? data.length : remaining;
+    final Uint8List out = Uint8List.fromList(data);
+    final int keyLen = _scrambleKeyBytes.length;
+    for (int i = 0; i < limit; i++) {
+      out[i] = out[i] ^ _scrambleKeyBytes[(offset + i) % keyLen];
+    }
+    return out;
   }
 
   Future<void> _setKeepScreenOn(bool enable) async {
@@ -224,6 +245,11 @@ class DownloadEngine extends ChangeNotifier {
     return filename;
   }
 
+  bool _shouldScrambleItem(DownloadItem item) {
+    final lower = item.name.toLowerCase();
+    return !lower.endsWith('.apk');
+  }
+
   void addUrls(List<String> urls) {
     bool addedNew = false;
     bool addedDup = false;
@@ -235,14 +261,12 @@ class DownloadEngine extends ChangeNotifier {
       final filename = _extractFilename(cleanUrl);
       final lowerName = filename.toLowerCase();
 
-      // လက်ရှိ Queue ထဲတွင် ဒေါင်းနေဆဲ / တန်းစီနေဆဲ ဖြစ်ပါက ထပ်မထည့်ပါ
       if (downloads.any((d) =>
           (d.url == cleanUrl || d.name.toLowerCase() == lowerName) &&
           d.status != 'finished')) {
         continue;
       }
 
-      // Finished စာရင်း သို့မဟုတ် Storage ထဲတွင် ဖိုင်ရှိပြီးသား ဟုတ်/မဟုတ် စစ်ဆေးခြင်း
       DownloadItem? existingFinished;
       for (var d in downloads) {
         if (d.status == 'finished' && d.name.toLowerCase() == lowerName) {
@@ -291,14 +315,12 @@ class DownloadEngine extends ChangeNotifier {
     }
   }
 
-  // 🌟 ရှိပြီးသား ဖိုင်များကို ကျော်သွားရန် (Ignore)
   void ignoreDuplicates(List<DuplicateItem> items) {
     final namesToRemove = items.map((e) => e.name.toLowerCase()).toSet();
     duplicateQueue.removeWhere((d) => namesToRemove.contains(d.name.toLowerCase()));
     notifyListeners();
   }
 
-  // 🌟 ရှိပြီးသား ဖိုင်များကို ဖျက်ပြီး အသစ်ပြန်ဒေါင်းရန် (Overwrite)
   void overwriteDuplicates(List<DuplicateItem> items, {bool autoStart = false}) {
     if (items.isEmpty) return;
     final namesToOverwrite = items.map((e) => e.name.toLowerCase()).toSet();
@@ -308,10 +330,8 @@ class DownloadEngine extends ChangeNotifier {
     for (var dup in items) {
       final lowerName = dup.name.toLowerCase();
 
-      // Finished စာရင်းထဲမှ အဟောင်းကို ဖယ်ရှားခြင်း
       downloads.removeWhere((d) => d.status == 'finished' && d.name.toLowerCase() == lowerName);
 
-      // Storage ထဲရှိ ဖိုင်အဟောင်းနှင့် temp ဖိုင်များကို ဖျက်ခြင်း
       final folder = currentActivePath;
       final oldFile = File('$folder/${dup.name}');
       if (oldFile.existsSync()) {
@@ -578,6 +598,7 @@ class DownloadEngine extends ChangeNotifier {
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
     final finalFile = File('$folder/${item.name}');
+    final bool useScramble = _shouldScrambleItem(item);
 
     if (tempFile.existsSync()) {
       try {
@@ -641,8 +662,9 @@ class DownloadEngine extends ChangeNotifier {
 
           await for (var data in resp) {
             if (item.isPaused || item.isCanceled || aborted) break;
+            final toWrite = _scrambleChunkIfNeeded(data, writePos, useScramble);
             raf.setPositionSync(writePos);
-            raf.writeFromSync(data);
+            raf.writeFromSync(toWrite);
             writePos += data.length;
             totalDownloaded += data.length;
           }
@@ -743,6 +765,7 @@ class DownloadEngine extends ChangeNotifier {
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
     final finalFile = File('$folder/${item.name}');
+    final bool useScramble = _shouldScrambleItem(item);
 
     final req = await client.getUrl(Uri.parse(item.url));
     req.headers.add('X-Threads', '1');
@@ -782,7 +805,8 @@ class DownloadEngine extends ChangeNotifier {
     try {
       await for (var chunk in resp) {
         if (item.isPaused || item.isCanceled) break;
-        sink.add(chunk);
+        final toWrite = _scrambleChunkIfNeeded(chunk, downloaded, useScramble);
+        sink.add(toWrite);
         downloaded += chunk.length;
       }
       await sink.flush();
