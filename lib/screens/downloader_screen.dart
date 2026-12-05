@@ -1795,14 +1795,14 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       }
     } catch (_) {}
 
-    // Read current Android hardware brightness via screen_brightness plugin (no MainActivity.kt needed)
+    // Read current Android hardware brightness via screen_brightness 1.0.1 (Flutter 3.24 compatible)
     try {
-      final b = await ScreenBrightness.instance.application;
+      final b = await ScreenBrightness().current;
       _hasNativeBrightness = true;
       _brightness = b.clamp(0.05, 1.0);
     } catch (_) {
       try {
-        final b = await ScreenBrightness.instance.system;
+        final b = await ScreenBrightness().system;
         _hasNativeBrightness = true;
         _brightness = b.clamp(0.05, 1.0);
       } catch (_) {
@@ -1909,7 +1909,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _brightness = value.clamp(0.01, 1.0);
     if (_hasNativeBrightness) {
       try {
-        await ScreenBrightness.instance.setApplicationScreenBrightness(_brightness);
+        await ScreenBrightness().setScreenBrightness(_brightness);
       } catch (_) {}
     }
     _showHud(
@@ -2268,7 +2268,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _setKeepScreenOn(false);
     if (_hasNativeBrightness) {
       try {
-        ScreenBrightness.instance.resetApplicationScreenBrightness();
+        ScreenBrightness().resetScreenBrightness();
       } catch (_) {}
     }
     if (_hasNativeSystemVolume) {
