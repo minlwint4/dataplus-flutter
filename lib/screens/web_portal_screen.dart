@@ -652,6 +652,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           seriesCount: sc,
           serverUrl: realBaseUrl,
         );
+        unawaited(OfflineCacheService.instance.refreshUserCopiedCache());
       }
 
       widget.onTabChangeRequested?.call(1);
@@ -694,6 +695,9 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
       }
       final file = File(_userNameFilePath);
       await file.writeAsString(cleanName);
+      if (OfflineCacheService.instance.isOnline) {
+        unawaited(OfflineCacheService.instance.refreshUserCopiedCache());
+      }
       final oldFile = File(_oldUserNameFilePath);
       if (await oldFile.exists()) {
         try { await oldFile.delete(); } catch (_) {}
