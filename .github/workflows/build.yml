@@ -44,6 +44,15 @@ jobs:
           allprojects {
               patchRepos(buildscript.repositories)
               patchRepos(repositories)
+              buildscript {
+                  configurations.all {
+                      resolutionStrategy.eachDependency { details ->
+                          if (details.requested.group == 'org.jetbrains.kotlin' && details.requested.name.startsWith('kotlin-gradle-plugin')) {
+                              details.useVersion '1.9.24'
+                          }
+                      }
+                  }
+              }
           }
           EOF
 
@@ -428,8 +437,8 @@ jobs:
           rm -rf ~/.gradle/caches/transforms-* || true
           flutter pub get
 
-          find android ~/.pub-cache -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"']?[[:space:]]+version[[:space:]]+[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
-          find android ~/.pub-cache -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(kotlin_version[[:space:]]*=[[:space:]]*[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
+          find android ~/.pub-cache -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"']?\)?[[:space:]]+version[[:space:]]+[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
+          find android ~/.pub-cache -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(kotlin(_version|Version)[\"']?\]?[[:space:]]*=[[:space:]]*[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\3/g" {} + || true
           find android ~/.pub-cache -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(kotlin-gradle-plugin:)[0-9]+\.[0-9]+\.[0-9]+/\11.9.24/g" {} + || true
           find ~/.pub-cache -name "build.gradle" -exec sed -i 's/compileSdk 35/compileSdk 34/g' {} + || true
           find ~/.pub-cache -name "build.gradle" -exec sed -i 's/compileSdk = 35/compileSdk = 34/g' {} + || true
