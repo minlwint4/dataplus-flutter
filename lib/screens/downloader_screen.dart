@@ -630,8 +630,28 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     );
   }
 
+  bool _isTabletDevice() {
+    try {
+      final views = WidgetsBinding.instance.platformDispatcher.views;
+      if (views.isNotEmpty) {
+        final view = views.first;
+        final displayDpr = view.display.devicePixelRatio;
+        if (displayDpr > 0) {
+          final displayLogical = view.display.size / displayDpr;
+          if (displayLogical.shortestSide >= 600) return true;
+        }
+        final dpr = view.devicePixelRatio;
+        if (dpr > 0) {
+          final logical = view.physicalSize / dpr;
+          if (logical.shortestSide >= 600) return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   void _updateOrientations(String tab) {
-    if (tab == 'Finished') {
+    if (tab == 'Finished' || _isTabletDevice()) {
       SystemChrome.setPreferredOrientations([
         DeviceOrientation.portraitUp,
         DeviceOrientation.portraitDown,
@@ -651,9 +671,18 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     watchHistory.removeListener(_handleWatchHistoryChanged);
     engine.removeListener(_handleEngineStateChange);
     engine.activeTab.removeListener(_handleTabChange);
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-    ]);
+    if (_isTabletDevice()) {
+      SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    } else {
+      SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]);
+    }
     super.dispose();
   }
 
