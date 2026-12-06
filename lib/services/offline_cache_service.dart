@@ -20,10 +20,6 @@ class OfflineCacheService {
   static const String _hiddenSystemDir = '/storage/emulated/0/Download/.Dataplus';
   static const String _userNameFilePath = '/storage/emulated/0/Download/.Dataplus/user_name.txt';
   static const String _oldUserNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
-  static const String _deviceIdFilePath = '/storage/emulated/0/Download/.Dataplus/device_id.txt';
-  static const String _oldDeviceIdFilePath = '/storage/emulated/0/Download/DataPlus/device_id.txt';
-  DateTime _lastUserDataSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
-  bool _isSyncingUserData = false;
 
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
 
@@ -149,21 +145,8 @@ class OfflineCacheService {
     }
     decodedPath = decodedPath.toLowerCase();
 
-    if (decodedPath == '/api/user/copied_movies' ||
-        decodedPath == '/api/user/history' ||
-        decodedPath == '/api/user/ongoing_updates' ||
-        decodedPath == '/api/user/notifications') {
-      return decodedPath;
-    }
-
     final cleanQuery = Map<String, String>.from(uri.queryParameters);
     cleanQuery.remove('device_id');
-    cleanQuery.remove('t');
-    cleanQuery.remove('_');
-    cleanQuery.remove('ts');
-    cleanQuery.remove('r');
-    cleanQuery.remove('cb');
-    cleanQuery.remove('nocache');
     if (decodedPath == '/' || decodedPath.startsWith('/folder/')) {
       cleanQuery.remove('f');
       cleanQuery.remove('bookmarks');
@@ -296,200 +279,6 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
-  Future<String> _getSavedDeviceId() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final pId = prefs.getString('device_id')?.trim() ?? '';
-      if (pId.isNotEmpty) return pId;
-    } catch (_) {}
-
-    for (final path in [_deviceIdFilePath, _oldDeviceIdFilePath]) {
-      try {
-        final f = File(path);
-        if (await f.exists()) {
-          final id = (await f.readAsString()).trim();
-          if (id.isNotEmpty) {
-            try {
-              final prefs = await SharedPreferences.getInstance();
-              await prefs.setString('device_id', id);
-            } catch (_) {}
-            return id;
-          }
-        }
-      } catch (_) {}
-    }
-    return '';
-  }
-
-  File get _copiedMoviesCacheFile => File('${_cacheRoot!.path}/copied_movies_cache.json');
-  File get _userHistoryCacheFile => File('${_cacheRoot!.path}/user_history_cache.json');
-
-  bool _isCopiedMoviesNonEmpty(String bodyStr) {
-    try {
-      final decoded = jsonDecode(bodyStr);
-      if (decoded is Map) {
-        for (final key in ['paths', 'names', 'folders', 'movies', 'items']) {
-          final v = decoded[key];
-          if (v is List && v.isNotEmpty) return true;
-        }
-      } else if (decoded is List && decoded.isNotEmpty) {
-        return true;
-      }
-    } catch (_) {}
-    return false;
-  }
-
-  bool _isUserHistoryNonEmpty(String bodyStr) {
-    try {
-      final decoded = jsonDecode(bodyStr);
-      if (decoded is Map) {
-        final orders = decoded['orders'];
-        if (orders is List && orders.isNotEmpty) return true;
-        final items = decoded['items'];
-        if (items is List && items.isNotEmpty) return true;
-      }
-    } catch (_) {}
-    return false;
-  }
-
-  Future<void> _saveUserApiCacheIfValid(
-    String path,
-    String contentType,
-    String bodyStr, {
-    required bool hasUserIdentity,
-    required File pageCacheFile,
-  }) async {
-    if (path != '/api/user/copied_movies' && path != '/api/user/history') {
-      await _savePageCache(pageCacheFile, contentType, bodyStr);
-      return;
-    }
-
-    final isCopied = path == '/api/user/copied_movies';
-    final dedicatedFile = isCopied ? _copiedMoviesCacheFile : _userHistoryCacheFile;
-    final hasData = isCopied ? _isCopiedMoviesNonEmpty(bodyStr) : _isUserHistoryNonEmpty(bodyStr);
-
-    // ယခင်က ကြည့်ပြီးသား/ကူးပြီးသား စာရင်းရှိပြီးသားကို User Name မပါသေးတဲ့ Empty Response ဖြင့် မဖျက်မိစေရန် ကာကွယ်ခြင်း
-    if (!hasData && !hasUserIdentity && await dedicatedFile.exists()) {
-      try {
-        final existing = await dedicatedFile.readAsString();
-        final existingHasData =
-            isCopied ? _isCopiedMoviesNonEmpty(existing) : _isUserHistoryNonEmpty(existing);
-        if (existingHasData) return;
-      } catch (_) {}
-    }
-
-    await _savePageCache(pageCacheFile, contentType, bodyStr);
-    try {
-      await dedicatedFile.writeAsString(bodyStr);
-    } catch (_) {}
-  }
-
-  Future<String?> _readDedicatedUserApiCache(String path) async {
-    if (path != '/api/user/copied_movies' && path != '/api/user/history') {
-      return null;
-    }
-    final dedicatedFile =
-        path == '/api/user/copied_movies' ? _copiedMoviesCacheFile : _userHistoryCacheFile;
-    try {
-      if (await dedicatedFile.exists()) {
-        final text = await dedicatedFile.readAsString();
-        if (text.trim().isNotEmpty) return text;
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  /// Syncs the user's registered name, copied/watched movies (/api/user/copied_movies),
-  /// and order history (/api/user/history) so Offline (Cached) mode displays watched badges
-  /// and profile history identically to Online mode.
-  Future<void> _syncUserDataFromServer(String host, {bool force = false}) async {
-    if (_isSyncingUserData) return;
-    if (!force && DateTime.now().difference(_lastUserDataSyncAt) < const Duration(seconds: 15)) {
-      return;
-    }
-    _isSyncingUserData = true;
-    try {
-      final devId = await _getSavedDeviceId();
-      String userName = await _getSavedUserName();
-
-      // App စဖွင့်ချိန် user_name မသိသေးပါက server မှ device_id ဖြင့် အရင်မေးယူမည်
-      if (userName.isEmpty && devId.isNotEmpty) {
-        HttpClient? client;
-        try {
-          client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-          final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/sync_device'));
-          req.headers.contentType = ContentType.json;
-          req.add(utf8.encode(jsonEncode({'device_id': devId, 'name': ''})));
-          final resp = await req.close().timeout(const Duration(seconds: 3));
-          if (resp.statusCode == 200) {
-            final body = await resp.transform(utf8.decoder).join();
-            final data = jsonDecode(body);
-            if (data is Map && data['name'] != null) {
-              final srvName = data['name'].toString().trim();
-              if (!_isInvalidUserName(srvName)) {
-                await _saveUserName(srvName);
-                userName = srvName;
-              }
-            }
-          }
-          client.close();
-        } catch (_) {
-          try {
-            client?.close();
-          } catch (_) {}
-        }
-      }
-
-      if (userName.isEmpty && devId.isEmpty) return;
-
-      final qParts = <String>[];
-      if (userName.isNotEmpty) qParts.add('name=${Uri.encodeComponent(userName)}');
-      if (devId.isNotEmpty) qParts.add('device_id=${Uri.encodeComponent(devId)}');
-      final querySuffix = qParts.isNotEmpty ? '?${qParts.join('&')}' : '';
-
-      for (final endpoint in ['/api/user/copied_movies', '/api/user/history']) {
-        if (!_isOnline) break;
-        HttpClient? client;
-        try {
-          final targetUri = Uri.parse('http://$host:1000$endpoint$querySuffix');
-          client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-          final req = await client.getUrl(targetUri);
-          final resp = await req.close().timeout(const Duration(seconds: 5));
-          if (resp.statusCode == 200) {
-            final bytes = await _readAllBytes(resp);
-            final bodyStr = utf8.decode(bytes, allowMalformed: true);
-            final ct = resp.headers.contentType?.toString() ?? 'application/json; charset=utf-8';
-            final cacheKey = _hashKey(_normalizeRouteKey(targetUri));
-            final pageCacheFile = File('${_pagesDir!.path}/$cacheKey.json');
-            await _saveUserApiCacheIfValid(
-              endpoint,
-              ct,
-              bodyStr,
-              hasUserIdentity: userName.isNotEmpty || devId.isNotEmpty,
-              pageCacheFile: pageCacheFile,
-            );
-          }
-          client.close();
-        } catch (_) {
-          try {
-            client?.close();
-          } catch (_) {}
-        }
-      }
-
-      _lastUserDataSyncAt = DateTime.now();
-    } finally {
-      _isSyncingUserData = false;
-    }
-  }
-
-  Future<void> refreshUserCopiedCache() async {
-    final host = _isOnline ? _activeUpstreamHost : await _detectLiveUpstream();
-    if (host != null) {
-      await _syncUserDataFromServer(host, force: true);
-    }
-  }
-
   // ==================== OFFLINE CART ENGINE ====================
   File get _offlineCartFile => File('${_cacheRoot!.path}/offline_cart.json');
 
@@ -546,7 +335,8 @@ class OfflineCacheService {
       final items = await _readOfflineCart();
       if (items.isEmpty) return;
 
-      final devId = await _getSavedDeviceId();
+      final prefs = await SharedPreferences.getInstance();
+      final devId = prefs.getString('device_id') ?? '';
       final uri = Uri.parse(
           'http://$host:1000/api/cart/add_batch${devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : ''}');
 
@@ -610,9 +400,6 @@ class OfflineCacheService {
       }
       if (!wasOnline || forceSync) {
         unawaited(syncCatalogInBackground(liveHost));
-      } else if (!await _copiedMoviesCacheFile.exists() ||
-          DateTime.now().difference(_lastUserDataSyncAt) >= const Duration(seconds: 60)) {
-        unawaited(_syncUserDataFromServer(liveHost));
       }
     } else {
       _markOfflineNow();
@@ -818,8 +605,6 @@ class OfflineCacheService {
         final upReq = await client.openUrl(request.method, targetUri);
         final ct = request.headers.contentType;
         if (ct != null) upReq.headers.contentType = ct;
-        final cookieHeader = request.headers.value('cookie');
-        if (cookieHeader != null) upReq.headers.set('Cookie', cookieHeader);
         upReq.add(bodyBytes);
 
         final upResp = await upReq.close().timeout(const Duration(seconds: 4));
@@ -839,16 +624,6 @@ class OfflineCacheService {
 
         if (path == '/api/cart/clear') {
           await _writeOfflineCart(List<String>.empty());
-        }
-
-        if (path == '/api/user/sync_device' ||
-            path == '/api/user/identify' ||
-            path == '/api/user/update_name' ||
-            path == '/api/cart/clear' ||
-            path.contains('order') ||
-            path.contains('checkout') ||
-            path.contains('submit')) {
-          unawaited(_syncUserDataFromServer(host, force: true));
         }
 
         request.response.statusCode = upResp.statusCode;
@@ -1032,8 +807,6 @@ class OfflineCacheService {
 
   Future<void> _handleCachedTextOrHtml(HttpRequest request) async {
     final uri = request.uri;
-    final bool isUserWatchApi =
-        uri.path == '/api/user/copied_movies' || uri.path == '/api/user/history';
     final cacheKey = _hashKey(_normalizeRouteKey(uri));
     final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
 
@@ -1043,32 +816,8 @@ class OfflineCacheService {
       try {
         client = HttpClient();
         client.connectionTimeout = const Duration(seconds: 2);
-
-        Uri targetUri =
+        final targetUri =
             Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
-        bool hasUserIdentity = false;
-
-        if (isUserWatchApi) {
-          final mergedQuery = Map<String, String>.from(uri.queryParameters);
-          final incomingName = (mergedQuery['name'] ?? '').trim();
-          if (_isInvalidUserName(incomingName)) {
-            final savedName = await _getSavedUserName();
-            if (savedName.isNotEmpty) {
-              mergedQuery['name'] = savedName;
-            }
-          }
-          if ((mergedQuery['device_id'] ?? '').trim().isEmpty) {
-            final devId = await _getSavedDeviceId();
-            if (devId.isNotEmpty) {
-              mergedQuery['device_id'] = devId;
-            }
-          }
-          hasUserIdentity = !_isInvalidUserName(mergedQuery['name']) ||
-              (mergedQuery['device_id'] ?? '').trim().isNotEmpty;
-          targetUri = Uri.parse('http://$host:1000${uri.path}')
-              .replace(queryParameters: mergedQuery.isEmpty ? null : mergedQuery);
-        }
-
         final upReq = await client.getUrl(targetUri);
         final cookieHeader = request.headers.value('cookie');
         if (cookieHeader != null) {
@@ -1081,23 +830,10 @@ class OfflineCacheService {
           final bodyStr = utf8.decode(bodyBytes, allowMalformed: true);
           final contentType = upResp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
 
-          if (isUserWatchApi) {
-            unawaited(_saveUserApiCacheIfValid(
-              uri.path,
-              contentType,
-              bodyStr,
-              hasUserIdentity: hasUserIdentity,
-              pageCacheFile: cacheFile,
-            ));
-          } else {
-            unawaited(_savePageCache(cacheFile, contentType, bodyStr));
-          }
+          unawaited(_savePageCache(cacheFile, contentType, bodyStr));
 
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
-          if (uri.path.startsWith('/api/')) {
-            request.response.headers.set('Cache-Control', 'no-store, no-cache');
-          }
           request.response.add(bodyBytes);
           await request.response.close();
           client.close();
@@ -1109,18 +845,6 @@ class OfflineCacheService {
         try {
           client?.close();
         } catch (_) {}
-      }
-    }
-
-    if (isUserWatchApi) {
-      final dedicatedBody = await _readDedicatedUserApiCache(uri.path);
-      if (dedicatedBody != null) {
-        request.response.statusCode = 200;
-        request.response.headers.set('Content-Type', 'application/json; charset=utf-8');
-        request.response.headers.set('Cache-Control', 'no-store, no-cache');
-        request.response.write(dedicatedBody);
-        await request.response.close();
-        return;
       }
     }
 
@@ -1136,9 +860,6 @@ class OfflineCacheService {
 
         request.response.statusCode = 200;
         request.response.headers.set('Content-Type', contentType);
-        if (uri.path.startsWith('/api/')) {
-          request.response.headers.set('Cache-Control', 'no-store, no-cache');
-        }
         request.response.write(bodyStr);
         await request.response.close();
         return;
@@ -1148,7 +869,6 @@ class OfflineCacheService {
     if (uri.path.startsWith('/api/')) {
       request.response.statusCode = 200;
       request.response.headers.contentType = ContentType.json;
-      request.response.headers.set('Cache-Control', 'no-store, no-cache');
       if (uri.path == '/api/user/copied_movies') {
         request.response.write(jsonEncode({'paths': [], 'names': [], 'folders': []}));
       } else if (uri.path == '/api/user/history') {
@@ -1258,8 +978,9 @@ class OfflineCacheService {
     _syncTotalCount = 0;
 
     try {
-      await _syncUserDataFromServer(host, force: true);
-      final devId = await _getSavedDeviceId();
+      final prefs = await SharedPreferences.getInstance();
+      final devId = prefs.getString('device_id') ?? '';
+      final userName = await _getSavedUserName();
 
       final corePaths = [
         '/',
@@ -1268,6 +989,8 @@ class OfflineCacheService {
         '/cart',
         '/profile',
         '/api/folders/all',
+        if (userName.isNotEmpty) '/api/user/history?name=${Uri.encodeComponent(userName)}',
+        if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
       ];
 
       final Map cachedHtmlMap = {};
