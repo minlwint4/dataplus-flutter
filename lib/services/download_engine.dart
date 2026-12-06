@@ -85,11 +85,12 @@ class DownloadEngine extends ChangeNotifier {
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
     '.wmv', '.m4v', '.3gp', '.mpg', '.mpeg', '.mp3', '.m4a', '.apk',
   };
-  static const int minThreads24G = 3; // 2.4GHz Wi-Fi အတွက် Thread 3 ခု
-  static const int maxThreads5G = 8;  // 5GHz Wi-Fi / LAN အတွက် Thread 8 ခု
+  static const int minThreads24G = 3; // ဖုန်း ၁ လုံးထက်ပို၍ ပြိုင်တူဒေါင်းချိန် Thread 3 ခု
+  static const int maxThreads5G = 8;  // ဖုန်း ၁ လုံးတည်း ဒေါင်းချိန် Thread 8 ခု
 
   // 🔒 4KB Header XOR Scrambling bound to the phone's device_id
   static const int _scrambleHeaderSize = 4096;
+  String _activeDeviceId = '';
   Uint8List? _activeDeviceKeyBytes;
 
   String sdDownloadPath = '';
@@ -145,6 +146,9 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   Future<void> _ensureDeviceKeyReady() async {
+    if (_activeDeviceId.isEmpty) {
+      _activeDeviceId = await DpStreamProxy().getDeviceId();
+    }
     _activeDeviceKeyBytes ??= await DpStreamProxy().getDeviceKeyBytes();
   }
 
@@ -648,15 +652,24 @@ class DownloadEngine extends ChangeNotifier {
     final client = HttpClient();
     int totalBytes = item.sizeBytes;
     bool canMultiThread = false;
+    int initialThreads = maxThreads5G;
 
     try {
       final probeReq = await client.headUrl(Uri.parse(item.url));
+      if (_activeDeviceId.isNotEmpty) {
+        probeReq.headers.add('X-DP-Device-ID', _activeDeviceId);
+      }
       final probeResp = await probeReq.close();
       if (probeResp.headers.value('accept-ranges') == 'bytes') {
         canMultiThread = true;
       }
       if (totalBytes <= 0) {
         totalBytes = probeResp.contentLength > 0 ? probeResp.contentLength : 0;
+      }
+      final recHeader = probeResp.headers.value('x-recommended-threads');
+      final parsedRec = int.tryParse((recHeader ?? '').trim());
+      if (parsedRec != null) {
+        initialThreads = parsedRec.clamp(minThreads24G, maxThreads5G);
       }
     } catch (_) {}
 
@@ -667,12 +680,16 @@ class DownloadEngine extends ChangeNotifier {
     if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || item.name.toLowerCase().endsWith('.apk')) {
       await _downloadSingleStream(item, client, totalBytes);
     } else {
-      await _downloadMultiPartAdaptive(item, totalBytes);
+      await _downloadMultiPartAdaptive(item, totalBytes, initialThreads: initialThreads);
     }
     client.close();
   }
 
-  Future<void> _downloadMultiPartAdaptive(DownloadItem item, int totalBytes) async {
+  Future<void> _downloadMultiPartAdaptive(
+    DownloadItem item,
+    int totalBytes, {
+    int initialThreads = maxThreads5G,
+  }) async {
     item.sizeBytes = totalBytes;
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
@@ -698,11 +715,12 @@ class DownloadEngine extends ChangeNotifier {
     }
 
     int nextChunkIdx = 0;
-    int targetThreads = minThreads24G;
+    int targetThreads = initialThreads.clamp(minThreads24G, maxThreads5G);
     int activeWorkers = 0;
-    int lowSpeedTicks = 0;
+    int scaleUpVotes = 0;
     int totalDownloaded = 0;
     int lastDownloaded = 0;
+    double smoothSpeedBps = 0.0;
     int lastTime = DateTime.now().millisecondsSinceEpoch;
 
     Object? workerError;
@@ -715,7 +733,31 @@ class DownloadEngine extends ChangeNotifier {
 
     late void Function() ensureWorkers;
 
+    void applyServerRecommendedThreads(HttpClientResponse resp) {
+      final raw = resp.headers.value('x-recommended-threads');
+      final parsed = int.tryParse((raw ?? '').trim());
+      if (parsed == null) return;
+      final recommended = parsed.clamp(minThreads24G, maxThreads5G);
+
+      if (recommended < targetThreads) {
+        // နောက်ထပ်ဖုန်း ဝင်ဒေါင်းလာပါက 3T သို့ ချက်ချင်း ငြိမ်ငြိမ်လေး လျှော့ချပေးမည်
+        targetThreads = recommended;
+        scaleUpVotes = 0;
+      } else if (recommended > targetThreads) {
+        // တခြားဖုန်းများ ပြီးသွားပြီး ၁ လုံးတည်း ကျန်တော့မှ 8T သို့ ပြန်တင်မည်
+        scaleUpVotes++;
+        if (scaleUpVotes >= 2) {
+          targetThreads = recommended;
+          scaleUpVotes = 0;
+          ensureWorkers();
+        }
+      } else {
+        scaleUpVotes = 0;
+      }
+    }
+
     Future<void> runWorker() async {
+      const int writeBufLimit = 256 * 1024; // 256KB write buffer to eliminate Flash/SD I/O stalls
       try {
         while (!item.isPaused && !item.isCanceled && !aborted) {
           if (activeWorkers > targetThreads) {
@@ -728,24 +770,43 @@ class DownloadEngine extends ChangeNotifier {
           final chunkInfo = chunkQueue[nextChunkIdx++] as Map;
           final int start = chunkInfo['start'] as int;
           final int end = chunkInfo['end'] as int;
-          int writePos = start;
+          int bufStartPos = start;
 
           final req = await pClient.getUrl(Uri.parse(item.url));
           req.headers.add(HttpHeaders.rangeHeader, 'bytes=$start-$end');
           req.headers.add('X-Threads', '$targetThreads');
+          if (_activeDeviceId.isNotEmpty) {
+            req.headers.add('X-DP-Device-ID', _activeDeviceId);
+          }
           final resp = await req.close();
 
           if (resp.statusCode != HttpStatus.partialContent && resp.statusCode != HttpStatus.ok) {
             throw HttpException('Chunk $start-$end failed: ${resp.statusCode}');
           }
 
+          applyServerRecommendedThreads(resp);
+
+          final writeBuf = BytesBuilder(copy: false);
+          void flushWriteBuf() {
+            if (writeBuf.isEmpty) return;
+            final bytes = writeBuf.takeBytes();
+            final toWrite = _scrambleChunkIfNeeded(bytes, bufStartPos, useScramble);
+            raf.setPositionSync(bufStartPos);
+            raf.writeFromSync(toWrite);
+            bufStartPos += bytes.length;
+          }
+
           await for (var data in resp) {
             if (item.isPaused || item.isCanceled || aborted) break;
-            final toWrite = _scrambleChunkIfNeeded(data, writePos, useScramble);
-            raf.setPositionSync(writePos);
-            raf.writeFromSync(toWrite);
-            writePos += data.length;
+            writeBuf.add(data);
             totalDownloaded += data.length;
+            if (writeBuf.length >= writeBufLimit) {
+              flushWriteBuf();
+            }
+          }
+
+          if (!item.isPaused && !item.isCanceled && !aborted) {
+            flushWriteBuf();
           }
         }
       } catch (e) {
@@ -778,28 +839,19 @@ class DownloadEngine extends ChangeNotifier {
       final now = DateTime.now().millisecondsSinceEpoch;
       final dt = (now - lastTime) / 1000.0;
       if (dt > 0) {
-        final speedBytes = (totalDownloaded - lastDownloaded) / dt;
-        final speedMb = speedBytes / (1024 * 1024);
-
-        if (speedMb >= 10.0) {
-          lowSpeedTicks = 0;
-          if (targetThreads != maxThreads5G) {
-            targetThreads = maxThreads5G;
-            ensureWorkers();
-          }
-        } else if (targetThreads == maxThreads5G && speedMb > 0.1 && speedMb < 6.5) {
-          lowSpeedTicks++;
-          if (lowSpeedTicks >= 2) {
-            targetThreads = minThreads24G;
-            lowSpeedTicks = 0;
-          }
+        final instantBps = (totalDownloaded - lastDownloaded) / dt;
+        if (smoothSpeedBps <= 0) {
+          smoothSpeedBps = instantBps;
+        } else {
+          smoothSpeedBps = smoothSpeedBps * 0.45 + instantBps * 0.55;
         }
+        final speedMb = smoothSpeedBps / (1024 * 1024);
 
         item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${targetThreads}T)";
         item.progress = (totalDownloaded / totalBytes).clamp(0.0, 0.99);
 
-        if (speedBytes > 0) {
-          final remSec = ((totalBytes - totalDownloaded) / speedBytes).round();
+        if (smoothSpeedBps > 0) {
+          final remSec = ((totalBytes - totalDownloaded) / smoothSpeedBps).round();
           item.eta = "${remSec ~/ 60}:${(remSec % 60).toString().padLeft(2, '0')}";
         }
         lastDownloaded = totalDownloaded;
@@ -848,6 +900,9 @@ class DownloadEngine extends ChangeNotifier {
 
     final req = await client.getUrl(Uri.parse(item.url));
     req.headers.add('X-Threads', '1');
+    if (_activeDeviceId.isNotEmpty) {
+      req.headers.add('X-DP-Device-ID', _activeDeviceId);
+    }
     final resp = await req.close();
     if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
       throw HttpException('Failed: ${resp.statusCode}');
