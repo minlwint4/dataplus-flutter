@@ -970,6 +970,31 @@ class OfflineCacheService {
     );
   }
 
+  /// Refreshes cached user copied_movies & history data from the live server
+  /// so Offline mode stays up-to-date after login, name change, or checkout.
+  Future<void> refreshUserCopiedCache() async {
+    try {
+      final host = _isOnline ? _activeUpstreamHost : await _detectLiveUpstream();
+      if (host == null || host.isEmpty) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final devId = prefs.getString('device_id') ?? '';
+      final userName = await _getSavedUserName();
+      if (userName.isEmpty) return;
+
+      await _prefetchTextPath(
+        host,
+        '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
+        devId,
+      );
+      await _prefetchTextPath(
+        host,
+        '/api/user/history?name=${Uri.encodeComponent(userName)}',
+        devId,
+      );
+    } catch (_) {}
+  }
+
   // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host) async {
     if (_isSyncing) return;
