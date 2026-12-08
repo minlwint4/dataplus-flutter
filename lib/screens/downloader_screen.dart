@@ -460,26 +460,15 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final int mRemPrice = mRemCount * 300;
     final int movieTotal = mBundlePrice + mRemPrice;
 
-    final int seriesTotal;
-    final int sBundleCount;
-    final int sBundlePrice;
-    final int sRemCount;
-    final int sRemPrice;
-
+    final int seriesRate;
     if (seriesCount >= 40) {
-      seriesTotal = seriesCount * 100;
-      sBundleCount = 0;
-      sBundlePrice = 0;
-      sRemCount = 0;
-      sRemPrice = 0;
+      seriesRate = 100;
+    } else if (seriesCount >= 10) {
+      seriesRate = 120;
     } else {
-      final int sBundles = seriesCount ~/ 10;
-      sBundleCount = sBundles * 10;
-      sBundlePrice = sBundles * 1200;
-      sRemCount = seriesCount % 10;
-      sRemPrice = sRemCount * 150;
-      seriesTotal = sBundlePrice + sRemPrice;
+      seriesRate = 150;
     }
+    final int seriesTotal = seriesCount * seriesRate;
 
     final int grandTotal = movieTotal + seriesTotal;
     final String nowStr = DateTime.now().toString().substring(0, 16);
@@ -542,12 +531,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   style: const TextStyle(color: Color(0xFF00E676), fontSize: 12.5, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 4),
-                if (seriesCount >= 40)
-                  _buildVoucherRow("$seriesCount x 100", "$seriesTotal")
-                else ...[
-                  if (sBundleCount > 0) _buildVoucherRow("$sBundleCount x 120", "$sBundlePrice"),
-                  if (sRemCount > 0) _buildVoucherRow("$sRemCount x 150", "$sRemPrice"),
-                ],
+                _buildVoucherRow("$seriesCount x $seriesRate", "$seriesTotal"),
                 const SizedBox(height: 10),
               ],
               const Divider(color: Color(0xFF30363D), height: 16),
