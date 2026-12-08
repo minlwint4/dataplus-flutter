@@ -680,6 +680,34 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     super.dispose();
   }
 
+  Widget _buildSelectionCheckbox(DownloadItem item, {required bool isFinished}) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        setState(() {
+          item.isSelected = !item.isSelected;
+        });
+      },
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(6, isFinished ? 16 : 10, 14, isFinished ? 16 : 10),
+        child: SizedBox(
+          height: 22,
+          width: 22,
+          child: IgnorePointer(
+            child: Checkbox(
+              value: item.isSelected,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              visualDensity: VisualDensity.compact,
+              activeColor: const Color(0xFF238636),
+              side: const BorderSide(color: Color(0xFF8B949E), width: 1.5),
+              onChanged: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildFinishedFallbackThumb({required bool isApk}) {
     return Container(
       width: 44,
@@ -1572,26 +1600,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                 onTap: isFinished ? () => _openDownloadedFile(item) : null,
                                 borderRadius: BorderRadius.circular(8),
                                 child: Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: isFinished ? 8 : 12),
+                                  padding: EdgeInsets.fromLTRB(4, isFinished ? 6 : 8, 10, isFinished ? 6 : 12),
                                   child: isFinished
                                       ? Row(
                                           crossAxisAlignment: CrossAxisAlignment.center,
                                           children: [
-                                            SizedBox(
-                                              height: 20,
-                                              width: 20,
-                                              child: Checkbox(
-                                                value: item.isSelected,
-                                                activeColor: const Color(0xFF238636),
-                                                side: const BorderSide(color: Color(0xFF8B949E)),
-                                                onChanged: (val) {
-                                                  setState(() {
-                                                    item.isSelected = val ?? false;
-                                                  });
-                                                },
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
+                                            _buildSelectionCheckbox(item, isFinished: true),
+                                            const SizedBox(width: 4),
                                             _buildFinishedThumbnail(item, isApk),
                                             const SizedBox(width: 10),
                                             Expanded(
@@ -1682,37 +1697,28 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                           children: [
                                             Row(
                                               children: [
-                                                SizedBox(
-                                                  height: 20,
-                                                  width: 20,
-                                                  child: Checkbox(
-                                                    value: item.isSelected,
-                                                    activeColor: const Color(0xFF238636),
-                                                    side: const BorderSide(color: Color(0xFF8B949E)),
-                                                    onChanged: (val) {
-                                                      setState(() {
-                                                        item.isSelected = val ?? false;
-                                                      });
-                                                    },
+                                                _buildSelectionCheckbox(item, isFinished: false),
+                                                const SizedBox(width: 6),
+                                                InkWell(
+                                                  borderRadius: BorderRadius.circular(20),
+                                                  onTap: () => engine.togglePauseResume(item),
+                                                  child: Padding(
+                                                    padding: const EdgeInsets.all(4),
+                                                    child: Container(
+                                                      padding: const EdgeInsets.all(5),
+                                                      decoration: BoxDecoration(
+                                                        color: item.status == 'downloading' ? const Color(0xFFD97706) : const Color(0xFF238636),
+                                                        shape: BoxShape.circle,
+                                                      ),
+                                                      child: Icon(
+                                                        item.status == 'downloading' ? Icons.pause : Icons.play_arrow,
+                                                        size: 15,
+                                                        color: Colors.white,
+                                                      ),
+                                                    ),
                                                   ),
                                                 ),
                                                 const SizedBox(width: 8),
-                                                InkWell(
-                                                  onTap: () => engine.togglePauseResume(item),
-                                                  child: Container(
-                                                    padding: const EdgeInsets.all(4),
-                                                    decoration: BoxDecoration(
-                                                      color: item.status == 'downloading' ? const Color(0xFFD97706) : const Color(0xFF238636),
-                                                      shape: BoxShape.circle,
-                                                    ),
-                                                    child: Icon(
-                                                      item.status == 'downloading' ? Icons.pause : Icons.play_arrow,
-                                                      size: 14,
-                                                      color: Colors.white,
-                                                    ),
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 10),
                                                 Expanded(
                                                   child: Text(
                                                     item.name,
@@ -1735,23 +1741,30 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                                 ),
                                               ],
                                             ),
-                                            const SizedBox(height: 8),
-                                            Row(
-                                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                              children: [
-                                                Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                                Text("${item.speed} • ${item.eta}", style: const TextStyle(color: Color(0xFF00E676), fontSize: 11, fontWeight: FontWeight.bold)),
-                                                Text("${(item.progress * 100).toStringAsFixed(0)}%", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                              ],
-                                            ),
-                                            const SizedBox(height: 6),
-                                            ClipRRect(
-                                              borderRadius: BorderRadius.circular(3),
-                                              child: LinearProgressIndicator(
-                                                value: item.progress,
-                                                backgroundColor: const Color(0xFF21262D),
-                                                color: const Color(0xFF00E676),
-                                                minHeight: 4,
+                                            const SizedBox(height: 4),
+                                            Padding(
+                                              padding: const EdgeInsets.only(left: 6),
+                                              child: Column(
+                                                children: [
+                                                  Row(
+                                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                    children: [
+                                                      Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                                      Text("${item.speed} • ${item.eta}", style: const TextStyle(color: Color(0xFF00E676), fontSize: 11, fontWeight: FontWeight.bold)),
+                                                      Text("${(item.progress * 100).toStringAsFixed(0)}%", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                                    ],
+                                                  ),
+                                                  const SizedBox(height: 6),
+                                                  ClipRRect(
+                                                    borderRadius: BorderRadius.circular(3),
+                                                    child: LinearProgressIndicator(
+                                                      value: item.progress,
+                                                      backgroundColor: const Color(0xFF21262D),
+                                                      color: const Color(0xFF00E676),
+                                                      minHeight: 4,
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
                                             ),
                                           ],
