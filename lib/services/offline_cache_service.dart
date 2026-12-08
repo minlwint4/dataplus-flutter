@@ -22,8 +22,15 @@ class OfflineCacheService {
   static const String _oldUserNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
 
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<int> posterIndexVersion = ValueNotifier<int>(0);
 
   HttpServer? _server;
+  bool _posterIndexLoaded = false;
+  bool _isBuildingPosterIndex = false;
+  final Map<String, String> _thumbMap = {};
+  final Map<String, String> _copiedPathPosterMap = {};
+  final List<_ManifestPosterEntry> _manifestPosterEntries = [];
+  final Map<String, File?> _resolvedPosterCache = {};
   Directory? _cacheRoot;
   Directory? _pagesDir;
   Directory? _postersDir;
@@ -44,6 +51,7 @@ class OfflineCacheService {
     if (_server != null) return;
 
     await _initDirectories();
+    await buildPosterIndex();
     await _startLocalProxyServer();
     await checkConnectivityAndSync(forceSync: true);
 
@@ -312,7 +320,7 @@ class OfflineCacheService {
       }
     }
     final int mPrice = (mc ~/ 4) * 1000 + (mc % 4) * 300;
-    final int sPrice = (sc >= 40) ? (sc * 100) : ((sc ~/ 10) * 1200 + (sc % 10) * 150);
+    final int sPrice = (sc >= 40) ? (sc * 100) : ((sc >= 10) ? (sc * 120) : (sc * 150));
     final int totalPrice = mPrice + sPrice;
     final int approxMb = mc * 1500 + sc * 450;
     final double approxGb = approxMb / 1024.0;
@@ -1158,6 +1166,9 @@ class OfflineCacheService {
 
           if (detailHtml != null && detailHtml.isNotEmpty) {
             manifest[rel] = {'modified_time': mod.toString(), 'poster': poster};
+            if (poster.isNotEmpty) {
+              _indexDetailHtmlFiles(detailHtml, poster);
+            }
 
             final thumbMatches = RegExp(r'/api/thumbnail\?path=([^"&\s]+)').allMatches(detailHtml);
             for (final m in thumbMatches) {
@@ -1201,6 +1212,8 @@ class OfflineCacheService {
       }
 
       await manifestFile.writeAsString(jsonEncode(manifest));
+      await _saveThumbMap();
+      await buildPosterIndex();
       await _enforceCacheSizeLimit();
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
@@ -1341,4 +1354,363 @@ class OfflineCacheService {
       }
     } catch (_) {}
   }
+
+  // ==================== 🖼️ FINISHED TAB POSTER THUMBNAIL LOOKUP ====================
+  File? get _thumbMapFile => _cacheRoot != null ? File('${_cacheRoot!.path}/thumb_map.json') : null;
+
+  Future<void> ensurePosterIndexReady() async {
+    if (_posterIndexLoaded) return;
+    await buildPosterIndex();
+  }
+
+  String _normalizeNameForMatch(String raw, {bool stripEpisode = false, bool stripYear = false}) {
+    String s = raw.toLowerCase();
+    s = s.replaceAll(RegExp(r'\.(mp4|mkv|avi|mov|webm|flv|ts|wmv|m4v|3gp|mpg|mpeg)$'), '');
+    s = s.replaceAll('##', ' ');
+    s = s.replaceAll(RegExp(r'\[[^\]]*\]'), ' ');
+    if (stripEpisode) {
+      s = s.replaceAll(
+        RegExp(
+          r'(?:^|[\s._\-\(\)])(s\d{1,2}\s*e\d{1,3}|ep(?:isode)?[\s._-]*\d{1,3}|e\d{1,3}|part[\s._-]*\d{1,2}|1080p|720p|480p|360p|2160p|4k|web-?dl|bluray|hdrip|mmsub|mm\s*sub)(?=$|[\s._\-\(\)])',
+        ),
+        ' ',
+      );
+      s = s.replaceAll(RegExp(r'[\s._-]+\d{1,3}\s*$'), ' ');
+    }
+    if (stripYear) {
+      s = s.replaceAll(RegExp(r'\(?(19|20)\d{2}\)?'), ' ');
+    }
+    s = s.replaceAll(RegExp(r'[_\-\.\(\),:;!@#\$%\^&\*\+=\/\\|]+'), ' ');
+    s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return s;
+  }
+
+  String? _extractPosterRelFromPath(String rawPath) {
+    String p = rawPath.replaceAll('\\', '/').trim();
+    if (p.isEmpty) return null;
+    while (p.contains('//')) {
+      p = p.replaceAll('//', '/');
+    }
+
+    final upper = p.toUpperCase();
+    int startIdx = upper.indexOf('/MOVIES/');
+    if (startIdx != -1) {
+      startIdx += 1;
+    } else {
+      startIdx = upper.indexOf('/SERIES/');
+      if (startIdx != -1) {
+        startIdx += 1;
+      } else if (upper.startsWith('MOVIES/') || upper.startsWith('SERIES/')) {
+        startIdx = 0;
+      }
+    }
+    if (startIdx == -1) return null;
+
+    final relFile = p.substring(startIdx);
+    final lastSlash = relFile.lastIndexOf('/');
+    if (lastSlash <= 0) return null;
+
+    final dirRel = relFile.substring(0, lastSlash).trim();
+    if (!dirRel.contains('/')) return null; // Must be inside a movie/series subfolder
+    return '$dirRel/folder.jpg';
+  }
+
+  String? _extractPosterRelFromDownloadUrl(String downloadUrl) {
+    final uri = Uri.tryParse(downloadUrl);
+    if (uri == null) return null;
+
+    final candidates = <String>[];
+    final qPath = uri.queryParameters['path'];
+    if (qPath != null && qPath.isNotEmpty) {
+      candidates.add(qPath);
+    }
+
+    final b64Param = uri.queryParameters['f'] ?? uri.queryParameters['ref'] ?? '';
+    if (b64Param.isNotEmpty) {
+      try {
+        String norm = b64Param.replaceAll('-', '+').replaceAll('_', '/');
+        while (norm.length % 4 != 0) {
+          norm += '=';
+        }
+        final decoded = utf8.decode(base64Decode(norm), allowMalformed: true);
+        if (decoded.isNotEmpty) candidates.add(decoded);
+      } catch (_) {}
+    }
+
+    try {
+      final decodedUri = Uri.decodeComponent(downloadUrl.split('?').first);
+      candidates.add(decodedUri);
+    } catch (_) {}
+
+    for (final c in candidates) {
+      final rel = _extractPosterRelFromPath(c);
+      if (rel != null) return rel;
+    }
+    return null;
+  }
+
+  void _indexDetailHtmlFiles(String detailHtml, String posterRel) {
+    if (posterRel.isEmpty) return;
+    final cleanPoster = posterRel.replaceAll('\\', '/').trim();
+    final pathMatches = RegExp(r'data-path="([^"]+)"').allMatches(detailHtml);
+    for (final m in pathMatches) {
+      final rawP = _unescapeHtmlAttr(m.group(1) ?? '').replaceAll('\\', '/').trim();
+      if (rawP.isEmpty) continue;
+      final baseName = rawP.split('/').last.trim().toLowerCase();
+      if (baseName.isNotEmpty) {
+        _thumbMap[baseName] = cleanPoster;
+      }
+    }
+  }
+
+  Future<void> _saveThumbMap() async {
+    try {
+      final f = _thumbMapFile;
+      if (f == null || _thumbMap.isEmpty) return;
+      await f.writeAsString(jsonEncode(_thumbMap));
+    } catch (_) {}
+  }
+
+  void registerDownloadUrlPoster(String fileName, String downloadUrl) {
+    final lowerName = fileName.trim().toLowerCase();
+    if (lowerName.isEmpty || lowerName.endsWith('.apk')) return;
+    final posterRel = _extractPosterRelFromDownloadUrl(downloadUrl);
+    if (posterRel == null || posterRel.isEmpty) return;
+
+    _thumbMap[lowerName] = posterRel;
+    _resolvedPosterCache.remove(lowerName);
+    unawaited(_saveThumbMap());
+    posterIndexVersion.value = posterIndexVersion.value + 1;
+  }
+
+  void removeThumbMapping(String fileName) {
+    final lowerName = fileName.trim().toLowerCase();
+    if (lowerName.isEmpty) return;
+    _resolvedPosterCache.remove(lowerName);
+    if (_thumbMap.remove(lowerName) != null) {
+      unawaited(_saveThumbMap());
+    }
+  }
+
+  File? _getCachedPosterFileByRel(String posterRel) {
+    if (_postersDir == null || posterRel.isEmpty) return null;
+    String clean = posterRel.replaceAll('\\', '/').trim();
+    while (clean.startsWith('/')) {
+      clean = clean.substring(1);
+    }
+    if (clean.isEmpty) return null;
+
+    File? checkPath(String p) {
+      final uri = Uri(path: '/api/poster', queryParameters: {'path': p});
+      final key = _hashKey(_normalizeBinaryKey(uri));
+      final f = File('${_postersDir!.path}/$key.bin');
+      if (f.existsSync()) {
+        try {
+          if (f.lengthSync() > 0) return f;
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    final direct = checkPath(clean);
+    if (direct != null) return direct;
+
+    // Fallback: walk up parent folder for nested season subfolders (e.g. SERIES/Show/S01/folder.jpg -> SERIES/Show/folder.jpg)
+    if (clean.toLowerCase().endsWith('/folder.jpg')) {
+      String dir = clean.substring(0, clean.length - '/folder.jpg'.length);
+      while (dir.contains('/')) {
+        final lastSlash = dir.lastIndexOf('/');
+        if (lastSlash <= 0) break;
+        dir = dir.substring(0, lastSlash);
+        if (!dir.contains('/')) break; // Stop before MOVIES/folder.jpg or SERIES/folder.jpg
+        final parentHit = checkPath('$dir/folder.jpg');
+        if (parentHit != null) return parentHit;
+      }
+    }
+    return null;
+  }
+
+  Future<void> buildPosterIndex() async {
+    if (_isBuildingPosterIndex) return;
+    _isBuildingPosterIndex = true;
+    try {
+      if (_cacheRoot == null || _postersDir == null || _pagesDir == null) {
+        await _initDirectories();
+      }
+
+      // 1. Load saved thumb_map.json
+      final tFile = _thumbMapFile;
+      if (tFile != null && await tFile.exists()) {
+        try {
+          final parsed = jsonDecode(await tFile.readAsString());
+          if (parsed is Map) {
+            parsed.forEach((k, v) {
+              final ks = k.toString().trim().toLowerCase();
+              final vs = v.toString().trim();
+              if (ks.isNotEmpty && vs.isNotEmpty) {
+                _thumbMap[ks] = vs;
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
+      // 2. Load cached copied_movies JSON (exact full paths for previously downloaded files)
+      _copiedPathPosterMap.clear();
+      try {
+        final userName = await _getSavedUserName();
+        if (userName.isNotEmpty && _pagesDir != null) {
+          final copiedUri = Uri.parse(
+            'http://127.0.0.1:1000/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
+          );
+          final copiedKey = _hashKey(_normalizeRouteKey(copiedUri));
+          final copiedFile = File('${_pagesDir!.path}/$copiedKey.json');
+          if (await copiedFile.exists()) {
+            final wrapper = jsonDecode(await copiedFile.readAsString());
+            final bodyStr = (wrapper is Map ? wrapper['body'] : '')?.toString() ?? '';
+            if (bodyStr.isNotEmpty) {
+              final bodyJson = jsonDecode(bodyStr);
+              if (bodyJson is Map && bodyJson['paths'] is List) {
+                for (final rawP in (bodyJson['paths'] as List)) {
+                  final pStr = rawP.toString().replaceAll('\\', '/').trim();
+                  if (pStr.isEmpty) continue;
+                  final baseName = pStr.split('/').last.trim().toLowerCase();
+                  final posterRel = _extractPosterRelFromPath(pStr);
+                  if (baseName.isNotEmpty && posterRel != null) {
+                    _copiedPathPosterMap[baseName] = posterRel;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      // 3. Load manifest.json for folder-name fallback matching
+      _manifestPosterEntries.clear();
+      final manifestFile = File('${_cacheRoot!.path}/manifest.json');
+      if (await manifestFile.exists()) {
+        try {
+          final parsed = jsonDecode(await manifestFile.readAsString());
+          if (parsed is Map) {
+            parsed.forEach((relKey, val) {
+              final rel = relKey.toString().replaceAll('\\', '/').trim();
+              if (rel.isEmpty || !rel.contains('/')) return;
+              final poster = (val is Map && val['poster'] != null && val['poster'].toString().trim().isNotEmpty)
+                  ? val['poster'].toString().trim()
+                  : '$rel/folder.jpg';
+              final folderName = rel.split('/').last;
+              final normFull = _normalizeNameForMatch(folderName);
+              final normNoYear = _normalizeNameForMatch(folderName, stripYear: true);
+              if (normFull.isEmpty && normNoYear.isEmpty) return;
+              _manifestPosterEntries.add(_ManifestPosterEntry(
+                posterRel: poster,
+                normFull: normFull,
+                normNoYear: normNoYear,
+              ));
+            });
+          }
+        } catch (_) {}
+      }
+
+      // Sort longest folder name first so specific titles match before shorter prefixes
+      _manifestPosterEntries.sort((a, b) => b.normFull.length.compareTo(a.normFull.length));
+
+      _resolvedPosterCache.clear();
+      _posterIndexLoaded = true;
+      posterIndexVersion.value = posterIndexVersion.value + 1;
+    } catch (_) {
+    } finally {
+      _isBuildingPosterIndex = false;
+    }
+  }
+
+  /// Fast O(1)-cached lookup returning the local cached `folder.jpg` (.bin) File
+  /// for a finished video filename, or `null` if no cached poster exists.
+  File? getCachedPosterForFileSync(String fileName) {
+    final lowerKey = fileName.trim().toLowerCase();
+    if (lowerKey.isEmpty || lowerKey.endsWith('.apk')) return null;
+
+    if (_resolvedPosterCache.containsKey(lowerKey)) {
+      final cached = _resolvedPosterCache[lowerKey];
+      if (cached == null || cached.existsSync()) {
+        return cached;
+      }
+      _resolvedPosterCache.remove(lowerKey);
+    }
+
+    File? found;
+
+    // 1. Direct download / detail-page thumb map
+    final mappedPoster = _thumbMap[lowerKey];
+    if (mappedPoster != null) {
+      found = _getCachedPosterFileByRel(mappedPoster);
+    }
+
+    // 2. User copied_movies exact path map
+    if (found == null) {
+      final copiedPoster = _copiedPathPosterMap[lowerKey];
+      if (copiedPoster != null) {
+        found = _getCachedPosterFileByRel(copiedPoster);
+      }
+    }
+
+    // 3. Manifest folder name matching (exact -> stripped episode -> prefix/contains)
+    if (found == null && _manifestPosterEntries.isNotEmpty) {
+      final fFull = _normalizeNameForMatch(fileName);
+      final fNoEp = _normalizeNameForMatch(fileName, stripEpisode: true);
+      final fNoEpYear = _normalizeNameForMatch(fileName, stripEpisode: true, stripYear: true);
+
+      // Pass A: Exact match
+      for (final e in _manifestPosterEntries) {
+        if ((e.normFull.isNotEmpty && (fFull == e.normFull || fNoEp == e.normFull)) ||
+            (e.normNoYear.isNotEmpty && (fNoEp == e.normNoYear || fNoEpYear == e.normNoYear))) {
+          final f = _getCachedPosterFileByRel(e.posterRel);
+          if (f != null) {
+            found = f;
+            break;
+          }
+        }
+      }
+
+      // Pass B: Word-boundary prefix / contains match (min length 4 to avoid false hits)
+      if (found == null) {
+        bool boundaryMatch(String haystack, String needle) {
+          if (needle.length < 4 || haystack.length < needle.length) return false;
+          if (haystack == needle) return true;
+          if (haystack.startsWith('$needle ')) return true;
+          return haystack.contains(' $needle ') || haystack.endsWith(' $needle');
+        }
+
+        for (final e in _manifestPosterEntries) {
+          if (boundaryMatch(fFull, e.normFull) ||
+              boundaryMatch(fNoEp, e.normFull) ||
+              boundaryMatch(fNoEp, e.normNoYear) ||
+              boundaryMatch(fNoEpYear, e.normNoYear) ||
+              (fNoEpYear.length >= 4 && boundaryMatch(e.normNoYear, fNoEpYear))) {
+            final f = _getCachedPosterFileByRel(e.posterRel);
+            if (f != null) {
+              found = f;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    _resolvedPosterCache[lowerKey] = found;
+    return found;
+  }
+}
+
+class _ManifestPosterEntry {
+  final String posterRel;
+  final String normFull;
+  final String normNoYear;
+
+  const _ManifestPosterEntry({
+    required this.posterRel,
+    required this.normFull,
+    required this.normNoYear,
+  });
 }
