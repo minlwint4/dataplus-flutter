@@ -13,6 +13,7 @@ import 'package:flutter_volume_controller/flutter_volume_controller.dart';
 import '../services/download_engine.dart';
 import '../services/dp_stream_proxy.dart';
 import '../services/watch_history_service.dart';
+import '../services/offline_cache_service.dart';
 import '../main.dart';
 
 class DownloaderScreen extends StatefulWidget {
@@ -59,6 +60,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     engine.addListener(_handleEngineStateChange);
     watchHistory.addListener(_handleWatchHistoryChanged);
     watchHistory.init();
+    OfflineCacheService.instance.posterIndexVersion.addListener(_handlePosterIndexChanged);
+    OfflineCacheService.instance.ensurePosterIndexReady();
     _updateOrientations(currentTab);
 
     if (engine.hasDuplicates) {
@@ -69,6 +72,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   }
 
   void _handleWatchHistoryChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _handlePosterIndexChanged() {
     if (mounted) {
       setState(() {});
     }
@@ -652,6 +661,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   @override
   void dispose() {
     _stopVoicePlayback();
+    OfflineCacheService.instance.posterIndexVersion.removeListener(_handlePosterIndexChanged);
     watchHistory.removeListener(_handleWatchHistoryChanged);
     engine.removeListener(_handleEngineStateChange);
     engine.activeTab.removeListener(_handleTabChange);
@@ -668,6 +678,78 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       ]);
     }
     super.dispose();
+  }
+
+  Widget _buildFinishedFallbackThumb({required bool isApk}) {
+    return Container(
+      width: 44,
+      height: 60,
+      decoration: BoxDecoration(
+        color: const Color(0xFF0D1117),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: const Color(0xFF2B3A4F), width: 0.8),
+      ),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: isApk
+                ? const Color(0xFF58A6FF).withOpacity(0.14)
+                : const Color(0xFF00E676).withOpacity(0.14),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            isApk ? Icons.android : Icons.play_arrow_rounded,
+            size: 20,
+            color: isApk ? const Color(0xFF58A6FF) : const Color(0xFF00E676),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFinishedThumbnail(DownloadItem item, bool isApk) {
+    if (isApk) {
+      return _buildFinishedFallbackThumb(isApk: true);
+    }
+    final File? posterFile = OfflineCacheService.instance.getCachedPosterForFileSync(item.name);
+    if (posterFile == null) {
+      return _buildFinishedFallbackThumb(isApk: false);
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: SizedBox(
+        width: 44,
+        height: 60,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Image.file(
+              posterFile,
+              fit: BoxFit.cover,
+              cacheWidth: 120,
+              errorBuilder: (_, __, ___) => _buildFinishedFallbackThumb(isApk: false),
+            ),
+            Positioned(
+              right: 3,
+              bottom: 3,
+              child: Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.68),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.play_arrow_rounded,
+                  size: 13,
+                  color: Color(0xFF00E676),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   String _formatBytes(int bytes) {
@@ -1490,152 +1572,190 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                 onTap: isFinished ? () => _openDownloadedFile(item) : null,
                                 borderRadius: BorderRadius.circular(8),
                                 child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          SizedBox(
-                                            height: 20,
-                                            width: 20,
-                                            child: Checkbox(
-                                              value: item.isSelected,
-                                              activeColor: const Color(0xFF238636),
-                                              side: const BorderSide(color: Color(0xFF8B949E)),
-                                              onChanged: (val) {
-                                                setState(() {
-                                                  item.isSelected = val ?? false;
-                                                });
-                                              },
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          if (isFinished)
-                                            Container(
-                                              padding: const EdgeInsets.all(6),
-                                              decoration: const BoxDecoration(
-                                                color: Color(0xFF0D1117),
-                                                shape: BoxShape.circle,
-                                              ),
-                                              child: Icon(
-                                                isApk ? Icons.android : Icons.play_arrow,
-                                                size: 16,
-                                                color: isApk ? const Color(0xFF58A6FF) : const Color(0xFF00E676),
-                                              ),
-                                            )
-                                          else
-                                            InkWell(
-                                              onTap: () => engine.togglePauseResume(item),
-                                              child: Container(
-                                                padding: const EdgeInsets.all(4),
-                                                decoration: BoxDecoration(
-                                                  color: item.status == 'downloading' ? const Color(0xFFD97706) : const Color(0xFF238636),
-                                                  shape: BoxShape.circle,
-                                                ),
-                                                child: Icon(
-                                                  item.status == 'downloading' ? Icons.pause : Icons.play_arrow,
-                                                  size: 14,
-                                                  color: Colors.white,
-                                                ),
-                                              ),
-                                            ),
-                                          const SizedBox(width: 10),
-                                          Expanded(
-                                            child: Text(
-                                              item.name,
-                                              style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.bold),
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          InkWell(
-                                            onTap: () => _confirmDelete(
-                                              items: [item],
-                                              title: isFinished ? "ဖိုင်ဖျက်ခြင်း" : "စာရင်းဖျက်ခြင်း",
-                                              isFinishedTab: isFinished,
-                                            ),
-                                            child: const Padding(
-                                              padding: EdgeInsets.all(4.0),
-                                              child: Icon(Icons.delete_outline, color: Color(0xFFF85149), size: 22),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      if (!isFinished) ...[
-                                        const SizedBox(height: 8),
-                                        Row(
-                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: isFinished ? 8 : 12),
+                                  child: isFinished
+                                      ? Row(
+                                          crossAxisAlignment: CrossAxisAlignment.center,
                                           children: [
-                                            Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                            Text("${item.speed} • ${item.eta}", style: const TextStyle(color: Color(0xFF00E676), fontSize: 11, fontWeight: FontWeight.bold)),
-                                            Text("${(item.progress * 100).toStringAsFixed(0)}%", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                            SizedBox(
+                                              height: 20,
+                                              width: 20,
+                                              child: Checkbox(
+                                                value: item.isSelected,
+                                                activeColor: const Color(0xFF238636),
+                                                side: const BorderSide(color: Color(0xFF8B949E)),
+                                                onChanged: (val) {
+                                                  setState(() {
+                                                    item.isSelected = val ?? false;
+                                                  });
+                                                },
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            _buildFinishedThumbnail(item, isApk),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Builder(
+                                                builder: (_) {
+                                                  final wp = isApk ? null : watchHistory.getProgress(item.name);
+                                                  String fmtMs(int ms) {
+                                                    final d = Duration(milliseconds: ms);
+                                                    final h = d.inHours;
+                                                    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+                                                    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+                                                    return h > 0 ? "$h:$m:$s" : "$m:$s";
+                                                  }
+                                                  return Column(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      Text(
+                                                        item.name,
+                                                        style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                                                        maxLines: 2,
+                                                        overflow: TextOverflow.ellipsis,
+                                                      ),
+                                                      const SizedBox(height: 5),
+                                                      Row(
+                                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                        children: [
+                                                          Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                                          if (wp != null && wp.isCompleted)
+                                                            const Flexible(
+                                                              child: Padding(
+                                                                padding: EdgeInsets.only(left: 6),
+                                                                child: Text(
+                                                                  "ကြည့်ပြီး ✓",
+                                                                  maxLines: 1,
+                                                                  overflow: TextOverflow.ellipsis,
+                                                                  style: TextStyle(color: Color(0xFF00E676), fontSize: 10.5, fontWeight: FontWeight.bold),
+                                                                ),
+                                                              ),
+                                                            )
+                                                          else if (wp != null && wp.hasResumePoint)
+                                                            Flexible(
+                                                              child: Padding(
+                                                                padding: const EdgeInsets.only(left: 6),
+                                                                child: Text(
+                                                                  "ကြည့်လက်စ ${fmtMs(wp.posMs)} / ${fmtMs(wp.durMs)}",
+                                                                  maxLines: 1,
+                                                                  overflow: TextOverflow.ellipsis,
+                                                                  style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 10.5, fontWeight: FontWeight.w600),
+                                                                ),
+                                                              ),
+                                                            ),
+                                                        ],
+                                                      ),
+                                                      if (wp != null && (wp.hasResumePoint || wp.isCompleted)) ...[
+                                                        const SizedBox(height: 4),
+                                                        ClipRRect(
+                                                          borderRadius: BorderRadius.circular(2),
+                                                          child: LinearProgressIndicator(
+                                                            value: wp.isCompleted ? 1.0 : wp.ratio,
+                                                            backgroundColor: const Color(0xFF21262D),
+                                                            color: wp.isCompleted ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
+                                                            minHeight: 3,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ],
+                                                  );
+                                                },
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            InkWell(
+                                              onTap: () => _confirmDelete(
+                                                items: [item],
+                                                title: "ဖိုင်ဖျက်ခြင်း",
+                                                isFinishedTab: true,
+                                              ),
+                                              child: const Padding(
+                                                padding: EdgeInsets.all(4.0),
+                                                child: Icon(Icons.delete_outline, color: Color(0xFFF85149), size: 22),
+                                              ),
+                                            ),
+                                          ],
+                                        )
+                                      : Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                SizedBox(
+                                                  height: 20,
+                                                  width: 20,
+                                                  child: Checkbox(
+                                                    value: item.isSelected,
+                                                    activeColor: const Color(0xFF238636),
+                                                    side: const BorderSide(color: Color(0xFF8B949E)),
+                                                    onChanged: (val) {
+                                                      setState(() {
+                                                        item.isSelected = val ?? false;
+                                                      });
+                                                    },
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                InkWell(
+                                                  onTap: () => engine.togglePauseResume(item),
+                                                  child: Container(
+                                                    padding: const EdgeInsets.all(4),
+                                                    decoration: BoxDecoration(
+                                                      color: item.status == 'downloading' ? const Color(0xFFD97706) : const Color(0xFF238636),
+                                                      shape: BoxShape.circle,
+                                                    ),
+                                                    child: Icon(
+                                                      item.status == 'downloading' ? Icons.pause : Icons.play_arrow,
+                                                      size: 14,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 10),
+                                                Expanded(
+                                                  child: Text(
+                                                    item.name,
+                                                    style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.bold),
+                                                    maxLines: 2,
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                InkWell(
+                                                  onTap: () => _confirmDelete(
+                                                    items: [item],
+                                                    title: "စာရင်းဖျက်ခြင်း",
+                                                    isFinishedTab: false,
+                                                  ),
+                                                  child: const Padding(
+                                                    padding: EdgeInsets.all(4.0),
+                                                    child: Icon(Icons.delete_outline, color: Color(0xFFF85149), size: 22),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 8),
+                                            Row(
+                                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                              children: [
+                                                Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                                Text("${item.speed} • ${item.eta}", style: const TextStyle(color: Color(0xFF00E676), fontSize: 11, fontWeight: FontWeight.bold)),
+                                                Text("${(item.progress * 100).toStringAsFixed(0)}%", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 6),
+                                            ClipRRect(
+                                              borderRadius: BorderRadius.circular(3),
+                                              child: LinearProgressIndicator(
+                                                value: item.progress,
+                                                backgroundColor: const Color(0xFF21262D),
+                                                color: const Color(0xFF00E676),
+                                                minHeight: 4,
+                                              ),
+                                            ),
                                           ],
                                         ),
-                                        const SizedBox(height: 6),
-                                        ClipRRect(
-                                          borderRadius: BorderRadius.circular(3),
-                                          child: LinearProgressIndicator(
-                                            value: item.progress,
-                                            backgroundColor: const Color(0xFF21262D),
-                                            color: const Color(0xFF00E676),
-                                            minHeight: 4,
-                                          ),
-                                        ),
-                                      ] else ...[
-                                        const SizedBox(height: 4),
-                                        Builder(
-                                          builder: (_) {
-                                            final wp = isApk ? null : watchHistory.getProgress(item.name);
-                                            String fmtMs(int ms) {
-                                              final d = Duration(milliseconds: ms);
-                                              final h = d.inHours;
-                                              final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-                                              final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-                                              return h > 0 ? "$h:$m:$s" : "$m:$s";
-                                            }
-                                            return Padding(
-                                              padding: const EdgeInsets.only(left: 38),
-                                              child: Column(
-                                                crossAxisAlignment: CrossAxisAlignment.start,
-                                                children: [
-                                                  Row(
-                                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                    children: [
-                                                      Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                                      if (wp != null && wp.isCompleted)
-                                                        const Text(
-                                                          "ကြည့်ပြီး ✓",
-                                                          style: TextStyle(color: Color(0xFF00E676), fontSize: 10.5, fontWeight: FontWeight.bold),
-                                                        )
-                                                      else if (wp != null && wp.hasResumePoint)
-                                                        Text(
-                                                          "ကြည့်လက်စ ${fmtMs(wp.posMs)} / ${fmtMs(wp.durMs)}",
-                                                          style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 10.5, fontWeight: FontWeight.w600),
-                                                        ),
-                                                    ],
-                                                  ),
-                                                  if (wp != null && (wp.hasResumePoint || wp.isCompleted)) ...[
-                                                    const SizedBox(height: 4),
-                                                    ClipRRect(
-                                                      borderRadius: BorderRadius.circular(2),
-                                                      child: LinearProgressIndicator(
-                                                        value: wp.isCompleted ? 1.0 : wp.ratio,
-                                                        backgroundColor: const Color(0xFF21262D),
-                                                        color: wp.isCompleted ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
-                                                        minHeight: 3,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ],
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      ],
-                                    ],
-                                  ),
                                 ),
                               ),
                             );
