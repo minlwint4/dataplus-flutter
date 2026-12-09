@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class OfflineCacheService {
@@ -40,7 +41,10 @@ class OfflineCacheService {
   bool _isSyncing = false;
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
+  static const MethodChannel _networkChannel = MethodChannel('com.dataplus/storage');
   Timer? _monitorTimer;
+  Timer? _wifiChangeDebounce;
+  bool _isCheckingConnectivity = false;
 
   bool get isOnline => _isOnline;
   bool get isSyncing => _isSyncing;
@@ -53,6 +57,8 @@ class OfflineCacheService {
     await _initDirectories();
     await buildPosterIndex();
     await _startLocalProxyServer();
+    _listenNativeWifiChanges();
+    await _ensureWifiBound();
     await checkConnectivityAndSync(forceSync: true);
 
     _monitorTimer?.cancel();
@@ -576,28 +582,74 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
-  // ==================== CONNECTIVITY & UPSTREAM ====================
+  // ==================== CONNECTIVITY & UPSTREAM (OFFLINE/ONLINE WI-FI BIND) ====================
+  void _listenNativeWifiChanges() {
+    if (!Platform.isAndroid) return;
+    try {
+      _networkChannel.setMethodCallHandler((call) async {
+        if (call.method == 'onWifiNetworkChanged') {
+          _wifiChangeDebounce?.cancel();
+          _wifiChangeDebounce = Timer(const Duration(milliseconds: 300), () {
+            _activeUpstreamHost = null;
+            unawaited(checkConnectivityAndSync(forceSync: false));
+          });
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<bool> _ensureWifiBound() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final bound = await _networkChannel
+          .invokeMethod<bool>('bindToWifi')
+          .timeout(const Duration(milliseconds: 1200));
+      return bound == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<String?> _detectLiveUpstream() async {
+    // Bind process to active Wi-Fi (works for both 10.10.10.xx offline Wi-Fi and 192.168.1.xx online Wi-Fi)
+    await _ensureWifiBound();
+
     if (_activeUpstreamHost != null) {
-      if (await _pingHost(_activeUpstreamHost!)) {
+      final fastMs = _activeUpstreamHost == '127.0.0.1' ? 400 : 1200;
+      if (await _pingHost(_activeUpstreamHost!, connectTimeoutMs: fastMs, totalTimeoutMs: fastMs + 350)) {
         return _activeUpstreamHost;
       }
     }
-    for (final host in _candidateHosts) {
-      if (await _pingHost(host)) {
-        return host;
+
+    // 1. Check USB ADB Reverse (127.0.0.1) first with fast timeout
+    if (await _pingHost('127.0.0.1', connectTimeoutMs: 350, totalTimeoutMs: 550)) {
+      return '127.0.0.1';
+    }
+
+    // 2. Check Wi-Fi LAN servers (10.10.10.10 and 192.168.1.50) in parallel
+    final lanHosts = _candidateHosts.where((h) => h != '127.0.0.1').toList();
+    final results = await Future.wait(
+      lanHosts.map((h) => _pingHost(h, connectTimeoutMs: 1500, totalTimeoutMs: 1900)),
+    );
+    for (int i = 0; i < lanHosts.length; i++) {
+      if (results[i]) {
+        return lanHosts[i];
       }
     }
     return null;
   }
 
-  Future<bool> _pingHost(String host) async {
+  Future<bool> _pingHost(
+    String host, {
+    int connectTimeoutMs = 1200,
+    int totalTimeoutMs = 1600,
+  }) async {
     HttpClient? client;
     try {
       client = HttpClient();
-      client.connectionTimeout = const Duration(milliseconds: 750);
+      client.connectionTimeout = Duration(milliseconds: connectTimeoutMs);
       final req = await client.getUrl(Uri.parse('http://$host:1000/health'));
-      final resp = await req.close().timeout(const Duration(milliseconds: 1000));
+      final resp = await req.close().timeout(Duration(milliseconds: totalTimeoutMs));
       await resp.drain();
       client.close();
       return resp.statusCode == 200;
@@ -610,21 +662,27 @@ class OfflineCacheService {
   }
 
   Future<void> checkConnectivityAndSync({bool forceSync = false}) async {
-    final liveHost = await _detectLiveUpstream();
-    final wasOnline = _isOnline;
+    if (_isCheckingConnectivity && !forceSync) return;
+    _isCheckingConnectivity = true;
+    try {
+      final liveHost = await _detectLiveUpstream();
+      final wasOnline = _isOnline;
 
-    if (liveHost != null) {
-      _activeUpstreamHost = liveHost;
-      _isOnline = true;
-      await _flushOfflineCartToServer(liveHost);
-      if (onlineNotifier.value != true) {
-        onlineNotifier.value = true;
+      if (liveHost != null) {
+        _activeUpstreamHost = liveHost;
+        _isOnline = true;
+        await _flushOfflineCartToServer(liveHost);
+        if (onlineNotifier.value != true) {
+          onlineNotifier.value = true;
+        }
+        if (!wasOnline || forceSync) {
+          unawaited(syncCatalogInBackground(liveHost));
+        }
+      } else {
+        _markOfflineNow();
       }
-      if (!wasOnline || forceSync) {
-        unawaited(syncCatalogInBackground(liveHost));
-      }
-    } else {
-      _markOfflineNow();
+    } finally {
+      _isCheckingConnectivity = false;
     }
   }
 
