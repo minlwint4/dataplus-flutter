@@ -7,9 +7,10 @@ import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Local loopback HTTP server (127.0.0.1) that transparently unscrambles
-/// the first 4 KB (4096 bytes) of DATA PLUS XOR-scrambled video files on-the-fly
-/// using native Stream backpressure (addStream) so playback never spikes RAM
-/// or stutters during high-bitrate 1080p streaming and seeking.
+/// the first 4 KB (4096 bytes) of DATA PLUS XOR-scrambled video files on-the-fly.
+/// • Unscrambled files bypass HTTP completely and play directly from disk.
+/// • Scrambled files cancel aborted range streams immediately when seeking
+///   so rapid scrubbing never piles up disk I/O or stalls MediaCodec.
 class DpStreamProxy {
   static final DpStreamProxy _instance = DpStreamProxy._internal();
   factory DpStreamProxy() => _instance;
@@ -21,6 +22,7 @@ class DpStreamProxy {
   HttpServer? _server;
   final Map<String, File> _registeredFiles = {};
   final Map<String, bool> _scrambledCache = {};
+  final Set<StreamSubscription<List<int>>> _activeSubscriptions = {};
   late final String _sessionToken = _generateToken();
   String? _cachedDeviceId;
   Uint8List? _cachedKeyBytes;
@@ -118,12 +120,31 @@ class DpStreamProxy {
     _server!.listen(_handleRequest);
   }
 
+  /// Cancels any leftover open file read streams (e.g., when switching videos or exiting player).
+  Future<void> cancelActiveStreams() async {
+    final subs = List<StreamSubscription<List<int>>>.from(_activeSubscriptions);
+    _activeSubscriptions.clear();
+    for (final s in subs) {
+      try {
+        await s.cancel();
+      } catch (_) {}
+    }
+  }
+
   Future<String> getPlayableUrl(File file) async {
-    await _ensureStarted();
-    await getDeviceKeyBytes();
+    final keyBytes = await getDeviceKeyBytes();
     final id = base64UrlEncode(utf8.encode(file.path)).replaceAll('=', '');
-    _registeredFiles[id] = file;
     _scrambledCache.remove(id);
+
+    // If the file is NOT XOR-scrambled, return its direct filesystem path so libmpv
+    // uses native OS pread/lseek without any loopback HTTP proxy overhead.
+    final isScrambled = await _detectIsScrambled(id, file, keyBytes);
+    if (!isScrambled) {
+      return file.path;
+    }
+
+    await _ensureStarted();
+    _registeredFiles[id] = file;
     final ext = _extractExtension(file.path);
     return 'http://127.0.0.1:${_server!.port}/v/$_sessionToken/$id$ext';
   }
@@ -216,6 +237,56 @@ class DpStreamProxy {
     return scrambled;
   }
 
+  /// Pipes [file.openRead(rangeStart, rangeEndExclusive)] to [resp] with manual
+  /// pause/resume backpressure and immediate cancellation if the client aborts.
+  Future<void> _pipeRangeWithCancel(
+    File file,
+    int rangeStart,
+    int rangeEndExclusive,
+    HttpResponse resp,
+  ) async {
+    final completer = Completer<void>();
+    late StreamSubscription<List<int>> sub;
+
+    sub = file.openRead(rangeStart, rangeEndExclusive).listen(
+      (chunk) {
+        try {
+          resp.add(chunk);
+        } catch (_) {
+          _activeSubscriptions.remove(sub);
+          sub.cancel();
+          if (!completer.isCompleted) completer.complete();
+        }
+      },
+      onError: (_) {
+        _activeSubscriptions.remove(sub);
+        if (!completer.isCompleted) completer.complete();
+      },
+      onDone: () {
+        _activeSubscriptions.remove(sub);
+        if (!completer.isCompleted) completer.complete();
+      },
+      cancelOnError: true,
+    );
+
+    _activeSubscriptions.add(sub);
+
+    // If the client disconnects mid-seek, resp.done completes early -> cancel disk read immediately!
+    resp.done.then((_) {
+      if (_activeSubscriptions.remove(sub)) {
+        sub.cancel();
+      }
+      if (!completer.isCompleted) completer.complete();
+    }).catchError((_) {
+      if (_activeSubscriptions.remove(sub)) {
+        sub.cancel();
+      }
+      if (!completer.isCompleted) completer.complete();
+    });
+
+    await completer.future;
+  }
+
   Future<void> _handleRequest(HttpRequest req) async {
     final resp = req.response;
     resp.bufferOutput = false;
@@ -289,23 +360,15 @@ class DpStreamProxy {
         return;
       }
 
-      // Fast path: unscrambled file OR range starts past the 4 KB XOR header.
-      // Native addStream() provides kernel-level flow control / backpressure so
-      // mpv reads only what its demuxer buffer needs without RAM bloat.
       if (!isScrambled || start >= headerSize) {
-        try {
-          await resp.addStream(file.openRead(start, end + 1));
-        } catch (_) {
-          // Client aborted range request during seek; safe to ignore.
-        }
+        await _pipeRangeWithCancel(file, start, end + 1, resp);
         try {
           await resp.close();
         } catch (_) {}
         return;
       }
 
-      // Scrambled file overlapping [0 .. headerSize - 1]:
-      // 1. Decrypt only the small header slice in memory (<= 4096 bytes)
+      // Scrambled range overlapping [0 .. headerSize - 1]:
       final int headerEnd = (end < headerSize - 1) ? end : (headerSize - 1);
       final int headerLen = headerEnd - start + 1;
       RandomAccessFile? raf;
@@ -332,13 +395,8 @@ class DpStreamProxy {
         } catch (_) {}
       }
 
-      // 2. Pipe the remaining unscrambled body [headerSize .. end] with native backpressure
       if (end >= headerSize) {
-        try {
-          await resp.addStream(file.openRead(headerSize, end + 1));
-        } catch (_) {
-          // Client aborted range request during seek; safe to ignore.
-        }
+        await _pipeRangeWithCancel(file, headerSize, end + 1, resp);
       }
 
       try {
