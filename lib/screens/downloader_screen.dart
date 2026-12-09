@@ -2464,10 +2464,24 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
 // ============================================================================
 // 🎬 DATA PLUS LIGHTWEIGHT HARDWARE PLAYER (MEDIA_KIT / LIBMPV + 4KB XOR DECRYPT)
-//    • Seek-safe MediaCodec-Copy HW+ decoding (never locks Android Surface BufferQueue)
-//    • Instant keyframe seeking (hr-seek=no) + onChangeEnd Slider scrubbing
-//    • Zero-subtitle, low-RAM playback tailored for phones & tablets
+//    • Zero-copy MediaCodec HW+ decoding (smooth 1080p on phones & tablets)
+//    • Zero-rebuild HUD ValueNotifier (no setState() during horizontal/vertical swipe)
+//    • Coalesced keyframe seeking (hr-seek=no) for both Seek Bar & Swipe gestures
 // ============================================================================
+class _PlayerHudData {
+  final IconData icon;
+  final String text;
+  final double? barValue;
+  final bool isVolume;
+
+  const _PlayerHudData({
+    required this.icon,
+    required this.text,
+    this.barValue,
+    this.isVolume = false,
+  });
+}
+
 class DataPlusVideoPlayerScreen extends StatefulWidget {
   final List<File> playlist;
   final int initialIndex;
@@ -2501,7 +2515,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   DateTime _lastUiPositionTick = DateTime.fromMillisecondsSinceEpoch(0);
 
   // Scrubbing / seek coalescing guards so rapid seeks never flood MediaCodec
-  bool _isSliderScrubbing = false;
+  bool _isScrubbing = false;
   Timer? _seekCoalesceTimer;
   Duration? _pendingCoalescedSeek;
 
@@ -2522,11 +2536,8 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   double _brightness = 0.7;
   bool _hasNativeBrightness = false;
 
-  // Center HUD
-  String? _centerHudText;
-  IconData? _centerHudIcon;
-  double? _hudBarValue; // 0.0..1.0 for brightness, 0.0..2.0 for volume
-  bool _hudIsVolume = false;
+  // Lightweight ValueNotifier HUD (updates HUD overlay without rebuilding Video widget)
+  final ValueNotifier<_PlayerHudData?> _hudNotifier = ValueNotifier<_PlayerHudData?>(null);
   Timer? _hudTimer;
 
   Duration? _dragSeekTarget;
@@ -2567,14 +2578,14 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       if (_player.platform is NativePlayer) {
         final native = _player.platform as NativePlayer;
         await native.setProperty('volume-max', '200');
-        // Use mediacodec-copy so hardware chip decodes video while frames copy cleanly
-        // to RAM without locking Android SurfaceTexture GraphicBuffers during rapid seeks.
+        // Zero-copy MediaCodec first (avoids CPU/RAM copy bottleneck on phones),
+        // with mediacodec-copy fallback for unusual codecs.
         await native.setProperty(
           'hwdec',
-          _useHardwareDecode ? 'mediacodec-copy,auto-copy' : 'no',
+          _useHardwareDecode ? 'mediacodec,mediacodec-copy,auto' : 'no',
         );
         await native.setProperty('hwdec-codecs', 'all');
-        // Fast keyframe seek (prevents decoding hundreds of frames on every skip)
+        // Instant keyframe seek (no heavy multi-frame decode lag on skip)
         await native.setProperty('hr-seek', 'no');
         await native.setProperty('hr-seek-framedrop', 'yes');
         // Disable subtitle & embedded cover-art tracks
@@ -2582,7 +2593,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
         await native.setProperty('sub-auto', 'no');
         await native.setProperty('sub-visibility', 'no');
         await native.setProperty('audio-display', 'no');
-        await native.setProperty('video-sync', 'audio');
         await native.setProperty('framedrop', 'vo');
         await native.setProperty('vd-lavc-fast', 'yes');
         await native.setProperty('vd-lavc-threads', '4');
@@ -2673,7 +2683,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
     _subs.add(_player.stream.position.listen((pos) {
       if (!mounted) return;
-      if (_isSliderScrubbing || _pendingCoalescedSeek != null) return;
+      if (_isScrubbing || _pendingCoalescedSeek != null) return;
       _position = pos;
       if (_duration > Duration.zero) {
         _saveCurrentWatchPosition(flushNow: false);
@@ -2721,6 +2731,8 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       try {
         await ScreenBrightness().setScreenBrightness(_brightness);
       } catch (_) {}
+    } else {
+      if (mounted) setState(() {});
     }
     _showHud(
       _brightness <= 0.15
@@ -2819,7 +2831,8 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   Future<void> _loadCurrentVideo() async {
     _didRestorePosition = false;
     _isAdvancingNext = false;
-    _isSliderScrubbing = false;
+    _isScrubbing = false;
+    _dragSeekTarget = null;
     _seekCoalesceTimer?.cancel();
     _pendingCoalescedSeek = null;
 
@@ -2834,7 +2847,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     });
 
     try {
-      // Stop previous stream & cancel proxy reads before opening the next video
       try {
         await _player.stop();
       } catch (_) {}
@@ -2891,7 +2903,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   void _startHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _isPlaying && !_isSliderScrubbing) {
+      if (mounted && _isPlaying && !_isScrubbing) {
         setState(() {
           _showControls = false;
         });
@@ -2909,21 +2921,18 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     }
   }
 
+  // Updates ONLY the lightweight _hudNotifier (zero setState on Video widget!)
   void _showHud(IconData icon, String text, {double? barValue, bool isVolume = false}) {
     _hudTimer?.cancel();
-    setState(() {
-      _centerHudIcon = icon;
-      _centerHudText = text;
-      _hudBarValue = barValue;
-      _hudIsVolume = isVolume;
-    });
-    _hudTimer = Timer(const Duration(milliseconds: 1000), () {
+    _hudNotifier.value = _PlayerHudData(
+      icon: icon,
+      text: text,
+      barValue: barValue,
+      isVolume: isVolume,
+    );
+    _hudTimer = Timer(const Duration(milliseconds: 950), () {
       if (mounted) {
-        setState(() {
-          _centerHudText = null;
-          _centerHudIcon = null;
-          _hudBarValue = null;
-        });
+        _hudNotifier.value = null;
       }
     });
   }
@@ -2941,7 +2950,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     _positionNotifier.value = target;
     _pendingCoalescedSeek = target;
     _seekCoalesceTimer?.cancel();
-    _seekCoalesceTimer = Timer(const Duration(milliseconds: 180), () {
+    _seekCoalesceTimer = Timer(const Duration(milliseconds: 220), () {
       final dest = _pendingCoalescedSeek;
       _pendingCoalescedSeek = null;
       if (dest != null && mounted) {
@@ -3009,6 +3018,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       s.cancel();
     }
     _positionNotifier.dispose();
+    _hudNotifier.dispose();
     DpStreamProxy().cancelActiveStreams();
     try {
       _player.stop();
@@ -3110,7 +3120,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               ),
             ),
 
-          // Gesture layer (Tap, Double-tap Seek, Vertical Brightness/Volume Boost, Horizontal Seek)
+          // Gesture layer (Tap, Double-tap Seek, Vertical Brightness/Volume Boost, Horizontal Swipe Seek)
           if (!_hasError)
             GestureDetector(
               behavior: HitTestBehavior.opaque,
@@ -3142,7 +3152,9 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               },
               onHorizontalDragStart: (_) {
                 if (_isLocked || _duration == Duration.zero) return;
-                _dragSeekTarget = _position;
+                _isScrubbing = true;
+                _hideTimer?.cancel();
+                _dragSeekTarget = _pendingCoalescedSeek ?? _position;
               },
               onHorizontalDragUpdate: (details) {
                 if (_isLocked || _dragSeekTarget == null || _duration == Duration.zero) return;
@@ -3150,80 +3162,88 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                 final seekDeltaSec = ((details.primaryDelta ?? 0.0) / size.width) * (totalSec > 600 ? 180 : 90);
                 final nextMillis = (_dragSeekTarget!.inMilliseconds + (seekDeltaSec * 1000).round())
                     .clamp(0, _duration.inMilliseconds);
-                _dragSeekTarget = Duration(milliseconds: nextMillis);
+                final previewTarget = Duration(milliseconds: nextMillis);
+                _dragSeekTarget = previewTarget;
+                _position = previewTarget;
+                _positionNotifier.value = previewTarget;
                 _showHud(
-                  Icons.fast_forward_rounded,
-                  "${_formatDuration(_dragSeekTarget!)} / ${_formatDuration(_duration)}",
+                  (details.primaryDelta ?? 0.0) < 0 ? Icons.fast_rewind_rounded : Icons.fast_forward_rounded,
+                  "${_formatDuration(previewTarget)} / ${_formatDuration(_duration)}",
                 );
               },
               onHorizontalDragEnd: (_) {
+                _isScrubbing = false;
                 if (_isLocked || _dragSeekTarget == null) return;
                 final target = _dragSeekTarget!;
                 _dragSeekTarget = null;
-                _performSingleSeek(target);
+                _scheduleCoalescedSeek(target);
+                _startHideTimer();
+              },
+              onHorizontalDragCancel: () {
+                _isScrubbing = false;
+                _dragSeekTarget = null;
                 _startHideTimer();
               },
               child: const SizedBox.expand(),
             ),
 
-          // Center HUD
-          if (_centerHudText != null)
-            Center(
-              child: IgnorePointer(
-                child: Container(
-                  width: _hudBarValue != null ? 195 : null,
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.78),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: (_hudIsVolume && (_hudBarValue ?? 0) > 1.0)
-                          ? const Color(0xFFF59E0B)
-                          : Colors.white24,
+          // Center HUD (isolated ValueListenableBuilder so swipes never rebuild Video widget)
+          ValueListenableBuilder<_PlayerHudData?>(
+            valueListenable: _hudNotifier,
+            builder: (context, hud, _) {
+              if (hud == null) return const SizedBox.shrink();
+              final bool isBoosted = hud.isVolume && (hud.barValue ?? 0) > 1.0;
+              return Center(
+                child: IgnorePointer(
+                  child: Container(
+                    width: hud.barValue != null ? 195 : null,
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.78),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: isBoosted ? const Color(0xFFF59E0B) : Colors.white24,
+                      ),
                     ),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_centerHudIcon != null)
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                         Icon(
-                          _centerHudIcon,
-                          color: (_hudIsVolume && (_hudBarValue ?? 0) > 1.0)
-                              ? const Color(0xFFF59E0B)
-                              : const Color(0xFF00E676),
+                          hud.icon,
+                          color: isBoosted ? const Color(0xFFF59E0B) : const Color(0xFF00E676),
                           size: 34,
                         ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _centerHudText!,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                      if (_hudBarValue != null) ...[
-                        const SizedBox(height: 8),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: LinearProgressIndicator(
-                            value: _hudIsVolume
-                                ? (_hudBarValue! / 2.0).clamp(0.0, 1.0)
-                                : _hudBarValue!.clamp(0.0, 1.0),
-                            minHeight: 6,
-                            backgroundColor: Colors.white24,
-                            color: (_hudIsVolume && _hudBarValue! > 1.0)
-                                ? const Color(0xFFF59E0B)
-                                : const Color(0xFF00E676),
+                        const SizedBox(height: 6),
+                        Text(
+                          hud.text,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.bold,
                           ),
+                          textAlign: TextAlign.center,
                         ),
+                        if (hud.barValue != null) ...[
+                          const SizedBox(height: 8),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: LinearProgressIndicator(
+                              value: hud.isVolume
+                                  ? (hud.barValue! / 2.0).clamp(0.0, 1.0)
+                                  : hud.barValue!.clamp(0.0, 1.0),
+                              minHeight: 6,
+                              backgroundColor: Colors.white24,
+                              color: isBoosted ? const Color(0xFFF59E0B) : const Color(0xFF00E676),
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
+          ),
 
           if (_isLocked && _showControls)
             Positioned(
@@ -3370,7 +3390,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                                     min: 0.0,
                                     max: maxMs,
                                     onChangeStart: (_) {
-                                      _isSliderScrubbing = true;
+                                      _isScrubbing = true;
                                       _hideTimer?.cancel();
                                     },
                                     onChanged: (val) {
@@ -3379,7 +3399,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                                       _positionNotifier.value = previewPos;
                                     },
                                     onChangeEnd: (val) {
-                                      _isSliderScrubbing = false;
+                                      _isScrubbing = false;
                                       final seekPos = Duration(milliseconds: val.round());
                                       _performSingleSeek(seekPos);
                                       _startHideTimer();
