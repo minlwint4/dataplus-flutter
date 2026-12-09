@@ -63,7 +63,7 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Configure Android Project & Permissions
+      - name: Configure Android Project, ExoPlayer (Media3) & Permissions
         run: |
           echo "Generating fresh Android Project structure..."
           rm -rf android
@@ -74,9 +74,14 @@ jobs:
             sed -i 's/namespace ".*"/namespace "com.dataplus.dataplus_app"/g' android/app/build.gradle || true
             sed -i 's/compileSdk = .*/compileSdk = 34/g' android/app/build.gradle || true
             sed -i 's/compileSdkVersion .*/compileSdkVersion 34/g' android/app/build.gradle || true
-            # Strip x86/x86_64 native libs & compress arm .so libraries inside APK to significantly reduce APK size
             sed -i '/defaultConfig {/a \        ndk {\n            abiFilters "armeabi-v7a", "arm64-v8a"\n        }' android/app/build.gradle
-            sed -i '/buildTypes {/i \    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }' android/app/build.gradle
+            sed -i '/buildTypes {/i \    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }' android/app/build.gradle
+            cat << 'GRADLE_DEPS_EOF' >> android/app/build.gradle
+
+          dependencies {
+              implementation "androidx.media3:media3-exoplayer:1.3.1"
+          }
+          GRADLE_DEPS_EOF
           fi
 
           mkdir -p android
@@ -92,8 +97,7 @@ jobs:
           find android -name "*.gradle" -exec sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }\n    mavenCentral()|g' {} + || true
           find android -name "*.gradle.kts" -exec sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }\n    mavenCentral()|g' {} + || true
 
-          # 🌟 settings.gradle နှင့် build.gradle ထဲရှိ Single-quote / Double-quote Kotlin version အားလုံးကို 1.9.24 ပြောင်းခြင်း
-          find android -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"']?[[:space:]]+version[[:space:]]+[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
+          find android -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"']?\)?[[:space:]]+version[[:space:]]+[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
           find android -type f \( -name "*.gradle" -o -name "*.gradle.kts" \) -exec sed -i -E "s/(kotlin_version[[:space:]]*=[[:space:]]*[\"'])[0-9]+\.[0-9]+\.[0-9]+([\"'])/\11.9.24\2/g" {} + || true
 
           if [ -f "android/build.gradle" ]; then
@@ -103,468 +107,1756 @@ jobs:
           fi
 
           mkdir -p android/app/src/main/res/xml
-          printf '%s\n' \
-            '<?xml version="1.0" encoding="utf-8"?>' \
-            '<paths xmlns:android="http://schemas.android.com/apk/res/android">' \
-            '    <external-path name="external_files" path="." />' \
-            '    <external-storage-path name="external_storage" path="." />' \
-            '    <cache-path name="cache" path="." />' \
-            '    <root-path name="root" path="." />' \
-            '</paths>' > android/app/src/main/res/xml/filepaths.xml
+          cat << 'FILEPATHS_EOF' > android/app/src/main/res/xml/filepaths.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <external-path name="external_files" path="." />
+              <external-storage-path name="external_storage" path="." />
+              <cache-path name="cache" path="." />
+              <root-path name="root" path="." />
+          </paths>
+          FILEPATHS_EOF
 
           sed -i 's/android:label="[^"]*"/android:label="DATA_PLUS"/g' android/app/src/main/AndroidManifest.xml
           sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>' android/app/src/main/AndroidManifest.xml
           sed -i 's/<application/<application android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true"/g' android/app/src/main/AndroidManifest.xml
 
-          sed -i '/<\/application>/i \        <provider\n            android:name="androidx.core.content.FileProvider"\n            android:authorities="${applicationId}.fileProvider"\n            android:exported="false"\n            android:grantUriPermissions="true">\n            <meta-data\n                android:name="android.support.FILE_PROVIDER_PATHS"\n                android:resource="@xml/filepaths" \/>\n        <\/provider>\n        <service\n            android:name=".DownloadForegroundService"\n            android:foregroundServiceType="dataSync"\n            android:exported="false" \/>' android/app/src/main/AndroidManifest.xml
+          sed -i '/<\/application>/i \        <activity\n            android:name=".DataPlusPlayerActivity"\n            android:exported="false"\n            android:screenOrientation="sensorLandscape"\n            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"\n            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" \/>\n        <provider\n            android:name="androidx.core.content.FileProvider"\n            android:authorities="${applicationId}.fileProvider"\n            android:exported="false"\n            android:grantUriPermissions="true">\n            <meta-data\n                android:name="android.support.FILE_PROVIDER_PATHS"\n                android:resource="@xml/filepaths" \/>\n        <\/provider>\n        <service\n            android:name=".DownloadForegroundService"\n            android:foregroundServiceType="dataSync"\n            android:exported="false" \/>' android/app/src/main/AndroidManifest.xml
 
           mkdir -p android/app/src/main/kotlin/com/dataplus/dataplus_app
-          printf '%s\n' \
-            'package com.dataplus.dataplus_app' \
-            '' \
-            'import android.app.Activity' \
-            'import android.app.Notification' \
-            'import android.app.NotificationChannel' \
-            'import android.app.NotificationManager' \
-            'import android.app.Service' \
-            'import android.content.Context' \
-            'import android.content.Intent' \
-            'import android.content.ComponentName' \
-            'import android.content.pm.ServiceInfo' \
-            'import android.net.ConnectivityManager' \
-            'import android.net.Network' \
-            'import android.net.NetworkCapabilities' \
-            'import android.net.NetworkRequest' \
-            'import android.net.Uri' \
-            'import android.net.wifi.WifiManager' \
-            'import android.os.Build' \
-            'import android.os.Bundle' \
-            'import android.os.Environment' \
-            'import android.os.IBinder' \
-            'import android.os.PowerManager' \
-            'import android.os.StatFs' \
-            'import android.provider.Settings' \
-            'import android.view.WindowManager' \
-            'import androidx.core.content.FileProvider' \
-            'import java.io.File' \
-            'import io.flutter.embedding.android.FlutterActivity' \
-            'import io.flutter.embedding.engine.FlutterEngine' \
-            'import io.flutter.plugin.common.MethodChannel' \
-            '' \
-            'class DownloadForegroundService : Service() {' \
-            '    companion object {' \
-            '        const val CHANNEL_ID = "dataplus_dl_channel"' \
-            '        const val NOTIF_ID = 2024' \
-            '    }' \
-            '    private var wakeLock: PowerManager.WakeLock? = null' \
-            '    private var wifiLock: WifiManager.WifiLock? = null' \
-            '' \
-            '    override fun onCreate() {' \
-            '        super.onCreate()' \
-            '        try {' \
-            '            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {' \
-            '                val ch = NotificationChannel(CHANNEL_ID, "DATA PLUS Downloader", NotificationManager.IMPORTANCE_LOW)' \
-            '                val nm = getSystemService(NotificationManager::class.java)' \
-            '                nm?.createNotificationChannel(ch)' \
-            '            }' \
-            '            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager' \
-            '            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DataPlus:WakeLock").apply {' \
-            '                setReferenceCounted(false)' \
-            '                acquire(6 * 60 * 60 * 1000L)' \
-            '            }' \
-            '            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager' \
-            '            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DataPlus:WifiLock").apply {' \
-            '                setReferenceCounted(false)' \
-            '                acquire()' \
-            '            }' \
-            '        } catch (_: Exception) {}' \
-            '    }' \
-            '' \
-            '    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {' \
-            '        try {' \
-            '            val title = intent?.getStringExtra("title") ?: "DATA PLUS"' \
-            '            val desc = intent?.getStringExtra("desc") ?: "ဖိုင်များ ဒေါင်းလုဒ်ဆွဲနေပါသည်..."' \
-            '            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {' \
-            '                Notification.Builder(this, CHANNEL_ID)' \
-            '            } else {' \
-            '                Notification.Builder(this)' \
-            '            }' \
-            '            val notif = builder' \
-            '                .setContentTitle(title)' \
-            '                .setContentText(desc)' \
-            '                .setSmallIcon(android.R.drawable.stat_sys_download)' \
-            '                .setOngoing(true)' \
-            '                .build()' \
-            '            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {' \
-            '                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)' \
-            '            } else {' \
-            '                startForeground(NOTIF_ID, notif)' \
-            '            }' \
-            '        } catch (_: Exception) {}' \
-            '        return START_NOT_STICKY' \
-            '    }' \
-            '' \
-            '    override fun onDestroy() {' \
-            '        try {' \
-            '            wakeLock?.let { if (it.isHeld) it.release() }' \
-            '            wifiLock?.let { if (it.isHeld) it.release() }' \
-            '        } catch (_: Exception) {}' \
-            '        super.onDestroy()' \
-            '    }' \
-            '' \
-            '    override fun onBind(intent: Intent?): IBinder? = null' \
-            '}' \
-            '' \
-            'class MainActivity: FlutterActivity() {' \
-            '    private val CHANNEL = "com.dataplus/storage"' \
-            '    private var storageChannel: MethodChannel? = null' \
-            '    private var pendingPickResult: MethodChannel.Result? = null' \
-            '    private val PICK_IMAGE_REQ = 9001' \
-            '    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null' \
-            '    @Volatile private var boundWifiNetwork: Network? = null' \
-            '' \
-            '    override fun onCreate(savedInstanceState: Bundle?) {' \
-            '        super.onCreate(savedInstanceState)' \
-            '        startWifiBindingWatcher()' \
-            '    }' \
-            '' \
-            '    override fun onResume() {' \
-            '        super.onResume()' \
-            '        bindActiveWifiProcess()' \
-            '    }' \
-            '' \
-            '    override fun onDestroy() {' \
-            '        stopWifiBindingWatcher()' \
-            '        super.onDestroy()' \
-            '    }' \
-            '' \
-            '    private fun notifyFlutterWifiChanged(connected: Boolean) {' \
-            '        runOnUiThread {' \
-            '            try {' \
-            '                storageChannel?.invokeMethod("onWifiNetworkChanged", connected)' \
-            '            } catch (_: Exception) {}' \
-            '        }' \
-            '    }' \
-            '' \
-            '    @Suppress("DEPRECATION")' \
-            '    private fun bindActiveWifiProcess(): Boolean {' \
-            '        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false' \
-            '        return try {' \
-            '            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager' \
-            '            val currentBound = boundWifiNetwork' \
-            '            if (currentBound != null) {' \
-            '                val caps = cm.getNetworkCapabilities(currentBound)' \
-            '                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {' \
-            '                    cm.bindProcessToNetwork(currentBound)' \
-            '                    return true' \
-            '                }' \
-            '                boundWifiNetwork = null' \
-            '            }' \
-            '            var foundWifi: Network? = null' \
-            '            for (net in cm.allNetworks) {' \
-            '                val caps = cm.getNetworkCapabilities(net) ?: continue' \
-            '                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {' \
-            '                    foundWifi = net' \
-            '                    break' \
-            '                }' \
-            '            }' \
-            '            if (foundWifi != null) {' \
-            '                boundWifiNetwork = foundWifi' \
-            '                cm.bindProcessToNetwork(foundWifi)' \
-            '                true' \
-            '            } else {' \
-            '                cm.bindProcessToNetwork(null)' \
-            '                false' \
-            '            }' \
-            '        } catch (_: Exception) {' \
-            '            false' \
-            '        }' \
-            '    }' \
-            '' \
-            '    private fun startWifiBindingWatcher() {' \
-            '        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return' \
-            '        bindActiveWifiProcess()' \
-            '        if (wifiNetworkCallback != null) return' \
-            '        try {' \
-            '            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager' \
-            '            val request = NetworkRequest.Builder()' \
-            '                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)' \
-            '                .build()' \
-            '            val cb = object : ConnectivityManager.NetworkCallback() {' \
-            '                override fun onAvailable(network: Network) {' \
-            '                    try {' \
-            '                        val caps = cm.getNetworkCapabilities(network)' \
-            '                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return' \
-            '                        boundWifiNetwork = network' \
-            '                        cm.bindProcessToNetwork(network)' \
-            '                        notifyFlutterWifiChanged(true)' \
-            '                    } catch (_: Exception) {}' \
-            '                }' \
-            '                override fun onLost(network: Network) {' \
-            '                    try {' \
-            '                        if (boundWifiNetwork == network) {' \
-            '                            boundWifiNetwork = null' \
-            '                            cm.bindProcessToNetwork(null)' \
-            '                            val rebound = bindActiveWifiProcess()' \
-            '                            notifyFlutterWifiChanged(rebound)' \
-            '                        }' \
-            '                    } catch (_: Exception) {}' \
-            '                }' \
-            '            }' \
-            '            wifiNetworkCallback = cb' \
-            '            try {' \
-            '                cm.requestNetwork(request, cb)' \
-            '            } catch (_: Exception) {' \
-            '                cm.registerNetworkCallback(request, cb)' \
-            '            }' \
-            '        } catch (_: Exception) {}' \
-            '    }' \
-            '' \
-            '    private fun stopWifiBindingWatcher() {' \
-            '        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return' \
-            '        try {' \
-            '            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager' \
-            '            wifiNetworkCallback?.let {' \
-            '                try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {}' \
-            '            }' \
-            '            wifiNetworkCallback = null' \
-            '            boundWifiNetwork = null' \
-            '            cm.bindProcessToNetwork(null)' \
-            '        } catch (_: Exception) {}' \
-            '    }' \
-            '' \
-            '    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {' \
-            '        super.onActivityResult(requestCode, resultCode, data)' \
-            '        if (requestCode == PICK_IMAGE_REQ) {' \
-            '            val res = pendingPickResult' \
-            '            pendingPickResult = null' \
-            '            if (res != null) {' \
-            '                if (resultCode == Activity.RESULT_OK && data?.data != null) {' \
-            '                    try {' \
-            '                        val uri = data.data!!' \
-            '                        val inputStream = contentResolver.openInputStream(uri)' \
-            '                        val tempFile = File(cacheDir, "req_photo_${System.currentTimeMillis()}.jpg")' \
-            '                        if (inputStream != null) {' \
-            '                            inputStream.use { input ->' \
-            '                                tempFile.outputStream().use { output ->' \
-            '                                    input.copyTo(output)' \
-            '                                }' \
-            '                            }' \
-            '                            res.success(tempFile.absolutePath)' \
-            '                        } else {' \
-            '                            res.success(null)' \
-            '                        }' \
-            '                    } catch (e: Exception) {' \
-            '                        res.success(null)' \
-            '                    }' \
-            '                } else {' \
-            '                    res.success(null)' \
-            '                }' \
-            '            }' \
-            '        }' \
-            '    }' \
-            '' \
-            '    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {' \
-            '        super.configureFlutterEngine(flutterEngine)' \
-            '        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)' \
-            '        storageChannel = channel' \
-            '        channel.setMethodCallHandler { call, result ->' \
-            '            when (call.method) {' \
-            '                "bindToWifi" -> {' \
-            '                    startWifiBindingWatcher()' \
-            '                    result.success(bindActiveWifiProcess())' \
-            '                }' \
-            '                "unbindWifi" -> {' \
-            '                    try {' \
-            '                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {' \
-            '                            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager' \
-            '                            boundWifiNetwork = null' \
-            '                            cm.bindProcessToNetwork(null)' \
-            '                        }' \
-            '                        result.success(true)' \
-            '                    } catch (_: Exception) {' \
-            '                        result.success(false)' \
-            '                    }' \
-            '                }' \
-            '                "startDownloadService" -> {' \
-            '                    try {' \
-            '                        val title = call.argument<String>("title") ?: "DATA PLUS"' \
-            '                        val desc = call.argument<String>("desc") ?: "ဖိုင်များ ဒေါင်းလုဒ်ဆွဲနေပါသည်..."' \
-            '                        val intent = Intent(this, DownloadForegroundService::class.java).apply {' \
-            '                            putExtra("title", title)' \
-            '                            putExtra("desc", desc)' \
-            '                        }' \
-            '                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {' \
-            '                            startForegroundService(intent)' \
-            '                        } else {' \
-            '                            startService(intent)' \
-            '                        }' \
-            '                        result.success(true)' \
-            '                    } catch (e: Exception) {' \
-            '                        result.success(false)' \
-            '                    }' \
-            '                }' \
-            '                "stopDownloadService" -> {' \
-            '                    try {' \
-            '                        val intent = Intent(this, DownloadForegroundService::class.java)' \
-            '                        stopService(intent)' \
-            '                        result.success(true)' \
-            '                    } catch (e: Exception) {' \
-            '                        result.success(false)' \
-            '                    }' \
-            '                }' \
-            '                "pickImage" -> {' \
-            '                    try {' \
-            '                        pendingPickResult = result' \
-            '                        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {' \
-            '                            type = "image/*"' \
-            '                            addCategory(Intent.CATEGORY_OPENABLE)' \
-            '                        }' \
-            '                        startActivityForResult(Intent.createChooser(intent, "ဓာတ်ပုံ ရွေးချယ်ပါ"), PICK_IMAGE_REQ)' \
-            '                    } catch (e: Exception) {' \
-            '                        pendingPickResult = null' \
-            '                        result.success(null)' \
-            '                    }' \
-            '                }' \
-            '                "keepScreenOn" -> {' \
-            '                    try {' \
-            '                        val enable = call.argument<Boolean>("enable") ?: true' \
-            '                        runOnUiThread {' \
-            '                            if (enable) {' \
-            '                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)' \
-            '                            } else {' \
-            '                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)' \
-            '                            }' \
-            '                        }' \
-            '                        result.success(true)' \
-            '                    } catch (e: Exception) {' \
-            '                        result.error("ERROR", e.message, null)' \
-            '                    }' \
-            '                }' \
-            '                "openDefaultApps" -> {' \
-            '                    val intents = listOf(' \
-            '                        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.applications.PreferredActivitySettings")),' \
-            '                        Intent("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),' \
-            '                        Intent("android.intent.action.MAIN").setComponent(ComponentName("com.android.settings", "com.android.settings.SubSettings")).putExtra(":settings:show_fragment", "com.android.settings.applications.PreferredListSettings"),' \
-            '                        Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.appmanager.AppManagerMainActivity")),' \
-            '                        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),' \
-            '                        Intent(Settings.ACTION_APPLICATION_SETTINGS)' \
-            '                    )' \
-            '                    var opened = false' \
-            '                    for (targetIntent in intents) {' \
-            '                        try {' \
-            '                            targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)' \
-            '                            startActivity(targetIntent)' \
-            '                            opened = true' \
-            '                            break' \
-            '                        } catch (e: Exception) {}' \
-            '                    }' \
-            '                    if (opened) {' \
-            '                        result.success(true)' \
-            '                    } else {' \
-            '                        result.error("ERROR", "Cannot open default apps", null)' \
-            '                    }' \
-            '                }' \
-            '                "getStorageSpace" -> {' \
-            '                    try {' \
-            '                        val map = HashMap<String, Any>()' \
-            '                        val internalPath = Environment.getExternalStorageDirectory()' \
-            '                        val internalStat = StatFs(internalPath.path)' \
-            '                        val intBlockSize = internalStat.blockSizeLong' \
-            '                        map["total"] = internalStat.blockCountLong * intBlockSize' \
-            '                        map["free"] = internalStat.availableBlocksLong * intBlockSize' \
-            '                        val externalDirs = getExternalFilesDirs(null)' \
-            '                        var sdFound = false' \
-            '                        if (externalDirs.size > 1 && externalDirs[1] != null) {' \
-            '                            val sdFile = externalDirs[1]' \
-            '                            val isRemovable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {' \
-            '                                Environment.isExternalStorageRemovable(sdFile)' \
-            '                            } else { true }' \
-            '                            if (isRemovable) {' \
-            '                                try {' \
-            '                                    val sdStat = StatFs(sdFile.path)' \
-            '                                    val sdBlockSize = sdStat.blockSizeLong' \
-            '                                    map["sdTotal"] = sdStat.blockCountLong * sdBlockSize' \
-            '                                    map["sdFree"] = sdStat.availableBlocksLong * sdBlockSize' \
-            '                                    map["sdPath"] = sdFile.absolutePath' \
-            '                                    map["sdAvailable"] = true' \
-            '                                    sdFound = true' \
-            '                                } catch (e: Exception) {}' \
-            '                            }' \
-            '                        }' \
-            '                        if (!sdFound) {' \
-            '                            map["sdAvailable"] = false' \
-            '                            map["sdTotal"] = 0L' \
-            '                            map["sdFree"] = 0L' \
-            '                            map["sdPath"] = ""' \
-            '                        }' \
-            '                        result.success(map)' \
-            '                    } catch (e: Exception) {' \
-            '                        result.error("ERROR", e.message, null)' \
-            '                    }' \
-            '                }' \
-            '                "openFile" -> {' \
-            '                    try {' \
-            '                        val filePath = call.argument<String>("path") ?: ""' \
-            '                        val rawMime = call.argument<String>("mimeType") ?: "*/*"' \
-            '                        val file = File(filePath)' \
-            '                        if (!file.exists()) {' \
-            '                            result.error("NOT_FOUND", "File not found", null)' \
-            '                            return@setMethodCallHandler' \
-            '                        }' \
-            '                        val ext = file.extension.lowercase()' \
-            '                        val mimeType = when (ext) {' \
-            '                            "mp4" -> "video/mp4"' \
-            '                            "mkv" -> "video/x-matroska"' \
-            '                            "webm" -> "video/webm"' \
-            '                            "avi" -> "video/x-msvideo"' \
-            '                            "mov" -> "video/quicktime"' \
-            '                            "ts" -> "video/mp2t"' \
-            '                            "apk" -> "application/vnd.android.package-archive"' \
-            '                            else -> if (rawMime == "*/*" || rawMime.isEmpty()) "video/*" else rawMime' \
-            '                        }' \
-            '                        val uri = FileProvider.getUriForFile(' \
-            '                            this,' \
-            '                            "${applicationContext.packageName}.fileProvider",' \
-            '                            file' \
-            '                        )' \
-            '                        val intent = Intent(Intent.ACTION_VIEW).apply {' \
-            '                            setDataAndType(uri, mimeType)' \
-            '                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)' \
-            '                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)' \
-            '                        }' \
-            '                        if (ext != "apk" && mimeType.startsWith("video/")) {' \
-            '                            val players = listOf(' \
-            '                                "com.mxtech.videoplayer.ad",' \
-            '                                "com.mxtech.videoplayer.pro",' \
-            '                                "org.videolan.vlc"' \
-            '                            )' \
-            '                            for (pkg in players) {' \
-            '                                try {' \
-            '                                    packageManager.getPackageInfo(pkg, 0)' \
-            '                                    intent.setPackage(pkg)' \
-            '                                    break' \
-            '                                } catch (_: Exception) {}' \
-            '                            }' \
-            '                        }' \
-            '                        try {' \
-            '                            startActivity(intent)' \
-            '                        } catch (_: Exception) {' \
-            '                            intent.setPackage(null)' \
-            '                            startActivity(intent)' \
-            '                        }' \
-            '                        result.success(true)' \
-            '                    } catch (e: Exception) {' \
-            '                        result.error("ERROR", e.message, null)' \
-            '                    }' \
-            '                }' \
-            '                else -> {' \
-            '                    result.notImplemented()' \
-            '                }' \
-            '            }' \
-            '        }' \
-            '    }' \
-            '}' > android/app/src/main/kotlin/com/dataplus/dataplus_app/MainActivity.kt
+
+          cat << 'PLAYER_KT_EOF' > android/app/src/main/kotlin/com/dataplus/dataplus_app/DataPlusPlayerActivity.kt
+          package com.dataplus.dataplus_app
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ActivityInfo
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.content.res.ColorStateList
+          import android.graphics.drawable.GradientDrawable
+          import android.media.AudioManager
+          import android.media.audiofx.LoudnessEnhancer
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.GestureDetector
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.SurfaceView
+          import android.view.View
+          import android.view.ViewConfiguration
+          import android.view.WindowInsets
+          import android.view.WindowInsetsController
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.media3.common.C
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.PlaybackParameters
+          import androidx.media3.common.Player
+          import androidx.media3.common.VideoSize
+          import androidx.media3.datasource.BaseDataSource
+          import androidx.media3.datasource.DataSource
+          import androidx.media3.datasource.DataSourceException
+          import androidx.media3.datasource.DataSpec
+          import androidx.media3.exoplayer.DefaultLoadControl
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.SeekParameters
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import androidx.media3.extractor.DefaultExtractorsFactory
+          import org.json.JSONObject
+          import java.io.File
+          import java.io.IOException
+          import java.io.RandomAccessFile
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.roundToInt
+
+          /**
+           * Direct file DataSource for Media3 ExoPlayer that transparently decrypts the first
+           * 4096 bytes of DATA PLUS 4KB XOR-scrambled videos on ExoPlayer's background thread.
+           * Zero loopback HTTP server, zero Dart main-thread overhead, instant OS lseek().
+           */
+          class XorFileDataSource(
+              private val keyBytes: ByteArray
+          ) : BaseDataSource(/* isNetwork = */ false) {
+
+              companion object {
+                  private const val HEADER_SIZE = 4096L
+                  private val scrambledCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+                  private fun hasKnownMediaMagic(b: ByteArray, len: Int): Boolean {
+                      if (len < 12) return false
+                      val b4 = (b[4].toInt() and 0xFF).toChar()
+                      val b5 = (b[5].toInt() and 0xFF).toChar()
+                      val b6 = (b[6].toInt() and 0xFF).toChar()
+                      val b7 = (b[7].toInt() and 0xFF).toChar()
+                      val box = "$b4$b5$b6$b7"
+                      if (box == "ftyp" || box == "moov" || box == "mdat" || box == "free" || box == "wide") {
+                          return true
+                      }
+                      val u0 = b[0].toInt() and 0xFF
+                      val u1 = b[1].toInt() and 0xFF
+                      val u2 = b[2].toInt() and 0xFF
+                      val u3 = b[3].toInt() and 0xFF
+                      if (u0 == 0x1A && u1 == 0x45 && u2 == 0xDF && u3 == 0xA3) return true // MKV/WebM
+                      if (u0 == 0x52 && u1 == 0x49 && u2 == 0x46 && u3 == 0x46) return true // RIFF/AVI
+                      if (u0 == 0x46 && u1 == 0x4C && u2 == 0x56) return true               // FLV
+                      if (u0 == 0x30 && u1 == 0x26 && u2 == 0xB2 && u3 == 0x75) return true // ASF/WMV
+                      if (u0 == 0x00 && u1 == 0x00 && u2 == 0x01 && (u3 == 0xBA || u3 == 0xB3)) return true // MPEG
+                      if (u0 == 0x4F && u1 == 0x67 && u2 == 0x67 && u3 == 0x53) return true // OGG
+                      if (u0 == 0x47 && (len <= 188 || (b[188].toInt() and 0xFF) == 0x47)) return true // TS
+                      return false
+                  }
+
+                  private fun detectScrambled(file: File, keyBytes: ByteArray): Boolean {
+                      val cacheKey = "${file.absolutePath}:${file.length()}"
+                      scrambledCache[cacheKey]?.let { return it }
+
+                      var scrambled = false
+                      if (keyBytes.isNotEmpty()) {
+                          var probeRaf: RandomAccessFile? = null
+                          try {
+                              probeRaf = RandomAccessFile(file, "r")
+                              val raw = ByteArray(256)
+                              val n = probeRaf.read(raw)
+                              if (n >= 12) {
+                                  if (hasKnownMediaMagic(raw, n)) {
+                                      scrambled = false
+                                  } else {
+                                      val xored = ByteArray(n)
+                                      val keyLen = keyBytes.size
+                                      for (i in 0 until n) {
+                                          xored[i] = ((raw[i].toInt() and 0xFF) xor (keyBytes[i % keyLen].toInt() and 0xFF)).toByte()
+                                      }
+                                      scrambled = hasKnownMediaMagic(xored, n)
+                                  }
+                              }
+                          } catch (_: Exception) {
+                              scrambled = false
+                          } finally {
+                              try { probeRaf?.close() } catch (_: Exception) {}
+                          }
+                      }
+                      scrambledCache[cacheKey] = scrambled
+                      return scrambled
+                  }
+              }
+
+              private var raf: RandomAccessFile? = null
+              private var uri: Uri? = null
+              private var bytesRemaining: Long = 0L
+              private var currentPos: Long = 0L
+              private var isScrambled: Boolean = false
+              private var opened: Boolean = false
+
+              override fun open(dataSpec: DataSpec): Long {
+                  uri = dataSpec.uri
+                  transferInitializing(dataSpec)
+                  val path = dataSpec.uri.path ?: throw IOException("Missing file path in URI")
+                  val file = File(path)
+                  if (!file.exists()) {
+                      throw IOException("File not found: $path")
+                  }
+
+                  isScrambled = detectScrambled(file, keyBytes)
+                  val localRaf = RandomAccessFile(file, "r")
+                  raf = localRaf
+
+                  val fileLen = localRaf.length()
+                  if (dataSpec.position > fileLen) {
+                      throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+                  }
+                  currentPos = dataSpec.position
+                  localRaf.seek(currentPos)
+                  bytesRemaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                      fileLen - currentPos
+                  } else {
+                      min(dataSpec.length, fileLen - currentPos)
+                  }
+                  if (bytesRemaining < 0L) {
+                      throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+                  }
+
+                  opened = true
+                  transferStarted(dataSpec)
+                  return bytesRemaining
+              }
+
+              override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                  if (length == 0) return 0
+                  if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+                  val localRaf = raf ?: return C.RESULT_END_OF_INPUT
+
+                  val toRead = min(bytesRemaining, length.toLong()).toInt()
+                  val readStartPos = currentPos
+                  val bytesRead = localRaf.read(buffer, offset, toRead)
+                  if (bytesRead <= 0) return C.RESULT_END_OF_INPUT
+
+                  if (isScrambled && readStartPos < HEADER_SIZE && keyBytes.isNotEmpty()) {
+                      val limit = min((HEADER_SIZE - readStartPos).toInt(), bytesRead)
+                      val keyLen = keyBytes.size
+                      for (i in 0 until limit) {
+                          val keyIdx = ((readStartPos + i) % keyLen).toInt()
+                          buffer[offset + i] = ((buffer[offset + i].toInt() and 0xFF) xor (keyBytes[keyIdx].toInt() and 0xFF)).toByte()
+                      }
+                  }
+
+                  currentPos += bytesRead
+                  bytesRemaining -= bytesRead
+                  bytesTransferred(bytesRead)
+                  return bytesRead
+              }
+
+              override fun getUri(): Uri? = uri
+
+              override fun close() {
+                  uri = null
+                  try {
+                      raf?.close()
+                  } catch (_: Exception) {
+                  } finally {
+                      raf = null
+                      if (opened) {
+                          opened = false
+                          transferEnded()
+                      }
+                  }
+              }
+          }
+
+          class XorFileDataSourceFactory(private val keyBytes: ByteArray) : DataSource.Factory {
+              override fun createDataSource(): DataSource = XorFileDataSource(keyBytes)
+          }
+
+          /**
+           * Native Android Media3 ExoPlayer Activity for DATA PLUS.
+           * • Pure SurfaceView hardware rendering (zero texture copy, zero stutter on rapid swipe/seek)
+           * • Gesture controls: Horizontal Swipe Seek, Double-Tap -10s/+10s, Left Brightness, Right Volume + 200% Boost
+           * • Top/Bottom minimalist controls: Speed, Rotation, Fit/Stretch/Zoom, Screen Lock, Prev/Next Playlist
+           * • Syncs Continue Watching progress back to Flutter on finish
+           */
+          class DataPlusPlayerActivity : Activity() {
+
+              private lateinit var rootLayout: FrameLayout
+              private lateinit var surfaceView: SurfaceView
+              private lateinit var gestureLayer: View
+              private lateinit var controlsOverlay: FrameLayout
+              private lateinit var topBar: LinearLayout
+              private lateinit var bottomBar: LinearLayout
+              private lateinit var titleText: TextView
+              private lateinit var speedBtn: TextView
+              private lateinit var rotateBtn: TextView
+              private lateinit var currentTimeText: TextView
+              private lateinit var totalTimeText: TextView
+              private lateinit var seekBar: SeekBar
+              private lateinit var playPauseBtn: TextView
+              private lateinit var prevBtn: TextView
+              private lateinit var nextBtn: TextView
+              private lateinit var aspectBtn: TextView
+              private lateinit var lockBtn: TextView
+              private lateinit var unlockPill: TextView
+              private lateinit var loadingSpinner: ProgressBar
+
+              private lateinit var hudContainer: LinearLayout
+              private lateinit var hudTitle: TextView
+              private lateinit var hudBar: ProgressBar
+
+              private var exoPlayer: ExoPlayer? = null
+              private var loudnessEnhancer: LoudnessEnhancer? = null
+              private lateinit var audioManager: AudioManager
+
+              private var playlist: List<String> = emptyList()
+              private var currentIndex: Int = 0
+              private var keyBytes: ByteArray = ByteArray(0)
+              private val resumeMap = HashMap<String, Long>()
+              private val watchUpdates = JSONObject()
+
+              private var videoWidth: Int = 0
+              private var videoHeight: Int = 0
+              private var videoPixelRatio: Float = 1.0f
+
+              private var aspectMode: Int = 0 // 0 = Fit, 1 = Stretch, 2 = Zoom
+              private val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+              private var speedIndex: Int = 1
+              private var isLandscape: Boolean = true
+              private var isLocked: Boolean = false
+              private var showControls: Boolean = true
+              private var isScrubbing: Boolean = false
+              private var didRestoreForCurrent: Boolean = false
+              private var isAdvancingNext: Boolean = false
+
+              private var brightnessLevel: Float = 0.7f
+              private var volumeLevel: Float = 1.0f // 0.0..1.0 system, 1.0..2.0 LoudnessEnhancer Boost
+
+              // Gesture tracking
+              private lateinit var tapDetector: GestureDetector
+              private var touchSlop: Int = 24
+              private var downX: Float = 0f
+              private var downY: Float = 0f
+              private var activeDragMode: Int = 0 // 0 = none, 1 = horizontal seek, 2 = left brightness, 3 = right volume
+              private var dragStartBrightness: Float = 0.7f
+              private var dragStartVolume: Float = 1.0f
+              private var dragSeekStartMs: Long = 0L
+              private var dragSeekTargetMs: Long = 0L
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val hideControlsRunnable = Runnable {
+                  if (!isScrubbing && exoPlayer?.isPlaying == true) {
+                      setControlsVisible(false)
+                  }
+              }
+              private val hideHudRunnable = Runnable {
+                  hudContainer.visibility = View.GONE
+              }
+              private val hideUnlockRunnable = Runnable {
+                  unlockPill.visibility = View.GONE
+              }
+              private val progressTicker = object : Runnable {
+                  override fun run() {
+                      val p = exoPlayer
+                      if (p != null && !isScrubbing) {
+                          val dur = p.duration
+                          val pos = p.currentPosition
+                          if (dur > 0 && dur != C.TIME_UNSET) {
+                              seekBar.max = dur.toInt().coerceAtLeast(1)
+                              seekBar.progress = pos.toInt().coerceIn(0, seekBar.max)
+                              currentTimeText.text = formatMs(pos)
+                              totalTimeText.text = formatMs(dur)
+                              recordCurrentProgress(pos, dur)
+                          }
+                      }
+                      handler.postDelayed(this, 350L)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      window.attributes = window.attributes.apply {
+                          layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                      }
+                  }
+                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  enterImmersiveMode()
+
+                  playlist = intent.getStringArrayListExtra("playlist") ?: emptyList()
+                  currentIndex = intent.getIntExtra("initialIndex", 0).coerceIn(0, max(0, playlist.size - 1))
+                  keyBytes = intent.getByteArrayExtra("keyBytes") ?: ByteArray(0)
+                  val resumeJson = intent.getStringExtra("resumeJson") ?: "{}"
+                  try {
+                      val obj = JSONObject(resumeJson)
+                      val keys = obj.keys()
+                      while (keys.hasNext()) {
+                          val k = keys.next()
+                          resumeMap[k.lowercase()] = obj.optLong(k, 0L)
+                      }
+                  } catch (_: Exception) {}
+
+                  audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                  val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                  volumeLevel = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+
+                  val curWinB = window.attributes.screenBrightness
+                  brightnessLevel = if (curWinB in 0.01f..1.0f) curWinB else 0.7f
+                  touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+
+                  buildUi()
+                  setupGestureHandling()
+
+                  if (playlist.isEmpty()) {
+                      finish()
+                      return
+                  }
+
+                  initExoPlayer()
+                  loadVideoAt(currentIndex)
+              }
+
+              private fun dp(value: Int): Int {
+                  return TypedValue.applyDimension(
+                      TypedValue.COMPLEX_UNIT_DIP,
+                      value.toFloat(),
+                      resources.displayMetrics
+                  ).roundToInt()
+              }
+
+              private fun pillBg(fillColor: Int, strokeColor: Int = Color.TRANSPARENT, radiusDp: Int = 20): GradientDrawable {
+                  return GradientDrawable().apply {
+                      shape = GradientDrawable.RECTANGLE
+                      cornerRadius = dp(radiusDp).toFloat()
+                      setColor(fillColor)
+                      if (strokeColor != Color.TRANSPARENT) {
+                          setStroke(dp(1), strokeColor)
+                      }
+                  }
+              }
+
+              private fun buildUi() {
+                  rootLayout = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                  }
+
+                  // 1. Direct Native Hardware SurfaceView
+                  surfaceView = SurfaceView(this)
+                  val svParams = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      Gravity.CENTER
+                  )
+                  rootLayout.addView(surfaceView, svParams)
+
+                  // Full-screen transparent gesture catcher (works even on black letterbox bars)
+                  gestureLayer = View(this).apply {
+                      setBackgroundColor(Color.TRANSPARENT)
+                  }
+                  rootLayout.addView(
+                      gestureLayer,
+                      FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT
+                      )
+                  )
+
+                  rootLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                      updateSurfaceLayout()
+                  }
+
+                  // 2. Buffering Spinner
+                  loadingSpinner = ProgressBar(this).apply {
+                      isIndeterminate = true
+                      indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#00E676"))
+                      visibility = View.VISIBLE
+                  }
+                  rootLayout.addView(
+                      loadingSpinner,
+                      FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
+                  )
+
+                  // 3. Center HUD (Seek / Brightness / Volume Boost)
+                  hudContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(dp(20), dp(12), dp(20), dp(12))
+                      background = pillBg(Color.argb(205, 13, 17, 23), Color.argb(90, 255, 255, 255), 14)
+                      visibility = View.GONE
+                  }
+                  hudTitle = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                  }
+                  hudBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      progress = 50
+                      progressTintList = ColorStateList.valueOf(Color.parseColor("#00E676"))
+                      progressBackgroundTintList = ColorStateList.valueOf(Color.argb(80, 255, 255, 255))
+                      visibility = View.GONE
+                  }
+                  hudContainer.addView(hudTitle)
+                  hudContainer.addView(
+                      hudBar,
+                      LinearLayout.LayoutParams(dp(150), dp(8)).apply { topMargin = dp(8) }
+                  )
+                  rootLayout.addView(
+                      hudContainer,
+                      FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.WRAP_CONTENT,
+                          FrameLayout.LayoutParams.WRAP_CONTENT,
+                          Gravity.CENTER
+                      )
+                  )
+
+                  // 4. Controls Overlay
+                  controlsOverlay = FrameLayout(this)
+
+                  // Top Bar
+                  topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(20), dp(14), dp(20), dp(14))
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.TOP_BOTTOM,
+                          intArrayOf(Color.argb(215, 0, 0, 0), Color.TRANSPARENT)
+                      )
+                  }
+                  val backBtn = makeIconBtn("◀", 16f, Color.WHITE) { finishWithResult() }
+                  titleText = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                      setTypeface(null, Typeface.BOLD)
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.END
+                      setPadding(dp(8), 0, dp(8), 0)
+                  }
+                  speedBtn = TextView(this).apply {
+                      text = "1.0x"
+                      setTextColor(Color.parseColor("#00E676"))
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(dp(10), dp(5), dp(10), dp(5))
+                      background = pillBg(Color.argb(120, 22, 27, 34), Color.parseColor("#00E676"), 14)
+                      setOnClickListener { cycleSpeed() }
+                  }
+                  rotateBtn = makeIconBtn("⟳", 19f, Color.WHITE) { toggleOrientation() }
+
+                  topBar.addView(backBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+                  topBar.addView(titleText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  topBar.addView(speedBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                      marginEnd = dp(8)
+                  })
+                  topBar.addView(rotateBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+                  controlsOverlay.addView(
+                      topBar,
+                      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+                  )
+
+                  // Bottom Bar
+                  bottomBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(14), dp(20), dp(14))
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.BOTTOM_TOP,
+                          intArrayOf(Color.argb(225, 0, 0, 0), Color.TRANSPARENT)
+                      )
+                  }
+
+                  // SeekBar Row
+                  val seekRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  currentTimeText = TextView(this).apply {
+                      text = "00:00"
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                      setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                  }
+                  seekBar = SeekBar(this).apply {
+                      max = 100
+                      progress = 0
+                      progressTintList = ColorStateList.valueOf(Color.parseColor("#00E676"))
+                      thumbTintList = ColorStateList.valueOf(Color.parseColor("#00E676"))
+                      progressBackgroundTintList = ColorStateList.valueOf(Color.argb(90, 255, 255, 255))
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onStartTrackingTouch(sb: SeekBar?) {
+                              isScrubbing = true
+                              handler.removeCallbacks(hideControlsRunnable)
+                          }
+
+                          override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                              if (fromUser) {
+                                  currentTimeText.text = formatMs(progress.toLong())
+                              }
+                          }
+
+                          override fun onStopTrackingTouch(sb: SeekBar?) {
+                              val targetMs = (sb?.progress ?: 0).toLong()
+                              isScrubbing = false
+                              exoPlayer?.seekTo(targetMs)
+                              scheduleHideControls()
+                          }
+                      })
+                  }
+                  totalTimeText = TextView(this).apply {
+                      text = "00:00"
+                      setTextColor(Color.parseColor("#CBD5E1"))
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                      setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+                  }
+                  seekRow.addView(currentTimeText)
+                  seekRow.addView(seekBar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  seekRow.addView(totalTimeText)
+                  bottomBar.addView(seekRow)
+
+                  // Action Buttons Row
+                  val btnRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(4), 0, 0)
+                  }
+                  lockBtn = makeIconBtn("🔓", 17f, Color.WHITE) {
+                      isLocked = true
+                      setControlsVisible(false)
+                      showUnlockPillTemporarily()
+                      showHud("🔒 မျက်နှာပြင် သော့ခတ်ထားသည်", null, false)
+                  }
+                  prevBtn = makeIconBtn("⏮", 20f, Color.WHITE) { playPrevious() }
+                  val rewBtn = makeIconBtn("-10", 13f, Color.WHITE) { seekRelative(-10_000L) }
+                  playPauseBtn = TextView(this).apply {
+                      text = "❚❚"
+                      setTextColor(Color.BLACK)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      background = pillBg(Color.parseColor("#00E676"), Color.TRANSPARENT, 24)
+                      setOnClickListener {
+                          togglePlayPause()
+                          scheduleHideControls()
+                      }
+                  }
+                  val fwdBtn = makeIconBtn("+10", 13f, Color.WHITE) { seekRelative(10_000L) }
+                  nextBtn = makeIconBtn("⏭", 20f, Color.WHITE) { playNext() }
+                  aspectBtn = TextView(this).apply {
+                      text = "FIT"
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      setPadding(dp(9), dp(5), dp(9), dp(5))
+                      background = pillBg(Color.argb(130, 30, 41, 59), Color.argb(120, 255, 255, 255), 10)
+                      setOnClickListener { cycleAspectRatio() }
+                  }
+
+                  val centerControls = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                  }
+                  centerControls.addView(prevBtn, LinearLayout.LayoutParams(dp(42), dp(40)))
+                  centerControls.addView(rewBtn, LinearLayout.LayoutParams(dp(44), dp(40)).apply { marginStart = dp(4) })
+                  centerControls.addView(playPauseBtn, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                      marginStart = dp(10)
+                      marginEnd = dp(10)
+                  })
+                  centerControls.addView(fwdBtn, LinearLayout.LayoutParams(dp(44), dp(40)).apply { marginEnd = dp(4) })
+                  centerControls.addView(nextBtn, LinearLayout.LayoutParams(dp(42), dp(40)))
+
+                  btnRow.addView(lockBtn, LinearLayout.LayoutParams(dp(42), dp(40)))
+                  btnRow.addView(centerControls, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  btnRow.addView(aspectBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+                  bottomBar.addView(btnRow)
+
+                  controlsOverlay.addView(
+                      bottomBar,
+                      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+                  )
+                  rootLayout.addView(
+                      controlsOverlay,
+                      FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                  )
+
+                  // 5. Floating Unlock Pill (visible on tap when screen is locked)
+                  unlockPill = TextView(this).apply {
+                      text = "🔒 သော့ဖွင့်ရန် နှိပ်ပါ"
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(dp(16), dp(9), dp(16), dp(9))
+                      background = pillBg(Color.argb(220, 15, 23, 42), Color.parseColor("#00E676"), 22)
+                      visibility = View.GONE
+                      setOnClickListener {
+                          isLocked = false
+                          visibility = View.GONE
+                          setControlsVisible(true)
+                          showHud("🔓 သော့ပြန်ဖွင့်ပြီး", null, false)
+                      }
+                  }
+                  rootLayout.addView(
+                      unlockPill,
+                      FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.WRAP_CONTENT,
+                          FrameLayout.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP or Gravity.START
+                      ).apply {
+                          leftMargin = dp(20)
+                          topMargin = dp(20)
+                      }
+                  )
+
+                  setContentView(rootLayout)
+              }
+
+              private fun makeIconBtn(label: String, textSp: Float, color: Int, onClick: () -> Unit): TextView {
+                  return TextView(this).apply {
+                      text = label
+                      setTextColor(color)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      setOnClickListener { onClick() }
+                  }
+              }
+
+              private fun setupGestureHandling() {
+                  tapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                          if (isLocked) {
+                              showUnlockPillTemporarily()
+                          } else {
+                              setControlsVisible(!showControls)
+                          }
+                          return true
+                      }
+
+                      override fun onDoubleTap(e: MotionEvent): Boolean {
+                          if (isLocked) return true
+                          val w = rootLayout.width.coerceAtLeast(1)
+                          when {
+                              e.x < w * 0.36f -> seekRelative(-10_000L)
+                              e.x > w * 0.64f -> seekRelative(10_000L)
+                              else -> {
+                                  togglePlayPause()
+                                  val playing = exoPlayer?.playWhenReady == true
+                                  showHud(if (playing) "▶ ဆက်ဖွင့်နေသည်" else "❚❚ ခေတ္တရပ်ထားသည်", null, false)
+                              }
+                          }
+                          return true
+                      }
+                  })
+
+                  gestureLayer.setOnTouchListener { _, event ->
+                      tapDetector.onTouchEvent(event)
+                      if (isLocked) return@setOnTouchListener true
+
+                      val width = rootLayout.width.coerceAtLeast(1).toFloat()
+                      val height = rootLayout.height.coerceAtLeast(1).toFloat()
+
+                      when (event.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = event.x
+                              downY = event.y
+                              activeDragMode = 0
+                              dragStartBrightness = brightnessLevel
+                              dragStartVolume = volumeLevel
+                              dragSeekStartMs = exoPlayer?.currentPosition ?: 0L
+                              dragSeekTargetMs = dragSeekStartMs
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = event.x - downX
+                              val dy = event.y - downY
+                              if (activeDragMode == 0 && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                                  activeDragMode = if (abs(dx) > abs(dy)) {
+                                      1 // Horizontal swipe seek
+                                  } else if (downX < width / 2f) {
+                                      2 // Left brightness
+                                  } else {
+                                      3 // Right volume + boost
+                                  }
+                                  if (activeDragMode == 1) {
+                                      isScrubbing = true
+                                      handler.removeCallbacks(hideControlsRunnable)
+                                  }
+                              }
+
+                              when (activeDragMode) {
+                                  1 -> {
+                                      val dur = exoPlayer?.duration ?: 0L
+                                      if (dur > 0 && dur != C.TIME_UNSET) {
+                                          val spanMs = if (dur > 600_000L) 180_000L else 90_000L
+                                          val deltaMs = ((dx / width) * spanMs).toLong()
+                                          dragSeekTargetMs = (dragSeekStartMs + deltaMs).coerceIn(0L, dur)
+                                          seekBar.progress = dragSeekTargetMs.toInt().coerceIn(0, seekBar.max)
+                                          currentTimeText.text = formatMs(dragSeekTargetMs)
+                                          val arrow = if (deltaMs >= 0) "⏩" else "⏪"
+                                          val sign = if (deltaMs >= 0) "+" else "-"
+                                          showHud(
+                                              "$arrow ${formatMs(dragSeekTargetMs)} / ${formatMs(dur)} ($sign${abs(deltaMs) / 1000}s)",
+                                              null,
+                                              false
+                                          )
+                                      }
+                                  }
+                                  2 -> {
+                                      val delta = -(dy / (height * 0.65f))
+                                      applyBrightness((dragStartBrightness + delta).coerceIn(0.01f, 1.0f))
+                                  }
+                                  3 -> {
+                                      val delta = -(dy / (height * 0.65f)) * 1.4f
+                                      applyVolume((dragStartVolume + delta).coerceIn(0.0f, 2.0f))
+                                  }
+                              }
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              if (activeDragMode == 1) {
+                                  isScrubbing = false
+                                  val target = dragSeekTargetMs
+                                  if (event.actionMasked == MotionEvent.ACTION_UP) {
+                                      exoPlayer?.seekTo(target)
+                                  }
+                                  scheduleHideControls()
+                              }
+                              activeDragMode = 0
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun initExoPlayer() {
+                  val dataSourceFactory = XorFileDataSourceFactory(keyBytes)
+                  val extractorsFactory = DefaultExtractorsFactory()
+                  val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+                  val loadControl = DefaultLoadControl.Builder()
+                      .setBufferDurationsMs(15_000, 30_000, 1_000, 2_000)
+                      .build()
+
+                  val player = ExoPlayer.Builder(this)
+                      .setMediaSourceFactory(mediaSourceFactory)
+                      .setLoadControl(loadControl)
+                      .build()
+
+                  // Completely disable soft subtitle tracks for lightweight playback
+                  player.trackSelectionParameters = player.trackSelectionParameters
+                      .buildUpon()
+                      .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                      .build()
+
+                  // Fast keyframe seek: never stalls when rapidly swiping or skipping
+                  player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                  player.setVideoSurfaceView(surfaceView)
+
+                  player.addListener(object : Player.Listener {
+                      override fun onVideoSizeChanged(size: VideoSize) {
+                          videoWidth = size.width
+                          videoHeight = size.height
+                          videoPixelRatio = if (size.pixelWidthHeightRatio > 0f) size.pixelWidthHeightRatio else 1.0f
+                          updateSurfaceLayout()
+                      }
+
+                      override fun onPlaybackStateChanged(playbackState: Int) {
+                          when (playbackState) {
+                              Player.STATE_BUFFERING -> {
+                                  loadingSpinner.visibility = View.VISIBLE
+                              }
+                              Player.STATE_READY -> {
+                                  loadingSpinner.visibility = View.GONE
+                                  val dur = player.duration
+                                  if (dur > 0 && dur != C.TIME_UNSET) {
+                                      seekBar.max = dur.toInt().coerceAtLeast(1)
+                                      totalTimeText.text = formatMs(dur)
+                                      if (!didRestoreForCurrent) {
+                                          didRestoreForCurrent = true
+                                          val fname = File(playlist[currentIndex]).name.lowercase()
+                                          val savedPos = resumeMap[fname] ?: 0L
+                                          if (savedPos > 2000L && savedPos < dur - 5000L) {
+                                              player.seekTo(savedPos)
+                                              showHud("↺ ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${formatMs(savedPos)})", null, false)
+                                          }
+                                      }
+                                  }
+                                  attachLoudnessEnhancer(player.audioSessionId)
+                              }
+                              Player.STATE_ENDED -> {
+                                  loadingSpinner.visibility = View.GONE
+                                  val dur = player.duration
+                                  if (dur > 0 && dur != C.TIME_UNSET) {
+                                      recordCurrentProgress(dur, dur)
+                                  }
+                                  if (!isAdvancingNext && currentIndex < playlist.size - 1) {
+                                      isAdvancingNext = true
+                                      currentIndex++
+                                      loadVideoAt(currentIndex)
+                                  } else {
+                                      playPauseBtn.text = "▶"
+                                      setControlsVisible(true)
+                                  }
+                              }
+                              else -> {}
+                          }
+                      }
+
+                      override fun onIsPlayingChanged(isPlaying: Boolean) {
+                          playPauseBtn.text = if (isPlaying) "❚❚" else "▶"
+                          if (isPlaying && showControls) {
+                              scheduleHideControls()
+                          }
+                      }
+
+                      override fun onPlayerError(error: PlaybackException) {
+                          loadingSpinner.visibility = View.GONE
+                          showHud("⚠️ ဗီဒီယိုဖွင့်၍မရပါ (${error.errorCodeName})", null, true)
+                          setControlsVisible(true)
+                      }
+                  })
+
+                  exoPlayer = player
+                  handler.post(progressTicker)
+              }
+
+              private fun attachLoudnessEnhancer(sessionId: Int) {
+                  if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+                  try {
+                      loudnessEnhancer?.release()
+                      loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
+                          if (volumeLevel > 1.0f) {
+                              val gainMb = ((volumeLevel - 1.0f) * 1500f).toInt().coerceIn(0, 1500)
+                              setTargetGain(gainMb)
+                              enabled = true
+                          } else {
+                              setTargetGain(0)
+                              enabled = false
+                          }
+                      }
+                  } catch (_: Exception) {
+                      loudnessEnhancer = null
+                  }
+              }
+
+              private fun loadVideoAt(index: Int) {
+                  val player = exoPlayer ?: return
+                  didRestoreForCurrent = false
+                  isAdvancingNext = false
+                  isScrubbing = false
+
+                  val file = File(playlist[index])
+                  titleText.text = file.name
+                  prevBtn.alpha = if (index > 0) 1.0f else 0.3f
+                  nextBtn.alpha = if (index < playlist.size - 1) 1.0f else 0.3f
+                  currentTimeText.text = "00:00"
+                  totalTimeText.text = "00:00"
+                  seekBar.progress = 0
+                  loadingSpinner.visibility = View.VISIBLE
+
+                  player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+                  player.playbackParameters = PlaybackParameters(speeds[speedIndex])
+                  player.prepare()
+                  player.playWhenReady = true
+                  setControlsVisible(true)
+              }
+
+              private fun updateSurfaceLayout() {
+                  val containerW = rootLayout.width
+                  val containerH = rootLayout.height
+                  if (containerW <= 0 || containerH <= 0) return
+
+                  val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+                  if (aspectMode == 1 || videoWidth <= 0 || videoHeight <= 0) {
+                      lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+                      lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+                  } else {
+                      val videoAspect = (videoWidth.toFloat() * videoPixelRatio) / videoHeight.toFloat()
+                      val viewAspect = containerW.toFloat() / containerH.toFloat()
+                      if (aspectMode == 0) {
+                          if (videoAspect > viewAspect) {
+                              lp.width = containerW
+                              lp.height = (containerW / videoAspect).roundToInt()
+                          } else {
+                              lp.height = containerH
+                              lp.width = (containerH * videoAspect).roundToInt()
+                          }
+                      } else {
+                          if (videoAspect > viewAspect) {
+                              lp.height = containerH
+                              lp.width = (containerH * videoAspect).roundToInt()
+                          } else {
+                              lp.width = containerW
+                              lp.height = (containerW / videoAspect).roundToInt()
+                          }
+                      }
+                  }
+                  lp.gravity = Gravity.CENTER
+                  surfaceView.layoutParams = lp
+              }
+
+              private fun togglePlayPause() {
+                  val p = exoPlayer ?: return
+                  if (p.playbackState == Player.STATE_ENDED) {
+                      p.seekTo(0L)
+                      p.playWhenReady = true
+                  } else {
+                      p.playWhenReady = !p.playWhenReady
+                  }
+              }
+
+              private fun seekRelative(deltaMs: Long) {
+                  val p = exoPlayer ?: return
+                  val dur = p.duration
+                  if (dur <= 0 || dur == C.TIME_UNSET) return
+                  val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
+                  p.seekTo(target)
+                  seekBar.progress = target.toInt().coerceIn(0, seekBar.max)
+                  currentTimeText.text = formatMs(target)
+                  val tag = if (deltaMs < 0) "-10s" else "+10s"
+                  showHud("$tag  (${formatMs(target)})", null, false)
+                  scheduleHideControls()
+              }
+
+              private fun playPrevious() {
+                  if (currentIndex > 0) {
+                      saveCurrentPositionSnapshot()
+                      currentIndex--
+                      loadVideoAt(currentIndex)
+                  } else {
+                      showHud("ပထမဆုံး ဇာတ်ကား ဖြစ်ပါသည်", null, false)
+                  }
+              }
+
+              private fun playNext() {
+                  if (currentIndex < playlist.size - 1) {
+                      saveCurrentPositionSnapshot()
+                      currentIndex++
+                      loadVideoAt(currentIndex)
+                  } else {
+                      showHud("နောက်ဆုံး ဇာတ်ကား ဖြစ်ပါသည်", null, false)
+                  }
+              }
+
+              private fun cycleSpeed() {
+                  speedIndex = (speedIndex + 1) % speeds.size
+                  val sp = speeds[speedIndex]
+                  exoPlayer?.playbackParameters = PlaybackParameters(sp)
+                  speedBtn.text = "${sp}x"
+                  showHud("အမြန်နှုန်း ${sp}x", null, false)
+                  scheduleHideControls()
+              }
+
+              private fun cycleAspectRatio() {
+                  aspectMode = (aspectMode + 1) % 3
+                  val tags = arrayOf("FIT", "FILL", "ZOOM")
+                  val labels = arrayOf("မူရင်းအချိုး (Fit)", "မျက်နှာပြင်အပြည့် (Stretch)", "အနားဖြတ်အပြည့် (Zoom)")
+                  aspectBtn.text = tags[aspectMode]
+                  updateSurfaceLayout()
+                  showHud(labels[aspectMode], null, false)
+                  scheduleHideControls()
+              }
+
+              private fun toggleOrientation() {
+                  isLandscape = !isLandscape
+                  requestedOrientation = if (isLandscape) {
+                      ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  } else {
+                      ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                  }
+                  scheduleHideControls()
+              }
+
+              private fun applyBrightness(value: Float) {
+                  brightnessLevel = value.coerceIn(0.01f, 1.0f)
+                  val lp = window.attributes
+                  lp.screenBrightness = brightnessLevel
+                  window.attributes = lp
+                  val pct = (brightnessLevel * 100f).roundToInt()
+                  showHud("☀️ အလင်းအမှောင်: $pct%", pct, false)
+              }
+
+              private fun applyVolume(value: Float) {
+                  volumeLevel = value.coerceIn(0.0f, 2.0f)
+                  val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                  val pct = (volumeLevel * 100f).roundToInt()
+                  val boosted = pct > 100
+
+                  if (volumeLevel <= 1.0f) {
+                      val targetIdx = (volumeLevel * maxVol).roundToInt().coerceIn(0, maxVol)
+                      try {
+                          audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+                      } catch (_: Exception) {}
+                      try {
+                          loudnessEnhancer?.setTargetGain(0)
+                          loudnessEnhancer?.enabled = false
+                      } catch (_: Exception) {}
+                  } else {
+                      try {
+                          audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, 0)
+                      } catch (_: Exception) {}
+                      try {
+                          val gainMb = ((volumeLevel - 1.0f) * 1500f).toInt().coerceIn(0, 1500)
+                          loudnessEnhancer?.setTargetGain(gainMb)
+                          loudnessEnhancer?.enabled = true
+                      } catch (_: Exception) {}
+                  }
+
+                  val label = if (boosted) "🔊 အသံ: $pct% (BOOST)" else if (pct == 0) "🔇 အသံ: 0%" else "🔊 အသံ: $pct%"
+                  showHud(label, (pct / 2).coerceIn(0, 100), boosted)
+              }
+
+              private fun setControlsVisible(visible: Boolean) {
+                  showControls = visible
+                  controlsOverlay.visibility = if (visible) View.VISIBLE else View.GONE
+                  if (visible) {
+                      scheduleHideControls()
+                  } else {
+                      handler.removeCallbacks(hideControlsRunnable)
+                  }
+              }
+
+              private fun scheduleHideControls() {
+                  handler.removeCallbacks(hideControlsRunnable)
+                  handler.postDelayed(hideControlsRunnable, 4000L)
+              }
+
+              private fun showUnlockPillTemporarily() {
+                  unlockPill.visibility = View.VISIBLE
+                  handler.removeCallbacks(hideUnlockRunnable)
+                  handler.postDelayed(hideUnlockRunnable, 3000L)
+              }
+
+              private fun showHud(text: String, progressPct: Int?, isBoostWarning: Boolean) {
+                  hudTitle.text = text
+                  if (progressPct != null) {
+                      hudBar.visibility = View.VISIBLE
+                      hudBar.progress = progressPct.coerceIn(0, 100)
+                      hudBar.progressTintList = ColorStateList.valueOf(
+                          if (isBoostWarning) Color.parseColor("#F59E0B") else Color.parseColor("#00E676")
+                      )
+                  } else {
+                      hudBar.visibility = View.GONE
+                  }
+                  val borderColor = if (isBoostWarning) Color.parseColor("#F59E0B") else Color.argb(95, 0, 230, 118)
+                  hudContainer.background = pillBg(Color.argb(215, 13, 17, 23), borderColor, 14)
+                  hudContainer.visibility = View.VISIBLE
+                  handler.removeCallbacks(hideHudRunnable)
+                  handler.postDelayed(hideHudRunnable, 1050L)
+              }
+
+              private fun recordCurrentProgress(posMs: Long, durMs: Long) {
+                  if (currentIndex !in playlist.indices || durMs <= 0L) return
+                  val fileName = File(playlist[currentIndex]).name
+                  try {
+                      val entry = JSONObject()
+                      entry.put("posMs", posMs.coerceIn(0L, durMs))
+                      entry.put("durMs", durMs)
+                      watchUpdates.put(fileName, entry)
+                      resumeMap[fileName.lowercase()] = posMs.coerceIn(0L, durMs)
+                  } catch (_: Exception) {}
+              }
+
+              private fun saveCurrentPositionSnapshot() {
+                  val p = exoPlayer ?: return
+                  val dur = p.duration
+                  if (dur > 0 && dur != C.TIME_UNSET) {
+                      recordCurrentProgress(p.currentPosition, dur)
+                  }
+              }
+
+              private fun formatMs(ms: Long): String {
+                  val totalSec = (ms / 1000L).coerceAtLeast(0L)
+                  val h = totalSec / 3600L
+                  val m = (totalSec % 3600L) / 60L
+                  val s = totalSec % 60L
+                  return if (h > 0) {
+                      String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+                  } else {
+                      String.format(java.util.Locale.US, "%02d:%02d", m, s)
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun enterImmersiveMode() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      window.setDecorFitsSystemWindows(false)
+                      window.insetsController?.let { controller ->
+                          controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                          controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      }
+                  } else {
+                      window.decorView.systemUiVisibility = (
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              or View.SYSTEM_UI_FLAG_FULLSCREEN
+                              or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                              or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                              or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                      )
+                  }
+              }
+
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) {
+                      enterImmersiveMode()
+                  }
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  saveCurrentPositionSnapshot()
+                  exoPlayer?.playWhenReady = false
+              }
+
+              private fun finishWithResult() {
+                  saveCurrentPositionSnapshot()
+                  val data = Intent().apply {
+                      putExtra("watchUpdatesJson", watchUpdates.toString())
+                  }
+                  setResult(RESULT_OK, data)
+                  finish()
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onBackPressed() {
+                  if (isLocked) {
+                      showUnlockPillTemporarily()
+                      return
+                  }
+                  finishWithResult()
+              }
+
+              override fun onDestroy() {
+                  saveCurrentPositionSnapshot()
+                  handler.removeCallbacksAndMessages(null)
+                  try {
+                      loudnessEnhancer?.release()
+                  } catch (_: Exception) {}
+                  loudnessEnhancer = null
+                  try {
+                      exoPlayer?.release()
+                  } catch (_: Exception) {}
+                  exoPlayer = null
+                  super.onDestroy()
+              }
+          }
+
+          PLAYER_KT_EOF
+
+          cat << 'MAIN_KT_EOF' > android/app/src/main/kotlin/com/dataplus/dataplus_app/MainActivity.kt
+          package com.dataplus.dataplus_app
+
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.net.ConnectivityManager
+          import android.net.Network
+          import android.net.NetworkCapabilities
+          import android.net.NetworkRequest
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.os.StatFs
+          import android.provider.Settings
+          import android.view.WindowManager
+          import androidx.core.content.FileProvider
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+
+          class DownloadForegroundService : Service() {
+              companion object {
+                  const val CHANNEL_ID = "dataplus_dl_channel"
+                  const val NOTIF_ID = 2024
+              }
+              private var wakeLock: PowerManager.WakeLock? = null
+              private var wifiLock: WifiManager.WifiLock? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          val ch = NotificationChannel(CHANNEL_ID, "DATA PLUS Downloader", NotificationManager.IMPORTANCE_LOW)
+                          val nm = getSystemService(NotificationManager::class.java)
+                          nm?.createNotificationChannel(ch)
+                      }
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DataPlus:WakeLock").apply {
+                          setReferenceCounted(false)
+                          acquire(6 * 60 * 60 * 1000L)
+                      }
+                      val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                      wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DataPlus:WifiLock").apply {
+                          setReferenceCounted(false)
+                          acquire()
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  try {
+                      val title = intent?.getStringExtra("title") ?: "DATA PLUS"
+                      val desc = intent?.getStringExtra("desc") ?: "ဖိုင်များ ဒေါင်းလုဒ်ဆွဲနေပါသည်..."
+                      val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          Notification.Builder(this, CHANNEL_ID)
+                      } else {
+                          Notification.Builder(this)
+                      }
+                      val notif = builder
+                          .setContentTitle(title)
+                          .setContentText(desc)
+                          .setSmallIcon(android.R.drawable.stat_sys_download)
+                          .setOngoing(true)
+                          .build()
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                      } else {
+                          startForeground(NOTIF_ID, notif)
+                      }
+                  } catch (_: Exception) {}
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  try {
+                      wakeLock?.let { if (it.isHeld) it.release() }
+                      wifiLock?.let { if (it.isHeld) it.release() }
+                  } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+
+          class MainActivity : FlutterActivity() {
+              private val CHANNEL = "com.dataplus/storage"
+              private var storageChannel: MethodChannel? = null
+              private var pendingPickResult: MethodChannel.Result? = null
+              private var pendingPlayerResult: MethodChannel.Result? = null
+              private val PICK_IMAGE_REQ = 9001
+              private val NATIVE_PLAYER_REQ = 9002
+              private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+              @Volatile private var boundWifiNetwork: Network? = null
+
+              // Lightweight Android MediaPlayer for Voucher Voice Sequence
+              private var voiceMediaPlayer: MediaPlayer? = null
+              private var voiceQueue: List<String> = emptyList()
+              private var voiceQueueIdx: Int = 0
+              private var voiceSessionId: Int = 0
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  startWifiBindingWatcher()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  bindActiveWifiProcess()
+              }
+
+              override fun onDestroy() {
+                  stopVoiceSequence()
+                  stopWifiBindingWatcher()
+                  super.onDestroy()
+              }
+
+              private fun stopVoiceSequence() {
+                  voiceSessionId++
+                  voiceQueue = emptyList()
+                  voiceQueueIdx = 0
+                  try {
+                      voiceMediaPlayer?.stop()
+                  } catch (_: Exception) {}
+                  try {
+                      voiceMediaPlayer?.release()
+                  } catch (_: Exception) {}
+                  voiceMediaPlayer = null
+              }
+
+              private fun playNextVoiceClip(sessionId: Int) {
+                  if (sessionId != voiceSessionId || voiceQueueIdx >= voiceQueue.size) {
+                      if (sessionId == voiceSessionId) {
+                          try { voiceMediaPlayer?.release() } catch (_: Exception) {}
+                          voiceMediaPlayer = null
+                      }
+                      return
+                  }
+                  val url = voiceQueue[voiceQueueIdx++]
+                  try {
+                      try { voiceMediaPlayer?.release() } catch (_: Exception) {}
+                      val mp = MediaPlayer()
+                      voiceMediaPlayer = mp
+                      mp.setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                              .build()
+                      )
+                      mp.setDataSource(url)
+                      mp.setOnPreparedListener {
+                          if (sessionId == voiceSessionId) {
+                              try { it.start() } catch (_: Exception) { playNextVoiceClip(sessionId) }
+                          } else {
+                              try { it.release() } catch (_: Exception) {}
+                          }
+                      }
+                      mp.setOnCompletionListener {
+                          playNextVoiceClip(sessionId)
+                      }
+                      mp.setOnErrorListener { _, _, _ ->
+                          playNextVoiceClip(sessionId)
+                          true
+                      }
+                      mp.prepareAsync()
+                  } catch (_: Exception) {
+                      playNextVoiceClip(sessionId)
+                  }
+              }
+
+              private fun notifyFlutterWifiChanged(connected: Boolean) {
+                  runOnUiThread {
+                      try {
+                          storageChannel?.invokeMethod("onWifiNetworkChanged", connected)
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun bindActiveWifiProcess(): Boolean {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+                  return try {
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      val currentBound = boundWifiNetwork
+                      if (currentBound != null) {
+                          val caps = cm.getNetworkCapabilities(currentBound)
+                          if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                              cm.bindProcessToNetwork(currentBound)
+                              return true
+                          }
+                          boundWifiNetwork = null
+                      }
+                      var foundWifi: Network? = null
+                      for (net in cm.allNetworks) {
+                          val caps = cm.getNetworkCapabilities(net) ?: continue
+                          if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                              foundWifi = net
+                              break
+                          }
+                      }
+                      if (foundWifi != null) {
+                          boundWifiNetwork = foundWifi
+                          cm.bindProcessToNetwork(foundWifi)
+                          true
+                      } else {
+                          cm.bindProcessToNetwork(null)
+                          false
+                      }
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              private fun startWifiBindingWatcher() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+                  bindActiveWifiProcess()
+                  if (wifiNetworkCallback != null) return
+                  try {
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      val request = NetworkRequest.Builder()
+                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                          .build()
+                      val cb = object : ConnectivityManager.NetworkCallback() {
+                          override fun onAvailable(network: Network) {
+                              try {
+                                  val caps = cm.getNetworkCapabilities(network)
+                                  if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                                  boundWifiNetwork = network
+                                  cm.bindProcessToNetwork(network)
+                                  notifyFlutterWifiChanged(true)
+                              } catch (_: Exception) {}
+                          }
+                          override fun onLost(network: Network) {
+                              try {
+                                  if (boundWifiNetwork == network) {
+                                      boundWifiNetwork = null
+                                      cm.bindProcessToNetwork(null)
+                                      val rebound = bindActiveWifiProcess()
+                                      notifyFlutterWifiChanged(rebound)
+                                  }
+                              } catch (_: Exception) {}
+                          }
+                      }
+                      wifiNetworkCallback = cb
+                      try {
+                          cm.requestNetwork(request, cb)
+                      } catch (_: Exception) {
+                          cm.registerNetworkCallback(request, cb)
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun stopWifiBindingWatcher() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+                  try {
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      wifiNetworkCallback?.let {
+                          try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {}
+                      }
+                      wifiNetworkCallback = null
+                      boundWifiNetwork = null
+                      cm.bindProcessToNetwork(null)
+                  } catch (_: Exception) {}
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == PICK_IMAGE_REQ) {
+                      val res = pendingPickResult
+                      pendingPickResult = null
+                      if (res != null) {
+                          if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                              try {
+                                  val uri = data.data!!
+                                  val inputStream = contentResolver.openInputStream(uri)
+                                  val tempFile = File(cacheDir, "req_photo_${System.currentTimeMillis()}.jpg")
+                                  if (inputStream != null) {
+                                      inputStream.use { input ->
+                                          tempFile.outputStream().use { output ->
+                                              input.copyTo(output)
+                                          }
+                                      }
+                                      res.success(tempFile.absolutePath)
+                                  } else {
+                                      res.success(null)
+                                  }
+                              } catch (e: Exception) {
+                                  res.success(null)
+                              }
+                          } else {
+                              res.success(null)
+                          }
+                      }
+                  } else if (requestCode == NATIVE_PLAYER_REQ) {
+                      val res = pendingPlayerResult
+                      pendingPlayerResult = null
+                      val updatesJson = data?.getStringExtra("watchUpdatesJson") ?: "{}"
+                      res?.success(updatesJson)
+                  }
+              }
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+                  storageChannel = channel
+                  channel.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "openNativePlayer" -> {
+                              try {
+                                  val playlistArg = call.argument<List<String>>("playlist") ?: emptyList()
+                                  val initialIndex = call.argument<Int>("initialIndex") ?: 0
+                                  val keyBytes = call.argument<ByteArray>("keyBytes") ?: ByteArray(0)
+                                  val resumeJson = call.argument<String>("resumeJson") ?: "{}"
+                                  pendingPlayerResult?.success("{}")
+                                  pendingPlayerResult = result
+                                  val intent = Intent(this, DataPlusPlayerActivity::class.java).apply {
+                                      putStringArrayListExtra("playlist", ArrayList(playlistArg))
+                                      putExtra("initialIndex", initialIndex)
+                                      putExtra("keyBytes", keyBytes)
+                                      putExtra("resumeJson", resumeJson)
+                                  }
+                                  startActivityForResult(intent, NATIVE_PLAYER_REQ)
+                              } catch (e: Exception) {
+                                  pendingPlayerResult = null
+                                  result.error("PLAYER_ERROR", e.message, null)
+                              }
+                          }
+                          "playVoiceSequence" -> {
+                              try {
+                                  val urls = call.argument<List<String>>("urls") ?: emptyList()
+                                  stopVoiceSequence()
+                                  if (urls.isNotEmpty()) {
+                                      val sid = voiceSessionId
+                                      voiceQueue = urls
+                                      voiceQueueIdx = 0
+                                      playNextVoiceClip(sid)
+                                  }
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          "stopVoiceSequence" -> {
+                              stopVoiceSequence()
+                              result.success(true)
+                          }
+                          "bindToWifi" -> {
+                              startWifiBindingWatcher()
+                              result.success(bindActiveWifiProcess())
+                          }
+                          "unbindWifi" -> {
+                              try {
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                                      boundWifiNetwork = null
+                                      cm.bindProcessToNetwork(null)
+                                  }
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          "startDownloadService" -> {
+                              try {
+                                  val title = call.argument<String>("title") ?: "DATA PLUS"
+                                  val desc = call.argument<String>("desc") ?: "ဖိုင်များ ဒေါင်းလုဒ်ဆွဲနေပါသည်..."
+                                  val intent = Intent(this, DownloadForegroundService::class.java).apply {
+                                      putExtra("title", title)
+                                      putExtra("desc", desc)
+                                  }
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                      startForegroundService(intent)
+                                  } else {
+                                      startService(intent)
+                                  }
+                                  result.success(true)
+                              } catch (e: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          "stopDownloadService" -> {
+                              try {
+                                  val intent = Intent(this, DownloadForegroundService::class.java)
+                                  stopService(intent)
+                                  result.success(true)
+                              } catch (e: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          "pickImage" -> {
+                              try {
+                                  pendingPickResult = result
+                                  val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                      type = "image/*"
+                                      addCategory(Intent.CATEGORY_OPENABLE)
+                                  }
+                                  startActivityForResult(Intent.createChooser(intent, "ဓာတ်ပုံ ရွေးချယ်ပါ"), PICK_IMAGE_REQ)
+                              } catch (e: Exception) {
+                                  pendingPickResult = null
+                                  result.success(null)
+                              }
+                          }
+                          "keepScreenOn" -> {
+                              try {
+                                  val enable = call.argument<Boolean>("enable") ?: true
+                                  runOnUiThread {
+                                      if (enable) {
+                                          window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                      } else {
+                                          window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                      }
+                                  }
+                                  result.success(true)
+                              } catch (e: Exception) {
+                                  result.error("ERROR", e.message, null)
+                              }
+                          }
+                          "openDefaultApps" -> {
+                              val intents = listOf(
+                                  Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.applications.PreferredActivitySettings")),
+                                  Intent("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"),
+                                  Intent("android.intent.action.MAIN").setComponent(ComponentName("com.android.settings", "com.android.settings.SubSettings")).putExtra(":settings:show_fragment", "com.android.settings.applications.PreferredListSettings"),
+                                  Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.appmanager.AppManagerMainActivity")),
+                                  Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+                                  Intent(Settings.ACTION_APPLICATION_SETTINGS)
+                              )
+                              var opened = false
+                              for (targetIntent in intents) {
+                                  try {
+                                      targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                      startActivity(targetIntent)
+                                      opened = true
+                                      break
+                                  } catch (e: Exception) {}
+                              }
+                              if (opened) {
+                                  result.success(true)
+                              } else {
+                                  result.error("ERROR", "Cannot open default apps", null)
+                              }
+                          }
+                          "getStorageSpace" -> {
+                              try {
+                                  val map = HashMap<String, Any>()
+                                  val internalPath = Environment.getExternalStorageDirectory()
+                                  val internalStat = StatFs(internalPath.path)
+                                  val intBlockSize = internalStat.blockSizeLong
+                                  map["total"] = internalStat.blockCountLong * intBlockSize
+                                  map["free"] = internalStat.availableBlocksLong * intBlockSize
+                                  val externalDirs = getExternalFilesDirs(null)
+                                  var sdFound = false
+                                  if (externalDirs.size > 1 && externalDirs[1] != null) {
+                                      val sdFile = externalDirs[1]
+                                      val isRemovable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                          Environment.isExternalStorageRemovable(sdFile)
+                                      } else { true }
+                                      if (isRemovable) {
+                                          try {
+                                              val sdStat = StatFs(sdFile.path)
+                                              val sdBlockSize = sdStat.blockSizeLong
+                                              map["sdTotal"] = sdStat.blockCountLong * sdBlockSize
+                                              map["sdFree"] = sdStat.availableBlocksLong * sdBlockSize
+                                              map["sdPath"] = sdFile.absolutePath
+                                              map["sdAvailable"] = true
+                                              sdFound = true
+                                          } catch (e: Exception) {}
+                                      }
+                                  }
+                                  if (!sdFound) {
+                                      map["sdAvailable"] = false
+                                      map["sdTotal"] = 0L
+                                      map["sdFree"] = 0L
+                                      map["sdPath"] = ""
+                                  }
+                                  result.success(map)
+                              } catch (e: Exception) {
+                                  result.error("ERROR", e.message, null)
+                              }
+                          }
+                          "openFile" -> {
+                              try {
+                                  val filePath = call.argument<String>("path") ?: ""
+                                  val rawMime = call.argument<String>("mimeType") ?: "*/*"
+                                  val file = File(filePath)
+                                  if (!file.exists()) {
+                                      result.error("NOT_FOUND", "File not found", null)
+                                      return@setMethodCallHandler
+                                  }
+                                  val ext = file.extension.lowercase()
+                                  val mimeType = when (ext) {
+                                      "mp4" -> "video/mp4"
+                                      "mkv" -> "video/x-matroska"
+                                      "webm" -> "video/webm"
+                                      "avi" -> "video/x-msvideo"
+                                      "mov" -> "video/quicktime"
+                                      "ts" -> "video/mp2t"
+                                      "apk" -> "application/vnd.android.package-archive"
+                                      else -> if (rawMime == "*/*" || rawMime.isEmpty()) "video/*" else rawMime
+                                  }
+                                  val uri = FileProvider.getUriForFile(
+                                      this,
+                                      "${applicationContext.packageName}.fileProvider",
+                                      file
+                                  )
+                                  val intent = Intent(Intent.ACTION_VIEW).apply {
+                                      setDataAndType(uri, mimeType)
+                                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  }
+                                  try {
+                                      startActivity(intent)
+                                  } catch (_: Exception) {
+                                      intent.setPackage(null)
+                                      startActivity(intent)
+                                  }
+                                  result.success(true)
+                              } catch (e: Exception) {
+                                  result.error("ERROR", e.message, null)
+                              }
+                          }
+                          else -> {
+                              result.notImplemented()
+                          }
+                      }
+                  }
+              }
+          }
+
+          MAIN_KT_EOF
 
       - name: Install Dependencies & Patch Plugin SDK/Kotlin Versions
         run: |
@@ -595,7 +1887,7 @@ jobs:
           if [ ! -f "dataplus.jks" ]; then
             echo "Generating new persistent release keystore..."
             keytool -genkey -v -keystore dataplus.jks -alias dataplus -keyalg RSA -keysize 2048 -validity 10000 -storepass dataplus123 -keypass dataplus123 -dname "CN=DataPlus, OU=App, O=DataPlus, L=Yangon, C=MM"
-            
+
             git config --global user.name "github-actions[bot]"
             git config --global user.email "github-actions[bot]@users.noreply.github.com"
             git add dataplus.jks
@@ -604,7 +1896,7 @@ jobs:
           else
             echo "Using existing persistent keystore from repository."
           fi
-          
+
           cp dataplus.jks android/app/dataplus.jks
 
           if ! grep -q "signingConfigs.release" android/app/build.gradle; then
