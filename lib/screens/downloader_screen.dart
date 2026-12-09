@@ -1350,6 +1350,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     if (targetIndex == -1) targetIndex = 0;
 
     if (!mounted) return;
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => DataPlusVideoPlayerScreen(
@@ -2461,11 +2463,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 }
 
 // ============================================================================
-// 🎬 DATA PLUS ALL-FORMAT MX-STYLE PLAYER (MEDIA_KIT / LIBMPV + 4KB XOR DECRYPT)
-//    • Supports MP4, MKV, AVI, MOV, FLV, WMV, H.264 8/10-bit, H.265, AC3, DTS
-//    • Real Hardware Screen Brightness (0% - 100%) via Android Window Brightness
-//    • System Volume (0% - 100%) + MX-style SW Audio Boost (101% - 200%)
-//    • HW/SW Decoder Toggle + Audio/Subtitle Track Selector + Playlist Prev/Next
+// 🎬 DATA PLUS LIGHTWEIGHT HARDWARE PLAYER (MEDIA_KIT / LIBMPV + 4KB XOR DECRYPT)
+//    • Zero-subtitle, low-RAM MediaCodec HW+ playback tailored for phones & tablets
+//    • Real Hardware Screen Brightness (0% - 100%) + Volume Boost (0% - 200%)
+//    • HW/SW Decoder Toggle + Speed Control + Aspect Ratio + Playlist Prev/Next
 // ============================================================================
 class DataPlusVideoPlayerScreen extends StatefulWidget {
   final List<File> playlist;
@@ -2498,8 +2499,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   Duration _duration = Duration.zero;
   final ValueNotifier<Duration> _positionNotifier = ValueNotifier<Duration>(Duration.zero);
   DateTime _lastUiPositionTick = DateTime.fromMillisecondsSinceEpoch(0);
-  Tracks _tracks = const Tracks();
-  Track _activeTrack = const Track();
 
   bool _showControls = true;
   bool _isLocked = false;
@@ -2510,15 +2509,15 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   int _aspectMode = 0; // 0 = Fit, 1 = Stretch, 2 = Zoom
   double _playbackSpeed = 1.0;
 
-  // 🔊 MX-style Volume: 0.0..1.0 = System Volume (0-100%), 1.0..2.0 = SW Boost (101-200%)
+  // 🔊 Volume: 0.0..1.0 = System Volume (0-100%), 1.0..2.0 = SW Boost (101-200%)
   double _volumeLevel = 1.0;
   bool _hasNativeSystemVolume = false;
 
-  // ☀️ MX-style Hardware Brightness: 0.01..1.0 (0% - 100% real screen brightness)
+  // ☀️ Hardware Brightness: 0.01..1.0 (0% - 100%)
   double _brightness = 0.7;
   bool _hasNativeBrightness = false;
 
-  // Center / Side HUD
+  // Center HUD
   String? _centerHudText;
   IconData? _centerHudIcon;
   double? _hudBarValue; // 0.0..1.0 for brightness, 0.0..2.0 for volume
@@ -2534,10 +2533,14 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   @override
   void initState() {
     super.initState();
+    // Free cached poster bitmaps from RAM before allocating MediaCodec video surfaces
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+
     _currentIndex = widget.initialIndex;
     _player = Player(
       configuration: const PlayerConfiguration(
-        bufferSize: 32 * 1024 * 1024, // 32 MiB smooth demuxer buffer
+        bufferSize: 16 * 1024 * 1024, // 16 MiB balanced buffer for low/mid-RAM phones
       ),
     );
     _videoController = VideoController(_player);
@@ -2562,20 +2565,26 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
         await native.setProperty('volume-max', '200');
         await native.setProperty(
           'hwdec',
-          _useHardwareDecode ? 'mediacodec,mediacodec-copy,auto' : 'no',
+          _useHardwareDecode ? 'mediacodec,mediacodec-copy' : 'no',
         );
         await native.setProperty('hwdec-codecs', 'all');
+        // Completely disable subtitle & embedded cover-art tracks to prevent phone stutter
+        await native.setProperty('sid', 'no');
+        await native.setProperty('sub-auto', 'no');
+        await native.setProperty('sub-visibility', 'no');
+        await native.setProperty('audio-display', 'no');
+        await native.setProperty('video-sync', 'audio');
+        await native.setProperty('framedrop', 'vo');
         await native.setProperty('vd-lavc-fast', 'yes');
         await native.setProperty('vd-lavc-threads', '4');
         await native.setProperty(
           'vd-lavc-skiploopfilter',
           _useHardwareDecode ? 'default' : 'nonref',
         );
-        await native.setProperty('framedrop', 'vo');
         await native.setProperty('cache', 'yes');
-        await native.setProperty('demuxer-max-bytes', '33554432'); // 32 MiB forward cache
-        await native.setProperty('demuxer-max-back-bytes', '16777216'); // 16 MiB backward cache
-        await native.setProperty('demuxer-readahead-secs', '20');
+        await native.setProperty('demuxer-max-bytes', '16777216'); // 16 MiB forward cache
+        await native.setProperty('demuxer-max-back-bytes', '8388608'); // 8 MiB backward cache
+        await native.setProperty('demuxer-readahead-secs', '12');
       }
     } catch (_) {}
   }
@@ -2584,7 +2593,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     await WatchHistoryService().init();
     await _applyMpvPerformanceOptions();
 
-    // Read current Android hardware brightness via screen_brightness 1.0.1 (Flutter 3.24 compatible)
     try {
       final b = await ScreenBrightness().current;
       _hasNativeBrightness = true;
@@ -2600,7 +2608,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       }
     }
 
-    // Read current Android system media volume via flutter_volume_controller plugin (no MainActivity.kt needed)
     try {
       await FlutterVolumeController.updateShowSystemUI(false);
       final v = await FlutterVolumeController.getVolume();
@@ -2661,24 +2668,12 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       if (_duration > Duration.zero) {
         _saveCurrentWatchPosition(flushNow: false);
       }
-      // Update only the lightweight position ValueNotifier (throttled) instead of rebuilding
-      // the entire full-screen Video widget tree on every mpv position tick.
       final now = DateTime.now();
-      final minGapMs = _showControls ? 220 : 1000;
+      final minGapMs = _showControls ? 250 : 1000;
       if (now.difference(_lastUiPositionTick).inMilliseconds >= minGapMs) {
         _lastUiPositionTick = now;
         _positionNotifier.value = pos;
       }
-    }));
-
-    _subs.add(_player.stream.tracks.listen((tracks) {
-      if (!mounted) return;
-      setState(() => _tracks = tracks);
-    }));
-
-    _subs.add(_player.stream.track.listen((track) {
-      if (!mounted) return;
-      setState(() => _activeTrack = track);
     }));
 
     _subs.add(_player.stream.completed.listen((completed) {
@@ -2695,7 +2690,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
     _subs.add(_player.stream.error.listen((err) {
       if (!mounted || err.trim().isEmpty) return;
-      // Ignore benign mpv warnings; show only if video never initialized
       if (!_isReady && _duration == Duration.zero) {
         setState(() {
           _hasError = true;
@@ -2719,7 +2713,9 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       } catch (_) {}
     }
     _showHud(
-      _brightness <= 0.15 ? Icons.brightness_low_rounded : (_brightness >= 0.75 ? Icons.brightness_high_rounded : Icons.brightness_medium_rounded),
+      _brightness <= 0.15
+          ? Icons.brightness_low_rounded
+          : (_brightness >= 0.75 ? Icons.brightness_high_rounded : Icons.brightness_medium_rounded),
       "အလင်းအမှောင်: ${(_brightness * 100).round()}%",
       barValue: _brightness,
       isVolume: false,
@@ -2727,7 +2723,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   }
 
   Future<void> _applyVolume(double value) async {
-    _volumeLevel = value.clamp(0.0, 2.0); // 0% to 200% (MX Player Boost!)
+    _volumeLevel = value.clamp(0.0, 2.0);
     final int pct = (_volumeLevel * 100).round();
 
     if (_hasNativeSystemVolume) {
@@ -2740,10 +2736,9 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
         try {
           await FlutterVolumeController.setVolume(1.0);
         } catch (_) {}
-        await _setMpvVolume(_volumeLevel * 100.0); // 101..200% SW Boost
+        await _setMpvVolume(_volumeLevel * 100.0);
       }
     } else {
-      // Fallback: full 0..200% software amplification via libmpv
       await _setMpvVolume(_volumeLevel * 100.0);
     }
 
@@ -2825,6 +2820,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     });
 
     try {
+      await _applyMpvPerformanceOptions();
       final file = widget.playlist[_currentIndex];
       final localUrl = await DpStreamProxy().getPlayableUrl(file);
 
@@ -2937,115 +2933,12 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   }
 
   void _cycleSpeed() {
-    const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
     final nextIdx = (speeds.indexOf(_playbackSpeed) + 1) % speeds.length;
     _playbackSpeed = speeds[nextIdx];
     _player.setRate(_playbackSpeed);
     _showHud(Icons.speed_rounded, "အမြန်နှုန်း ${_playbackSpeed}x");
     _startHideTimer();
-  }
-
-  void _showAudioAndSubtitleSheet() {
-    _hideTimer?.cancel();
-    final audioList = _tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
-    final subList = _tracks.subtitle.where((t) => t.id != 'auto' && t.id != 'no').toList();
-
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: const Color(0xFF161B22),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                "🔊 အသံလိုင်း (Audio Track)",
-                style: TextStyle(color: Color(0xFF00E676), fontWeight: FontWeight.bold, fontSize: 13.5),
-              ),
-              const SizedBox(height: 4),
-              if (audioList.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 6),
-                  child: Text("မူရင်းအသံလိုင်း (Default)", style: TextStyle(color: Colors.white70, fontSize: 12)),
-                )
-              else
-                ...audioList.map((t) {
-                  final selected = _activeTrack.audio.id == t.id;
-                  final label = [
-                    if (t.title != null && t.title!.isNotEmpty) t.title!,
-                    if (t.language != null && t.language!.isNotEmpty) t.language!.toUpperCase(),
-                    'Track #${t.id}',
-                  ].join(' • ');
-                  return ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(
-                      selected ? Icons.radio_button_checked : Icons.radio_button_off,
-                      color: selected ? const Color(0xFF00E676) : Colors.white54,
-                      size: 18,
-                    ),
-                    title: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
-                    onTap: () {
-                      _player.setAudioTrack(t);
-                      Navigator.pop(ctx);
-                      _showHud(Icons.audiotrack_rounded, "Audio: $label");
-                    },
-                  );
-                }),
-              const Divider(color: Color(0xFF30363D), height: 18),
-              const Text(
-                "💬 စာတန်းထိုး (Subtitles)",
-                style: TextStyle(color: Color(0xFF58A6FF), fontWeight: FontWeight.bold, fontSize: 13.5),
-              ),
-              const SizedBox(height: 4),
-              ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(
-                  _activeTrack.subtitle.id == 'no' ? Icons.radio_button_checked : Icons.radio_button_off,
-                  color: _activeTrack.subtitle.id == 'no' ? const Color(0xFF00E676) : Colors.white54,
-                  size: 18,
-                ),
-                title: const Text("ပိတ်ထားမည် (Off)", style: TextStyle(color: Colors.white, fontSize: 12.5)),
-                onTap: () {
-                  _player.setSubtitleTrack(SubtitleTrack.no());
-                  Navigator.pop(ctx);
-                  _showHud(Icons.subtitles_off_rounded, "စာတန်းထိုး ပိတ်ထားသည်");
-                },
-              ),
-              ...subList.map((t) {
-                final selected = _activeTrack.subtitle.id == t.id;
-                final label = [
-                  if (t.title != null && t.title!.isNotEmpty) t.title!,
-                  if (t.language != null && t.language!.isNotEmpty) t.language!.toUpperCase(),
-                  'Sub #${t.id}',
-                ].join(' • ');
-                return ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(
-                    selected ? Icons.radio_button_checked : Icons.radio_button_off,
-                    color: selected ? const Color(0xFF00E676) : Colors.white54,
-                    size: 18,
-                  ),
-                  title: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
-                  onTap: () {
-                    _player.setSubtitleTrack(t);
-                    Navigator.pop(ctx);
-                    _showHud(Icons.subtitles_rounded, "Subtitle: $label");
-                  },
-                );
-              }),
-            ],
-          ),
-        ),
-      ),
-    ).then((_) => _startHideTimer());
   }
 
   String _formatDuration(Duration d) {
@@ -3075,6 +2968,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     }
     _positionNotifier.dispose();
     _player.dispose();
+    PaintingBinding.instance.imageCache.clear();
     _setKeepScreenOn(false);
     if (_hasNativeBrightness) {
       try {
@@ -3109,19 +3003,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               fit: _currentBoxFit,
               fill: Colors.black,
               wakelock: false,
-              subtitleViewConfiguration: const SubtitleViewConfiguration(
-                style: TextStyle(
-                  height: 1.35,
-                  fontSize: 22.0,
-                  color: Color(0xFFF0FE09),
-                  fontWeight: FontWeight.w600,
-                  shadows: [
-                    Shadow(offset: Offset(1.2, 1.2), blurRadius: 3.0, color: Colors.black),
-                  ],
-                ),
-                textAlign: TextAlign.center,
-                padding: EdgeInsets.fromLTRB(16, 0, 16, 28),
-              ),
+              subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
             )
           else
             Center(
@@ -3175,7 +3057,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               child: CircularProgressIndicator(color: Color(0xFF00E676)),
             ),
 
-          // Software dimming fallback only when native brightness channel is unavailable
           if (!_hasNativeBrightness && _brightness < 1.0)
             IgnorePointer(
               child: Container(
@@ -3210,7 +3091,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                 if (isLeftSide) {
                   _applyBrightness(_brightness + delta);
                 } else {
-                  // Right side: 0% to 200% (0.0 .. 2.0) for MX-style Boost
                   _applyVolume(_volumeLevel + (delta * 1.5));
                 }
               },
@@ -3239,7 +3119,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               child: const SizedBox.expand(),
             ),
 
-          // MX-style Center HUD (with Boost color indicator when Volume > 100%)
+          // Center HUD
           if (_centerHudText != null)
             Center(
               child: IgnorePointer(
@@ -3321,7 +3201,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
             ),
 
           if (!_isLocked && _showControls && !_hasError) ...[
-            // Top Controls Bar
+            // Clean Top Controls Bar (No Subtitle clutter)
             Positioned(
               top: 0,
               left: 0,
@@ -3356,13 +3236,12 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      // HW / SW Decoder Switch (MX Player style)
                       InkWell(
                         onTap: _toggleDecoder,
                         borderRadius: BorderRadius.circular(6),
                         child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          margin: const EdgeInsets.symmetric(horizontal: 3),
+                          margin: const EdgeInsets.symmetric(horizontal: 4),
                           decoration: BoxDecoration(
                             color: Colors.white12,
                             borderRadius: BorderRadius.circular(6),
@@ -3381,13 +3260,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                           ),
                         ),
                       ),
-                      // Audio / Subtitle Tracks
-                      IconButton(
-                        onPressed: _showAudioAndSubtitleSheet,
-                        tooltip: "Audio / Subtitles",
-                        icon: const Icon(Icons.subtitles_rounded, color: Colors.white, size: 20),
-                      ),
-                      // Playback Speed
                       TextButton.icon(
                         onPressed: _cycleSpeed,
                         style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6)),
@@ -3397,7 +3269,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                           style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
                         ),
                       ),
-                      // Screen Rotation
                       IconButton(
                         onPressed: _toggleOrientation,
                         tooltip: "မျက်နှာပြင် လှည့်မည်",
