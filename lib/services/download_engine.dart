@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dp_stream_proxy.dart';
 import 'watch_history_service.dart';
+import 'offline_cache_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -333,6 +334,7 @@ class DownloadEngine extends ChangeNotifier {
 
       final filename = _extractFilename(cleanUrl);
       final lowerName = filename.toLowerCase();
+      OfflineCacheService.instance.registerDownloadUrlPoster(filename, cleanUrl);
 
       if (downloads.any((d) =>
           (d.url == cleanUrl || d.name.toLowerCase() == lowerName) &&
@@ -426,6 +428,7 @@ class DownloadEngine extends ChangeNotifier {
         _cleanupTempFiles(p, dup.name);
       }
 
+      OfflineCacheService.instance.registerDownloadUrlPoster(dup.name, dup.url);
       downloads.add(DownloadItem(
         url: dup.url,
         name: dup.name,
@@ -448,9 +451,43 @@ class DownloadEngine extends ChangeNotifier {
       if (item.status == 'paused' || item.status == 'error') {
         item.status = 'queued';
         item.isPaused = false;
+        item.isCanceled = false;
         item.speed = '0.0 MB/s';
       }
+      if (item.status != 'finished') {
+        item.isSelected = false;
+      }
     }
+    notifyListeners();
+    if (!isDownloading) {
+      _startWorker();
+    }
+  }
+
+  /// Starts downloading ONLY the user-selected queue items, pausing all unselected items.
+  void startSelected(List<DownloadItem> selectedItems) {
+    if (selectedItems.isEmpty) return;
+    final selectedSet = selectedItems.toSet();
+
+    for (var item in downloads) {
+      if (item.status == 'finished') continue;
+      if (selectedSet.contains(item)) {
+        if (item.status != 'downloading') {
+          item.status = 'queued';
+          item.isPaused = false;
+          item.isCanceled = false;
+          item.speed = '0.0 MB/s';
+        }
+        item.isSelected = false;
+      } else {
+        if (item.status == 'queued' || item.status == 'downloading') {
+          item.status = 'paused';
+          item.isPaused = true;
+          item.speed = 'Paused';
+        }
+      }
+    }
+    activeTab.value = 'Queue';
     notifyListeners();
     if (!isDownloading) {
       _startWorker();
@@ -497,11 +534,15 @@ class DownloadEngine extends ChangeNotifier {
       notifyListeners();
     } else if (item.status == 'paused' || item.status == 'error') {
       item.isPaused = false;
+      item.isCanceled = false;
       item.status = 'queued';
       item.speed = 'Resuming...';
       activeTab.value = 'Queue';
       notifyListeners();
       if (!isDownloading) _startWorker();
+    } else if (item.status == 'queued') {
+      // Tapping Play on a specific queued item downloads that item immediately
+      startSelected([item]);
     }
   }
 
@@ -535,6 +576,7 @@ class DownloadEngine extends ChangeNotifier {
           _cleanupTempFiles(folder, item.name);
         }
         WatchHistoryService().removeByFileName(item.name);
+        OfflineCacheService.instance.removeThumbMapping(item.name);
       }
       downloads.remove(item);
     }
