@@ -6,10 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:android_intent_plus/flag.dart';
-import 'package:media_kit/media_kit.dart';
-import 'package:media_kit_video/media_kit_video.dart';
-import 'package:screen_brightness/screen_brightness.dart';
-import 'package:flutter_volume_controller/flutter_volume_controller.dart';
 import '../services/download_engine.dart';
 import '../services/dp_stream_proxy.dart';
 import '../services/watch_history_service.dart';
@@ -58,7 +54,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   bool _wasDownloading = false;
   bool _isVoucherShowing = false;
   bool _isDuplicateDialogShowing = false;
-  Player? _voicePlayer;
 
   // Watch Library state (Search & Long-Press multi-select mode)
   bool _isWatchSelectionMode = false;
@@ -407,46 +402,22 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         } catch (_) {}
       }
 
-      if (files.isEmpty || !mounted) return;
+      if (files.isEmpty || !mounted || !_isVoucherShowing) return;
 
-      await _stopVoicePlayback();
-      final player = Player();
-      _voicePlayer = player;
+      final List<String> fullUrls = files.map((f) {
+        final s = f.toString();
+        return s.startsWith('http') ? s : '$workingServer$s';
+      }).toList();
 
-      for (final relativeUrl in files) {
-        if (!_isVoucherShowing || !mounted || _voicePlayer != player) break;
-        final fullUrl = '$workingServer$relativeUrl';
-
-        try {
-          final done = Completer<void>();
-          late StreamSubscription<bool> sub;
-          sub = player.stream.completed.listen((completed) {
-            if (completed && !done.isCompleted) {
-              done.complete();
-            }
-          });
-          await player.open(Media(fullUrl), play: true);
-          await done.future.timeout(const Duration(seconds: 8), onTimeout: () {});
-          await sub.cancel();
-          await Future.delayed(const Duration(milliseconds: 60));
-        } catch (_) {}
-      }
-
-      if (_voicePlayer == player) {
-        _voicePlayer = null;
-        await player.dispose();
-      }
+      const channel = MethodChannel('com.dataplus/storage');
+      await channel.invokeMethod('playVoiceSequence', {'urls': fullUrls});
     } catch (_) {}
   }
 
   Future<void> _stopVoicePlayback() async {
     try {
-      final p = _voicePlayer;
-      _voicePlayer = null;
-      if (p != null) {
-        await p.stop();
-        await p.dispose();
-      }
+      const channel = MethodChannel('com.dataplus/storage');
+      await channel.invokeMethod('stopVoiceSequence');
     } catch (_) {}
   }
 
@@ -1294,7 +1265,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     }
   }
 
-  // 🌟 ကြည့်မည် Tab မှ ဗီဒီယိုများကို Built-in All-Format MediaKit Player ဖြင့်သာ ဖွင့်ခြင်း
+  // 🌟 ကြည့်မည် Tab မှ ဗီဒီယိုများကို Native Android ExoPlayer (Media3 + Direct 4KB XOR) ဖြင့် ဖွင့်ခြင်း
   Future<void> _openDownloadedFile(DownloadItem item) async {
     final finishedList = engine.downloads
         .where((d) => d.status == 'finished' && !d.name.toLowerCase().endsWith('.apk'))
@@ -1316,7 +1287,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       }
       if (!found) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('⚠️ ဖုန်းထဲတွင် ဖိုင်မတွေ့ရှိတော့ပါ။')));
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('⚠️ ဖုန်းထဲတွင် ဖိုင်မတွေ့ရှိတော့ပါ။')),
+          );
         }
         return;
       }
@@ -1328,7 +1301,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       return;
     }
 
-    final List<File> playlistFiles = [];
+    final List<String> playlistPaths = [];
+    final Map<String, int> resumePositions = {};
+    await watchHistory.init();
+
     for (var d in finishedList) {
       final fFolder = d.savePath.isNotEmpty ? d.savePath : engine.currentActivePath;
       var fFile = File('$fFolder/${d.name}');
@@ -1342,25 +1318,68 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         }
       }
       if (fFile.existsSync()) {
-        playlistFiles.add(fFile);
+        playlistPaths.add(fFile.path);
+        final wp = watchHistory.getProgress(d.name);
+        if (wp != null && wp.hasResumePoint) {
+          resumePositions[d.name.trim().toLowerCase()] = wp.posMs;
+        }
       }
     }
 
-    int targetIndex = playlistFiles.indexWhere((f) => f.path == file.path);
-    if (targetIndex == -1) targetIndex = 0;
+    int targetIndex = playlistPaths.indexOf(file.path);
+    if (targetIndex == -1) {
+      playlistPaths.insert(0, file.path);
+      final wp = watchHistory.getProgress(item.name);
+      if (wp != null && wp.hasResumePoint) {
+        resumePositions[item.name.trim().toLowerCase()] = wp.posMs;
+      }
+      targetIndex = 0;
+    }
 
+    final keyBytes = await DpStreamProxy().getDeviceKeyBytes();
     if (!mounted) return;
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => DataPlusVideoPlayerScreen(
-          playlist: playlistFiles,
-          initialIndex: targetIndex,
-        ),
-      ),
-    );
-    _updateOrientations();
+
+    try {
+      const channel = MethodChannel('com.dataplus/storage');
+      final dynamic resultJson = await channel.invokeMethod('openNativePlayer', {
+        'playlist': playlistPaths,
+        'initialIndex': targetIndex,
+        'keyBytes': keyBytes,
+        'resumeJson': jsonEncode(resumePositions),
+      });
+
+      if (resultJson is String && resultJson.trim().isNotEmpty) {
+        final decoded = jsonDecode(resultJson);
+        if (decoded is Map) {
+          decoded.forEach((fileName, info) {
+            if (info is Map) {
+              final int posMs = (info['posMs'] is num) ? (info['posMs'] as num).toInt() : 0;
+              final int durMs = (info['durMs'] is num) ? (info['durMs'] as num).toInt() : 0;
+              if (durMs > 0) {
+                watchHistory.updateProgress(
+                  fileName.toString(),
+                  Duration(milliseconds: posMs),
+                  Duration(milliseconds: durMs),
+                  flushNow: true,
+                );
+              }
+            }
+          });
+          watchHistory.flushSync();
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('⚠️ ဗီဒီယိုဖွင့်ရာတွင် အမှားဖြစ်ပေါ်ပါသည်: $e')),
+        );
+      }
+    }
+
+    if (mounted) {
+      _updateOrientations();
+      setState(() {});
+    }
   }
 
   // ==========================================================================
@@ -2458,1042 +2477,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         }
         return _buildQueueScreen(context);
       },
-    );
-  }
-}
-
-// ============================================================================
-// 🎬 DATA PLUS LIGHTWEIGHT HARDWARE PLAYER (MEDIA_KIT / LIBMPV + 4KB XOR DECRYPT)
-//    • Zero-copy MediaCodec HW+ decoding (smooth 1080p on phones & tablets)
-//    • Zero-rebuild HUD ValueNotifier (no setState() during horizontal/vertical swipe)
-//    • Coalesced keyframe seeking (hr-seek=no) for both Seek Bar & Swipe gestures
-// ============================================================================
-class _PlayerHudData {
-  final IconData icon;
-  final String text;
-  final double? barValue;
-  final bool isVolume;
-
-  const _PlayerHudData({
-    required this.icon,
-    required this.text,
-    this.barValue,
-    this.isVolume = false,
-  });
-}
-
-class DataPlusVideoPlayerScreen extends StatefulWidget {
-  final List<File> playlist;
-  final int initialIndex;
-
-  const DataPlusVideoPlayerScreen({
-    super.key,
-    required this.playlist,
-    required this.initialIndex,
-  });
-
-  @override
-  State<DataPlusVideoPlayerScreen> createState() => _DataPlusVideoPlayerScreenState();
-}
-
-class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
-  static const MethodChannel _platformChannel = MethodChannel('com.dataplus/storage');
-
-  late int _currentIndex;
-  late final Player _player;
-  late final VideoController _videoController;
-
-  bool _isReady = false;
-  bool _isPlaying = false;
-  bool _isBuffering = true;
-  bool _hasError = false;
-  String _errorText = '';
-
-  Duration _position = Duration.zero;
-  Duration _duration = Duration.zero;
-  final ValueNotifier<Duration> _positionNotifier = ValueNotifier<Duration>(Duration.zero);
-  DateTime _lastUiPositionTick = DateTime.fromMillisecondsSinceEpoch(0);
-
-  // Scrubbing / seek coalescing guards so rapid seeks never flood MediaCodec
-  bool _isScrubbing = false;
-  Timer? _seekCoalesceTimer;
-  Duration? _pendingCoalescedSeek;
-
-  bool _showControls = true;
-  bool _isLocked = false;
-  bool _isLandscape = true;
-  bool _useHardwareDecode = true;
-  Timer? _hideTimer;
-
-  int _aspectMode = 0; // 0 = Fit, 1 = Stretch, 2 = Zoom
-  double _playbackSpeed = 1.0;
-
-  // 🔊 Volume: 0.0..1.0 = System Volume (0-100%), 1.0..2.0 = SW Boost (101-200%)
-  double _volumeLevel = 1.0;
-  bool _hasNativeSystemVolume = false;
-
-  // ☀️ Hardware Brightness: 0.01..1.0 (0% - 100%)
-  double _brightness = 0.7;
-  bool _hasNativeBrightness = false;
-
-  // Lightweight ValueNotifier HUD (updates HUD overlay without rebuilding Video widget)
-  final ValueNotifier<_PlayerHudData?> _hudNotifier = ValueNotifier<_PlayerHudData?>(null);
-  Timer? _hudTimer;
-
-  Duration? _dragSeekTarget;
-  bool _didRestorePosition = false;
-  bool _isAdvancingNext = false;
-
-  final List<StreamSubscription> _subs = [];
-
-  @override
-  void initState() {
-    super.initState();
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-
-    _currentIndex = widget.initialIndex;
-    _player = Player(
-      configuration: const PlayerConfiguration(
-        bufferSize: 16 * 1024 * 1024, // 16 MiB balanced buffer
-      ),
-    );
-    _videoController = VideoController(_player);
-
-    _enterFullscreenLandscape();
-    _setKeepScreenOn(true);
-    _initNativeControlsAndStart();
-  }
-
-  void _saveCurrentWatchPosition({bool flushNow = false}) {
-    if (_duration <= Duration.zero || _currentIndex < 0 || _currentIndex >= widget.playlist.length) {
-      return;
-    }
-    final fileName = widget.playlist[_currentIndex].path.split('/').last;
-    WatchHistoryService().updateProgress(fileName, _position, _duration, flushNow: flushNow);
-  }
-
-  Future<void> _applyMpvPerformanceOptions() async {
-    try {
-      if (_player.platform is NativePlayer) {
-        final native = _player.platform as NativePlayer;
-        await native.setProperty('volume-max', '200');
-        // Zero-copy MediaCodec first (avoids CPU/RAM copy bottleneck on phones),
-        // with mediacodec-copy fallback for unusual codecs.
-        await native.setProperty(
-          'hwdec',
-          _useHardwareDecode ? 'mediacodec,mediacodec-copy,auto' : 'no',
-        );
-        await native.setProperty('hwdec-codecs', 'all');
-        // Instant keyframe seek (no heavy multi-frame decode lag on skip)
-        await native.setProperty('hr-seek', 'no');
-        await native.setProperty('hr-seek-framedrop', 'yes');
-        // Disable subtitle & embedded cover-art tracks
-        await native.setProperty('sid', 'no');
-        await native.setProperty('sub-auto', 'no');
-        await native.setProperty('sub-visibility', 'no');
-        await native.setProperty('audio-display', 'no');
-        await native.setProperty('framedrop', 'vo');
-        await native.setProperty('vd-lavc-fast', 'yes');
-        await native.setProperty('vd-lavc-threads', '4');
-        await native.setProperty(
-          'vd-lavc-skiploopfilter',
-          _useHardwareDecode ? 'default' : 'nonref',
-        );
-        await native.setProperty('cache', 'yes');
-        await native.setProperty('demuxer-max-bytes', '16777216'); // 16 MiB forward cache
-        await native.setProperty('demuxer-max-back-bytes', '8388608'); // 8 MiB backward cache
-        await native.setProperty('demuxer-readahead-secs', '12');
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _initNativeControlsAndStart() async {
-    await WatchHistoryService().init();
-    await _applyMpvPerformanceOptions();
-
-    try {
-      final b = await ScreenBrightness().current;
-      _hasNativeBrightness = true;
-      _brightness = b.clamp(0.05, 1.0);
-    } catch (_) {
-      try {
-        final b = await ScreenBrightness().system;
-        _hasNativeBrightness = true;
-        _brightness = b.clamp(0.05, 1.0);
-      } catch (_) {
-        _hasNativeBrightness = false;
-        _brightness = 1.0;
-      }
-    }
-
-    try {
-      await FlutterVolumeController.updateShowSystemUI(false);
-      final v = await FlutterVolumeController.getVolume();
-      if (v != null) {
-        _hasNativeSystemVolume = true;
-        _volumeLevel = v.clamp(0.0, 1.0);
-      }
-    } catch (_) {
-      _hasNativeSystemVolume = false;
-      _volumeLevel = 1.0;
-    }
-
-    _attachPlayerStreams();
-    await _loadCurrentVideo();
-  }
-
-  void _attachPlayerStreams() {
-    _subs.add(_player.stream.playing.listen((playing) {
-      if (!mounted) return;
-      setState(() => _isPlaying = playing);
-      if (!playing) {
-        _saveCurrentWatchPosition(flushNow: true);
-      } else if (_showControls) {
-        _startHideTimer();
-      }
-    }));
-
-    _subs.add(_player.stream.buffering.listen((buffering) {
-      if (!mounted) return;
-      setState(() => _isBuffering = buffering);
-    }));
-
-    _subs.add(_player.stream.duration.listen((dur) {
-      if (!mounted) return;
-      setState(() {
-        _duration = dur;
-        if (dur > Duration.zero) {
-          _isReady = true;
-        }
-      });
-      if (!_didRestorePosition && dur > const Duration(seconds: 10)) {
-        _didRestorePosition = true;
-        final fileName = widget.playlist[_currentIndex].path.split('/').last;
-        final wp = WatchHistoryService().getProgress(fileName);
-        if (wp != null && wp.hasResumePoint) {
-          final savedPos = Duration(milliseconds: wp.posMs);
-          if (savedPos > const Duration(seconds: 2) && savedPos < dur - const Duration(seconds: 5)) {
-            _performSingleSeek(savedPos);
-            _showHud(Icons.restore_rounded, "ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${_formatDuration(savedPos)})");
-          }
-        }
-      }
-    }));
-
-    _subs.add(_player.stream.position.listen((pos) {
-      if (!mounted) return;
-      if (_isScrubbing || _pendingCoalescedSeek != null) return;
-      _position = pos;
-      if (_duration > Duration.zero) {
-        _saveCurrentWatchPosition(flushNow: false);
-      }
-      final now = DateTime.now();
-      final minGapMs = _showControls ? 250 : 1000;
-      if (now.difference(_lastUiPositionTick).inMilliseconds >= minGapMs) {
-        _lastUiPositionTick = now;
-        _positionNotifier.value = pos;
-      }
-    }));
-
-    _subs.add(_player.stream.completed.listen((completed) {
-      if (!mounted || !completed || _isAdvancingNext) return;
-      if (_duration > Duration.zero) {
-        final fileName = widget.playlist[_currentIndex].path.split('/').last;
-        WatchHistoryService().markCompleted(fileName, _duration);
-      }
-      if (_currentIndex < widget.playlist.length - 1) {
-        _isAdvancingNext = true;
-        _playNext();
-      }
-    }));
-
-    _subs.add(_player.stream.error.listen((err) {
-      if (!mounted || err.trim().isEmpty) return;
-      if (!_isReady && _duration == Duration.zero) {
-        setState(() {
-          _hasError = true;
-          _errorText = err;
-        });
-      }
-    }));
-  }
-
-  Future<void> _setKeepScreenOn(bool enable) async {
-    try {
-      await _platformChannel.invokeMethod('keepScreenOn', {'enable': enable});
-    } catch (_) {}
-  }
-
-  Future<void> _applyBrightness(double value) async {
-    _brightness = value.clamp(0.01, 1.0);
-    if (_hasNativeBrightness) {
-      try {
-        await ScreenBrightness().setScreenBrightness(_brightness);
-      } catch (_) {}
-    } else {
-      if (mounted) setState(() {});
-    }
-    _showHud(
-      _brightness <= 0.15
-          ? Icons.brightness_low_rounded
-          : (_brightness >= 0.75 ? Icons.brightness_high_rounded : Icons.brightness_medium_rounded),
-      "အလင်းအမှောင်: ${(_brightness * 100).round()}%",
-      barValue: _brightness,
-      isVolume: false,
-    );
-  }
-
-  Future<void> _applyVolume(double value) async {
-    _volumeLevel = value.clamp(0.0, 2.0);
-    final int pct = (_volumeLevel * 100).round();
-
-    if (_hasNativeSystemVolume) {
-      if (_volumeLevel <= 1.0) {
-        try {
-          await FlutterVolumeController.setVolume(_volumeLevel);
-        } catch (_) {}
-        await _setMpvVolume(100.0);
-      } else {
-        try {
-          await FlutterVolumeController.setVolume(1.0);
-        } catch (_) {}
-        await _setMpvVolume(_volumeLevel * 100.0);
-      }
-    } else {
-      await _setMpvVolume(_volumeLevel * 100.0);
-    }
-
-    final bool isBoosted = pct > 100;
-    _showHud(
-      pct == 0 ? Icons.volume_off_rounded : (isBoosted ? Icons.campaign_rounded : Icons.volume_up_rounded),
-      isBoosted ? "အသံ: $pct% (BOOST)" : "အသံ: $pct%",
-      barValue: _volumeLevel,
-      isVolume: true,
-    );
-  }
-
-  Future<void> _setMpvVolume(double volPercent) async {
-    final clamped = volPercent.clamp(0.0, 200.0);
-    try {
-      if (_player.platform is NativePlayer) {
-        final native = _player.platform as NativePlayer;
-        await native.setProperty('volume-max', '200');
-        await native.setProperty('volume', clamped.toStringAsFixed(0));
-      } else {
-        await _player.setVolume(clamped.clamp(0.0, 100.0));
-      }
-    } catch (_) {
-      try {
-        await _player.setVolume(clamped.clamp(0.0, 100.0));
-      } catch (_) {}
-    }
-  }
-
-  Future<void> _toggleDecoder() async {
-    _useHardwareDecode = !_useHardwareDecode;
-    await _applyMpvPerformanceOptions();
-    if (mounted) {
-      setState(() {});
-      _showHud(
-        Icons.memory_rounded,
-        _useHardwareDecode ? "Decoder: HW+ (MediaCodec)" : "Decoder: SW (Software)",
-      );
-      _startHideTimer();
-    }
-  }
-
-  void _enterFullscreenLandscape() {
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
-  }
-
-  void _toggleOrientation() {
-    setState(() {
-      _isLandscape = !_isLandscape;
-    });
-    if (_isLandscape) {
-      SystemChrome.setPreferredOrientations([
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
-    } else {
-      SystemChrome.setPreferredOrientations([
-        DeviceOrientation.portraitUp,
-      ]);
-    }
-    _startHideTimer();
-  }
-
-  Future<void> _loadCurrentVideo() async {
-    _didRestorePosition = false;
-    _isAdvancingNext = false;
-    _isScrubbing = false;
-    _dragSeekTarget = null;
-    _seekCoalesceTimer?.cancel();
-    _pendingCoalescedSeek = null;
-
-    setState(() {
-      _isReady = false;
-      _isBuffering = true;
-      _hasError = false;
-      _errorText = '';
-      _position = Duration.zero;
-      _duration = Duration.zero;
-      _positionNotifier.value = Duration.zero;
-    });
-
-    try {
-      try {
-        await _player.stop();
-      } catch (_) {}
-      await DpStreamProxy().cancelActiveStreams();
-      await _applyMpvPerformanceOptions();
-
-      final file = widget.playlist[_currentIndex];
-      final localUrl = await DpStreamProxy().getPlayableUrl(file);
-
-      await _player.open(Media(localUrl), play: true);
-      await _player.setRate(_playbackSpeed);
-      if (_volumeLevel > 1.0) {
-        await _setMpvVolume(_volumeLevel * 100.0);
-      } else if (!_hasNativeSystemVolume) {
-        await _setMpvVolume(_volumeLevel * 100.0);
-      } else {
-        await _setMpvVolume(100.0);
-      }
-
-      if (mounted) {
-        setState(() => _isReady = true);
-        _startHideTimer();
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _hasError = true;
-          _errorText = e.toString();
-        });
-      }
-    }
-  }
-
-  void _playPrevious() {
-    if (_currentIndex > 0) {
-      _saveCurrentWatchPosition(flushNow: true);
-      _currentIndex--;
-      _loadCurrentVideo();
-    } else {
-      _showHud(Icons.skip_previous_rounded, "ပထမဆုံး ဇာတ်ကား ဖြစ်ပါသည်");
-    }
-  }
-
-  void _playNext() {
-    if (_currentIndex < widget.playlist.length - 1) {
-      _saveCurrentWatchPosition(flushNow: true);
-      _currentIndex++;
-      _loadCurrentVideo();
-    } else {
-      _showHud(Icons.skip_next_rounded, "နောက်ဆုံး ဇာတ်ကား ဖြစ်ပါသည်");
-    }
-  }
-
-  void _startHideTimer() {
-    _hideTimer?.cancel();
-    _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _isPlaying && !_isScrubbing) {
-        setState(() {
-          _showControls = false;
-        });
-      }
-    });
-  }
-
-  void _toggleControls() {
-    _positionNotifier.value = _position;
-    setState(() {
-      _showControls = !_showControls;
-    });
-    if (_showControls) {
-      _startHideTimer();
-    }
-  }
-
-  // Updates ONLY the lightweight _hudNotifier (zero setState on Video widget!)
-  void _showHud(IconData icon, String text, {double? barValue, bool isVolume = false}) {
-    _hudTimer?.cancel();
-    _hudNotifier.value = _PlayerHudData(
-      icon: icon,
-      text: text,
-      barValue: barValue,
-      isVolume: isVolume,
-    );
-    _hudTimer = Timer(const Duration(milliseconds: 950), () {
-      if (mounted) {
-        _hudNotifier.value = null;
-      }
-    });
-  }
-
-  void _performSingleSeek(Duration target) {
-    _seekCoalesceTimer?.cancel();
-    _pendingCoalescedSeek = null;
-    _position = target;
-    _positionNotifier.value = target;
-    _player.seek(target);
-  }
-
-  void _scheduleCoalescedSeek(Duration target) {
-    _position = target;
-    _positionNotifier.value = target;
-    _pendingCoalescedSeek = target;
-    _seekCoalesceTimer?.cancel();
-    _seekCoalesceTimer = Timer(const Duration(milliseconds: 220), () {
-      final dest = _pendingCoalescedSeek;
-      _pendingCoalescedSeek = null;
-      if (dest != null && mounted) {
-        _player.seek(dest);
-      }
-    });
-  }
-
-  void _seekRelative(Duration offset) {
-    if (!_isReady || _duration == Duration.zero) return;
-    final base = _pendingCoalescedSeek ?? _position;
-    var target = base + offset;
-    if (target < Duration.zero) target = Duration.zero;
-    if (target > _duration) target = _duration;
-    _scheduleCoalescedSeek(target);
-    _showHud(
-      offset.isNegative ? Icons.replay_10_rounded : Icons.forward_10_rounded,
-      "${offset.isNegative ? '-10s' : '+10s'} (${_formatDuration(target)})",
-    );
-    _startHideTimer();
-  }
-
-  void _cycleAspectRatio() {
-    setState(() {
-      _aspectMode = (_aspectMode + 1) % 3;
-    });
-    final labels = ['မူရင်းအချိုး (Fit)', 'မျက်နှာပြင်အပြည့် (Stretch)', 'အနားဖြတ်အပြည့် (Zoom)'];
-    _showHud(Icons.aspect_ratio_rounded, labels[_aspectMode]);
-    _startHideTimer();
-  }
-
-  void _cycleSpeed() {
-    const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
-    final nextIdx = (speeds.indexOf(_playbackSpeed) + 1) % speeds.length;
-    _playbackSpeed = speeds[nextIdx];
-    _player.setRate(_playbackSpeed);
-    _showHud(Icons.speed_rounded, "အမြန်နှုန်း ${_playbackSpeed}x");
-    _startHideTimer();
-  }
-
-  String _formatDuration(Duration d) {
-    final hours = d.inHours;
-    final minutes = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    if (hours > 0) {
-      return "$hours:$minutes:$seconds";
-    }
-    return "$minutes:$seconds";
-  }
-
-  BoxFit get _currentBoxFit {
-    if (_aspectMode == 1) return BoxFit.fill;
-    if (_aspectMode == 2) return BoxFit.cover;
-    return BoxFit.contain;
-  }
-
-  @override
-  void dispose() {
-    _saveCurrentWatchPosition(flushNow: true);
-    WatchHistoryService().flushSync();
-    _hideTimer?.cancel();
-    _hudTimer?.cancel();
-    _seekCoalesceTimer?.cancel();
-    for (final s in _subs) {
-      s.cancel();
-    }
-    _positionNotifier.dispose();
-    _hudNotifier.dispose();
-    DpStreamProxy().cancelActiveStreams();
-    try {
-      _player.stop();
-    } catch (_) {}
-    _player.dispose();
-    PaintingBinding.instance.imageCache.clear();
-    _setKeepScreenOn(false);
-    if (_hasNativeBrightness) {
-      try {
-        ScreenBrightness().resetScreenBrightness();
-      } catch (_) {}
-    }
-    if (_hasNativeSystemVolume) {
-      try {
-        FlutterVolumeController.updateShowSystemUI(true);
-      } catch (_) {}
-    }
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final size = MediaQuery.of(context).size;
-    final currentFile = widget.playlist[_currentIndex];
-    final title = currentFile.path.split('/').last;
-    final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds.toDouble() : 1.0;
-
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (!_hasError)
-            Video(
-              controller: _videoController,
-              controls: NoVideoControls,
-              fit: _currentBoxFit,
-              fill: Colors.black,
-              wakelock: false,
-              subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
-            )
-          else
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24.0),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.error_outline, color: Colors.orangeAccent, size: 48),
-                    const SizedBox(height: 12),
-                    const Text(
-                      "ဤဗီဒီယိုကို ဖွင့်ရာတွင် ပြဿနာဖြစ်ပေါ်နေပါသည်",
-                      style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      _errorText,
-                      style: const TextStyle(color: Colors.white54, fontSize: 11),
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ElevatedButton.icon(
-                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF1F6FEB)),
-                          onPressed: () {
-                            _useHardwareDecode = false;
-                            _loadCurrentVideo();
-                          },
-                          icon: const Icon(Icons.memory_rounded, color: Colors.white),
-                          label: const Text("SW Decoder ဖြင့် ပြန်ဖွင့်မည်", style: TextStyle(color: Colors.white)),
-                        ),
-                        const SizedBox(width: 10),
-                        OutlinedButton(
-                          onPressed: () => Navigator.of(context).pop(),
-                          child: const Text("ပြန်ထွက်မည်", style: TextStyle(color: Colors.white70)),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-          if (_isBuffering && !_hasError)
-            const Center(
-              child: CircularProgressIndicator(color: Color(0xFF00E676)),
-            ),
-
-          if (!_hasNativeBrightness && _brightness < 1.0)
-            IgnorePointer(
-              child: Container(
-                color: Colors.black.withOpacity(((1.0 - _brightness) * 0.82).clamp(0.0, 0.82)),
-              ),
-            ),
-
-          // Gesture layer (Tap, Double-tap Seek, Vertical Brightness/Volume Boost, Horizontal Swipe Seek)
-          if (!_hasError)
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _toggleControls,
-              onDoubleTapDown: (details) {
-                if (_isLocked) return;
-                final dx = details.localPosition.dx;
-                if (dx < size.width * 0.38) {
-                  _seekRelative(const Duration(seconds: -10));
-                } else if (dx > size.width * 0.62) {
-                  _seekRelative(const Duration(seconds: 10));
-                } else {
-                  _player.playOrPause();
-                  _showHud(
-                    _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    _isPlaying ? "ခေတ္တရပ်ထားသည်" : "ဆက်ဖွင့်နေသည်",
-                  );
-                }
-              },
-              onVerticalDragUpdate: (details) {
-                if (_isLocked) return;
-                final delta = -(details.primaryDelta ?? 0.0) / (size.height * 0.55);
-                final isLeftSide = details.localPosition.dx < size.width / 2;
-                if (isLeftSide) {
-                  _applyBrightness(_brightness + delta);
-                } else {
-                  _applyVolume(_volumeLevel + (delta * 1.5));
-                }
-              },
-              onHorizontalDragStart: (_) {
-                if (_isLocked || _duration == Duration.zero) return;
-                _isScrubbing = true;
-                _hideTimer?.cancel();
-                _dragSeekTarget = _pendingCoalescedSeek ?? _position;
-              },
-              onHorizontalDragUpdate: (details) {
-                if (_isLocked || _dragSeekTarget == null || _duration == Duration.zero) return;
-                final totalSec = _duration.inSeconds;
-                final seekDeltaSec = ((details.primaryDelta ?? 0.0) / size.width) * (totalSec > 600 ? 180 : 90);
-                final nextMillis = (_dragSeekTarget!.inMilliseconds + (seekDeltaSec * 1000).round())
-                    .clamp(0, _duration.inMilliseconds);
-                final previewTarget = Duration(milliseconds: nextMillis);
-                _dragSeekTarget = previewTarget;
-                _position = previewTarget;
-                _positionNotifier.value = previewTarget;
-                _showHud(
-                  (details.primaryDelta ?? 0.0) < 0 ? Icons.fast_rewind_rounded : Icons.fast_forward_rounded,
-                  "${_formatDuration(previewTarget)} / ${_formatDuration(_duration)}",
-                );
-              },
-              onHorizontalDragEnd: (_) {
-                _isScrubbing = false;
-                if (_isLocked || _dragSeekTarget == null) return;
-                final target = _dragSeekTarget!;
-                _dragSeekTarget = null;
-                _scheduleCoalescedSeek(target);
-                _startHideTimer();
-              },
-              onHorizontalDragCancel: () {
-                _isScrubbing = false;
-                _dragSeekTarget = null;
-                _startHideTimer();
-              },
-              child: const SizedBox.expand(),
-            ),
-
-          // Center HUD (isolated ValueListenableBuilder so swipes never rebuild Video widget)
-          ValueListenableBuilder<_PlayerHudData?>(
-            valueListenable: _hudNotifier,
-            builder: (context, hud, _) {
-              if (hud == null) return const SizedBox.shrink();
-              final bool isBoosted = hud.isVolume && (hud.barValue ?? 0) > 1.0;
-              return Center(
-                child: IgnorePointer(
-                  child: Container(
-                    width: hud.barValue != null ? 195 : null,
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withOpacity(0.78),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: isBoosted ? const Color(0xFFF59E0B) : Colors.white24,
-                      ),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          hud.icon,
-                          color: isBoosted ? const Color(0xFFF59E0B) : const Color(0xFF00E676),
-                          size: 34,
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          hud.text,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.bold,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        if (hud.barValue != null) ...[
-                          const SizedBox(height: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(4),
-                            child: LinearProgressIndicator(
-                              value: hud.isVolume
-                                  ? (hud.barValue! / 2.0).clamp(0.0, 1.0)
-                                  : hud.barValue!.clamp(0.0, 1.0),
-                              minHeight: 6,
-                              backgroundColor: Colors.white24,
-                              color: isBoosted ? const Color(0xFFF59E0B) : const Color(0xFF00E676),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-
-          if (_isLocked && _showControls)
-            Positioned(
-              left: 24,
-              top: 24,
-              child: SafeArea(
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.black87,
-                    side: const BorderSide(color: Color(0xFF00E676), width: 1.5),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
-                  ),
-                  onPressed: () {
-                    setState(() => _isLocked = false);
-                    _showHud(Icons.lock_open_rounded, "သော့ပြန်ဖွင့်ပြီး");
-                    _startHideTimer();
-                  },
-                  icon: const Icon(Icons.lock_outline_rounded, color: Color(0xFF00E676), size: 20),
-                  label: const Text("သော့ဖွင့်ရန် နှိပ်ပါ", style: TextStyle(color: Colors.white, fontSize: 12)),
-                ),
-              ),
-            ),
-
-          if (!_isLocked && _showControls && !_hasError) ...[
-            // Clean Top Controls Bar
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(10, 8, 10, 14),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Colors.black87, Colors.transparent],
-                  ),
-                ),
-                child: SafeArea(
-                  bottom: false,
-                  child: Row(
-                    children: [
-                      IconButton(
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          title,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.bold,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      InkWell(
-                        onTap: _toggleDecoder,
-                        borderRadius: BorderRadius.circular(6),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          margin: const EdgeInsets.symmetric(horizontal: 4),
-                          decoration: BoxDecoration(
-                            color: Colors.white12,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: _useHardwareDecode ? const Color(0xFF00E676) : const Color(0xFFF59E0B),
-                              width: 1,
-                            ),
-                          ),
-                          child: Text(
-                            _useHardwareDecode ? "HW+" : "SW",
-                            style: TextStyle(
-                              color: _useHardwareDecode ? const Color(0xFF00E676) : const Color(0xFFF59E0B),
-                              fontWeight: FontWeight.bold,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: _cycleSpeed,
-                        style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6)),
-                        icon: const Icon(Icons.speed, color: Color(0xFF00E676), size: 17),
-                        label: Text(
-                          "${_playbackSpeed}x",
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: _toggleOrientation,
-                        tooltip: "မျက်နှာပြင် လှည့်မည်",
-                        icon: const Icon(Icons.screen_rotation_rounded, color: Colors.white, size: 20),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-
-            // Bottom Controls Bar (Slider seeks ONLY onChangeEnd so dragging never floods MediaCodec)
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(14, 16, 14, 10),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.bottomCenter,
-                    end: Alignment.topCenter,
-                    colors: [Colors.black87, Colors.transparent],
-                  ),
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ValueListenableBuilder<Duration>(
-                        valueListenable: _positionNotifier,
-                        builder: (context, posVal, _) {
-                          final curMs = posVal.inMilliseconds.toDouble().clamp(0.0, maxMs);
-                          return Row(
-                            children: [
-                              Text(
-                                _formatDuration(posVal),
-                                style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                              ),
-                              Expanded(
-                                child: SliderTheme(
-                                  data: SliderTheme.of(context).copyWith(
-                                    trackHeight: 3.5,
-                                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                                    activeTrackColor: const Color(0xFF00E676),
-                                    inactiveTrackColor: Colors.white24,
-                                    thumbColor: const Color(0xFF00E676),
-                                  ),
-                                  child: Slider(
-                                    value: curMs,
-                                    min: 0.0,
-                                    max: maxMs,
-                                    onChangeStart: (_) {
-                                      _isScrubbing = true;
-                                      _hideTimer?.cancel();
-                                    },
-                                    onChanged: (val) {
-                                      final previewPos = Duration(milliseconds: val.round());
-                                      _position = previewPos;
-                                      _positionNotifier.value = previewPos;
-                                    },
-                                    onChangeEnd: (val) {
-                                      _isScrubbing = false;
-                                      final seekPos = Duration(milliseconds: val.round());
-                                      _performSingleSeek(seekPos);
-                                      _startHideTimer();
-                                    },
-                                  ),
-                                ),
-                              ),
-                              Text(
-                                _formatDuration(_duration),
-                                style: const TextStyle(color: Colors.white70, fontSize: 12),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          IconButton(
-                            onPressed: () {
-                              setState(() => _isLocked = true);
-                              _showHud(Icons.lock_rounded, "မျက်နှာပြင် သော့ခတ်ထားသည်");
-                            },
-                            tooltip: "Lock Screen",
-                            icon: const Icon(Icons.lock_open_rounded, color: Colors.white),
-                          ),
-                          Row(
-                            children: [
-                              IconButton(
-                                onPressed: _currentIndex > 0 ? _playPrevious : null,
-                                icon: Icon(
-                                  Icons.skip_previous_rounded,
-                                  color: _currentIndex > 0 ? Colors.white : Colors.white24,
-                                  size: 28,
-                                ),
-                                tooltip: "ရှေ့တစ်ကား",
-                              ),
-                              const SizedBox(width: 8),
-                              IconButton(
-                                onPressed: () => _seekRelative(const Duration(seconds: -10)),
-                                icon: const Icon(Icons.replay_10_rounded, color: Colors.white, size: 26),
-                              ),
-                              const SizedBox(width: 8),
-                              InkWell(
-                                onTap: () {
-                                  _player.playOrPause();
-                                  _startHideTimer();
-                                },
-                                borderRadius: BorderRadius.circular(30),
-                                child: Container(
-                                  padding: const EdgeInsets.all(10),
-                                  decoration: const BoxDecoration(
-                                    color: Color(0xFF00E676),
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: Icon(
-                                    _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                                    color: Colors.black,
-                                    size: 28,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              IconButton(
-                                onPressed: () => _seekRelative(const Duration(seconds: 10)),
-                                icon: const Icon(Icons.forward_10_rounded, color: Colors.white, size: 26),
-                              ),
-                              const SizedBox(width: 8),
-                              IconButton(
-                                onPressed: _currentIndex < widget.playlist.length - 1 ? _playNext : null,
-                                icon: Icon(
-                                  Icons.skip_next_rounded,
-                                  color: _currentIndex < widget.playlist.length - 1 ? Colors.white : Colors.white24,
-                                  size: 28,
-                                ),
-                                tooltip: "နောက်တစ်ကား",
-                              ),
-                            ],
-                          ),
-                          IconButton(
-                            onPressed: _cycleAspectRatio,
-                            tooltip: "Aspect Ratio",
-                            icon: const Icon(Icons.aspect_ratio_rounded, color: Colors.white),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ],
-      ),
     );
   }
 }
