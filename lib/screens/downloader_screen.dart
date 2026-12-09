@@ -1442,6 +1442,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     onSelected: (val) {
                       if (val == 'add_url') {
                         _showAddUrlDialog();
+                      } else if (val == 'download_selected' && selectedItems.isNotEmpty) {
+                        engine.startSelected(selectedItems);
                       } else if (val == 'select_all') {
                         setState(() {
                           final nextVal = !(queueList.isNotEmpty && queueList.every((d) => d.isSelected));
@@ -1478,6 +1480,20 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                               Text(
                                 queueList.every((d) => d.isSelected) ? "ရွေးချယ်မှု ဖြုတ်မည်" : "အားလုံး ရွေးချယ်မည်",
                                 style: const TextStyle(color: Colors.white, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (selectedItems.isNotEmpty)
+                        PopupMenuItem<String>(
+                          value: 'download_selected',
+                          child: Row(
+                            children: [
+                              const Icon(Icons.download_rounded, color: Color(0xFF00E676), size: 18),
+                              const SizedBox(width: 10),
+                              Text(
+                                "ရွေးထားသည်များ ဒေါင်းမည် (${selectedItems.length})",
+                                style: const TextStyle(color: Color(0xFF00E676), fontSize: 13, fontWeight: FontWeight.bold),
                               ),
                             ],
                           ),
@@ -1607,9 +1623,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 children: [
                   ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: isAnyDownloading ? const Color(0xFFD97706) : const Color(0xFF238636),
+                      backgroundColor: selectedItems.isNotEmpty
+                          ? const Color(0xFF238636)
+                          : (isAnyDownloading ? const Color(0xFFD97706) : const Color(0xFF238636)),
                       disabledBackgroundColor: const Color(0xFF21262D),
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
                       minimumSize: Size.zero,
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                       elevation: 0,
@@ -1617,22 +1635,28 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     onPressed: qCount == 0
                         ? null
                         : () {
-                            if (isAnyDownloading) {
+                            if (selectedItems.isNotEmpty) {
+                              engine.startSelected(selectedItems);
+                            } else if (isAnyDownloading) {
                               engine.pauseAll();
                             } else {
                               engine.startAllQueued();
                             }
                           },
                     icon: Icon(
-                      isAnyDownloading ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      selectedItems.isNotEmpty
+                          ? Icons.download_rounded
+                          : (isAnyDownloading ? Icons.pause_rounded : Icons.play_arrow_rounded),
                       size: 18,
                       color: qCount == 0 ? const Color(0xFF6E7681) : Colors.white,
                     ),
                     label: Text(
-                      isAnyDownloading ? "ခေတ္တရပ်မည်" : "စတင်ဒေါင်းမည်",
+                      selectedItems.isNotEmpty
+                          ? "ရွေးထားသည် ဒေါင်းမည် (${selectedItems.length})"
+                          : (isAnyDownloading ? "ခေတ္တရပ်မည်" : "စတင်ဒေါင်းမည်"),
                       style: TextStyle(
                         color: qCount == 0 ? const Color(0xFF6E7681) : Colors.white,
-                        fontSize: 12,
+                        fontSize: 11.8,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
@@ -1714,7 +1738,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                           ),
                           const SizedBox(height: 4),
                           const Text(
-                            "'ကားရွေး' Tab မှ ဇာတ်ကားများ ရွေးချယ်ဒေါင်းလုဒ်ဆွဲနိုင်ပါသည်",
+                            "'DATA PLUS' Tab မှ ဇာတ်ကားများ ရွေးချယ်ဒေါင်းလုဒ်ဆွဲနိုင်ပါသည်",
                             style: TextStyle(color: Color(0xFF6E7681), fontSize: 11.5),
                           ),
                         ],
@@ -1763,15 +1787,23 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                   ),
                                   const SizedBox(width: 9),
                                   Expanded(
-                                    child: Text(
-                                      item.name,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.bold,
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: () {
+                                        setState(() {
+                                          item.isSelected = !item.isSelected;
+                                        });
+                                      },
+                                      child: Text(
+                                        item.name,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
                                       ),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
                                     ),
                                   ),
                                   const SizedBox(width: 6),
