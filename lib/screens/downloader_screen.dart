@@ -410,24 +410,101 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       if (files.isEmpty || !mounted) return;
 
       await _stopVoicePlayback();
-      _voicePlayer = Player();
+      final player = Player();
+      _voicePlayer = player;
 
-      final List<Media> playlist = files
-          .map((fn) => Media('$workingServer/static/voice/${Uri.encodeComponent(fn.toString())}'))
-          .toList();
+      for (final relativeUrl in files) {
+        if (!_isVoucherShowing || !mounted || _voicePlayer != player) break;
+        final fullUrl = '$workingServer$relativeUrl';
 
-      await _voicePlayer!.open(Playlist(playlist), play: true);
+        try {
+          final done = Completer<void>();
+          late StreamSubscription<bool> sub;
+          sub = player.stream.completed.listen((completed) {
+            if (completed && !done.isCompleted) {
+              done.complete();
+            }
+          });
+          await player.open(Media(fullUrl), play: true);
+          await done.future.timeout(const Duration(seconds: 8), onTimeout: () {});
+          await sub.cancel();
+          await Future.delayed(const Duration(milliseconds: 60));
+        } catch (_) {}
+      }
+
+      if (_voicePlayer == player) {
+        _voicePlayer = null;
+        await player.dispose();
+      }
     } catch (_) {}
   }
 
   Future<void> _stopVoicePlayback() async {
     try {
-      if (_voicePlayer != null) {
-        await _voicePlayer!.stop();
-        await _voicePlayer!.dispose();
-        _voicePlayer = null;
+      final p = _voicePlayer;
+      _voicePlayer = null;
+      if (p != null) {
+        await p.stop();
+        await p.dispose();
       }
     } catch (_) {}
+  }
+
+  Future<void> _sendPrintJob(BuildContext ctx, String serverUrl, String customer, int mc, int sc) async {
+    final List<String> targetServers = [
+      serverUrl,
+      'http://10.10.10.10:1000',
+      'http://192.168.1.50:1000',
+    ].toSet().toList();
+
+    bool printSuccess = false;
+    String lastError = "ဆာဗာသို့ ချိတ်ဆက်မရပါ";
+
+    for (final target in targetServers) {
+      if (target.isEmpty) continue;
+      try {
+        final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 2000);
+        final req = await client.postUrl(Uri.parse('$target/api/voucher/print'));
+        req.headers.set('Content-Type', 'application/json');
+        req.add(utf8.encode(jsonEncode({
+          'customer': customer,
+          'movie_count': mc,
+          'series_count': sc,
+        })));
+        final resp = await req.close();
+        final respBody = await resp.transform(utf8.decoder).join();
+        client.close();
+
+        if (resp.statusCode == HttpStatus.ok) {
+          printSuccess = true;
+          break;
+        } else {
+          lastError = "Server ($target): HTTP ${resp.statusCode} - $respBody";
+        }
+      } catch (e) {
+        lastError = "ချိတ်ဆက်မှုမအောင်မြင်ပါ ($target): $e";
+      }
+    }
+
+    if (!ctx.mounted) return;
+
+    if (printSuccess) {
+      ScaffoldMessenger.of(ctx).showSnackBar(
+        const SnackBar(
+          content: Text("✅ ဘောက်ချာ ထုတ်ပြီးပါပြီ"),
+          backgroundColor: Color(0xFF238636),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(ctx).showSnackBar(
+        SnackBar(
+          content: Text("⚠️ $lastError"),
+          backgroundColor: const Color(0xFFB91C1C),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    }
   }
 
   Future<void> _showVoucherDialog({
