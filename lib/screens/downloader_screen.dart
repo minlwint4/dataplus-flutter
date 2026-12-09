@@ -2047,7 +2047,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   ),
                 ),
 
-              // Video Library List (with Featured Continue Watching at top)
+              // Video Library List (with Distinct Spotlight Continue Watching Zone + Separated All Videos List)
               Expanded(
                 child: filteredList.isEmpty
                     ? Center(
@@ -2066,117 +2066,214 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         ),
                       )
                     : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(10, 2, 10, 14),
+                        padding: const EdgeInsets.fromLTRB(10, 2, 10, 16),
                         itemCount: filteredList.length + (showContinueCard ? 1 : 0),
                         itemBuilder: (context, idx) {
                           if (showContinueCard && idx == 0) {
                             final cw = continueItem!;
                             final wp = continueProgress!;
                             final pct = (wp.ratio * 100).toStringAsFixed(0);
-                            return Container(
-                              margin: const EdgeInsets.fromLTRB(0, 2, 0, 10),
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                gradient: const LinearGradient(
-                                  colors: [Color(0xFF162232), Color(0xFF131B26)],
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                ),
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.45), width: 1.1),
-                              ),
-                              child: InkWell(
-                                onTap: () => _openDownloadedFile(cw),
-                                borderRadius: BorderRadius.circular(12),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Row(
-                                      children: [
-                                        Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 15),
-                                        SizedBox(width: 5),
-                                        Text(
-                                          "ဆက်ကြည့်ရန် (Continue Watching)",
-                                          style: TextStyle(
-                                            color: Color(0xFF38BDF8),
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                      ],
+                            final remMs = (wp.durMs - wp.posMs).clamp(0, wp.durMs);
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                // Spotlight Continue Watching Container
+                                Container(
+                                  margin: const EdgeInsets.fromLTRB(0, 2, 0, 12),
+                                  decoration: BoxDecoration(
+                                    gradient: const LinearGradient(
+                                      colors: [Color(0xFF18263C), Color(0xFF101928)],
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
                                     ),
-                                    const SizedBox(height: 8),
-                                    Row(
-                                      children: [
-                                        _buildFinishedThumbnail(cw, false, width: 48, height: 66),
-                                        const SizedBox(width: 11),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: const Color(0xFF38BDF8).withOpacity(0.65),
+                                      width: 1.3,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: const Color(0xFF38BDF8).withOpacity(0.12),
+                                        blurRadius: 14,
+                                        offset: const Offset(0, 4),
+                                      ),
+                                    ],
+                                  ),
+                                  child: InkWell(
+                                    onTap: () => _openDownloadedFile(cw),
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(12),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          // Distinct Header Badge Row
+                                          Row(
                                             children: [
-                                              Text(
-                                                cw.name,
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 13.5,
-                                                  fontWeight: FontWeight.bold,
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                                                decoration: BoxDecoration(
+                                                  color: const Color(0xFF38BDF8).withOpacity(0.18),
+                                                  borderRadius: BorderRadius.circular(20),
+                                                  border: Border.all(
+                                                    color: const Color(0xFF38BDF8).withOpacity(0.55),
+                                                    width: 0.9,
+                                                  ),
                                                 ),
-                                                maxLines: 2,
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                              const SizedBox(height: 6),
-                                              Row(
-                                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                children: [
-                                                  Text(
-                                                    "${_formatDurationMs(wp.posMs)} / ${_formatDurationMs(wp.durMs)}",
-                                                    style: const TextStyle(
-                                                      color: Color(0xFF93C5FD),
-                                                      fontSize: 11,
-                                                      fontWeight: FontWeight.w600,
+                                                child: const Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Icon(Icons.play_circle_filled_rounded, color: Color(0xFF38BDF8), size: 14),
+                                                    SizedBox(width: 5),
+                                                    Text(
+                                                      "ဆက်ကြည့်ရန်",
+                                                      style: TextStyle(
+                                                        color: Color(0xFF7DD3FC),
+                                                        fontSize: 11,
+                                                        fontWeight: FontWeight.w800,
+                                                      ),
                                                     ),
-                                                  ),
-                                                  Text(
-                                                    "$pct%",
-                                                    style: const TextStyle(
-                                                      color: Color(0xFF00E676),
-                                                      fontSize: 11,
-                                                      fontWeight: FontWeight.bold,
-                                                    ),
-                                                  ),
-                                                ],
+                                                  ],
+                                                ),
                                               ),
-                                              const SizedBox(height: 5),
-                                              ClipRRect(
-                                                borderRadius: BorderRadius.circular(3),
-                                                child: LinearProgressIndicator(
-                                                  value: wp.ratio,
-                                                  backgroundColor: const Color(0xFF21262D),
-                                                  color: const Color(0xFF00E676),
-                                                  minHeight: 4,
+                                              const Spacer(),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.black.withOpacity(0.32),
+                                                  borderRadius: BorderRadius.circular(12),
+                                                ),
+                                                child: Text(
+                                                  "ကျန်ချိန် ${_formatDurationMs(remMs)}",
+                                                  style: const TextStyle(
+                                                    color: Color(0xFFFBBF24),
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
                                                 ),
                                               ),
                                             ],
                                           ),
-                                        ),
-                                        const SizedBox(width: 10),
-                                        Container(
-                                          padding: const EdgeInsets.all(8),
-                                          decoration: const BoxDecoration(
-                                            color: Color(0xFF00E676),
-                                            shape: BoxShape.circle,
+                                          const SizedBox(height: 10),
+                                          Row(
+                                            crossAxisAlignment: CrossAxisAlignment.center,
+                                            children: [
+                                              _buildFinishedThumbnail(cw, false, width: 52, height: 74, showPlayBadge: true),
+                                              const SizedBox(width: 12),
+                                              Expanded(
+                                                child: Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  children: [
+                                                    Text(
+                                                      cw.name,
+                                                      style: const TextStyle(
+                                                        color: Colors.white,
+                                                        fontSize: 14,
+                                                        fontWeight: FontWeight.bold,
+                                                        height: 1.25,
+                                                      ),
+                                                      maxLines: 2,
+                                                      overflow: TextOverflow.ellipsis,
+                                                    ),
+                                                    const SizedBox(height: 7),
+                                                    Row(
+                                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                      children: [
+                                                        Text(
+                                                          "${_formatDurationMs(wp.posMs)} / ${_formatDurationMs(wp.durMs)}",
+                                                          style: const TextStyle(
+                                                            color: Color(0xFFBAE6FD),
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w600,
+                                                          ),
+                                                        ),
+                                                        Text(
+                                                          "$pct%",
+                                                          style: const TextStyle(
+                                                            color: Color(0xFF00E676),
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w800,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    const SizedBox(height: 6),
+                                                    ClipRRect(
+                                                      borderRadius: BorderRadius.circular(4),
+                                                      child: LinearProgressIndicator(
+                                                        value: wp.ratio,
+                                                        backgroundColor: const Color(0xFF1E293B),
+                                                        color: const Color(0xFF00E676),
+                                                        minHeight: 5,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                                                decoration: BoxDecoration(
+                                                  gradient: const LinearGradient(
+                                                    colors: [Color(0xFF00E676), Color(0xFF10B981)],
+                                                    begin: Alignment.topLeft,
+                                                    end: Alignment.bottomRight,
+                                                  ),
+                                                  borderRadius: BorderRadius.circular(22),
+                                                  boxShadow: [
+                                                    BoxShadow(
+                                                      color: const Color(0xFF00E676).withOpacity(0.32),
+                                                      blurRadius: 8,
+                                                      offset: const Offset(0, 2),
+                                                    ),
+                                                  ],
+                                                ),
+                                                child: const Icon(
+                                                  Icons.play_arrow_rounded,
+                                                  color: Colors.black,
+                                                  size: 22,
+                                                ),
+                                              ),
+                                            ],
                                           ),
-                                          child: const Icon(
-                                            Icons.play_arrow_rounded,
-                                            color: Colors.black,
-                                            size: 20,
-                                          ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
                                     ),
-                                  ],
+                                  ),
                                 ),
-                              ),
+                                // Clear Section Divider & Header separating Continue Watching from All Videos
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 3.5,
+                                        height: 15,
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF00E676),
+                                          borderRadius: BorderRadius.circular(2),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 7),
+                                      Text(
+                                        "ဒေါင်းပြီးသား ဇာတ်ကားများ (${filteredList.length})",
+                                        style: const TextStyle(
+                                          color: Color(0xFFC9D1D9),
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Expanded(
+                                        child: Divider(
+                                          color: Color(0xFF212936),
+                                          thickness: 1,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             );
                           }
 
@@ -2184,18 +2281,20 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                           final item = filteredList[itemIndex];
                           final bool isApk = item.name.toLowerCase().endsWith('.apk');
                           final wp = isApk ? null : watchHistory.getProgress(item.name);
+                          final bool isContinueItem =
+                              showContinueCard && continueItem != null && item.name == continueItem.name;
 
                           return Container(
                             margin: const EdgeInsets.symmetric(vertical: 4),
                             decoration: BoxDecoration(
                               color: item.isSelected
                                   ? const Color(0xFF172821)
-                                  : const Color(0xFF161B22),
+                                  : const Color(0xFF131820),
                               borderRadius: BorderRadius.circular(12),
                               border: Border.all(
                                 color: item.isSelected
                                     ? const Color(0xFF00E676)
-                                    : const Color(0xFF21262D),
+                                    : const Color(0xFF1F2735),
                                 width: item.isSelected ? 1.4 : 1,
                               ),
                             ),
@@ -2284,7 +2383,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                                 const SizedBox(width: 8),
                                                 Flexible(
                                                   child: Text(
-                                                    "• ${_formatDurationMs(wp.posMs)} / ${_formatDurationMs(wp.durMs)}",
+                                                    isContinueItem
+                                                        ? "• ကြည့်လက်စ (${_formatDurationMs(wp.posMs)})"
+                                                        : "• ${_formatDurationMs(wp.posMs)} / ${_formatDurationMs(wp.durMs)}",
                                                     maxLines: 1,
                                                     overflow: TextOverflow.ellipsis,
                                                     style: const TextStyle(
