@@ -9,6 +9,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'screens/web_portal_screen.dart';
 import 'screens/downloader_screen.dart';
+import 'services/download_engine.dart';
 import 'services/offline_cache_service.dart';
 
 const String kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
@@ -199,6 +200,7 @@ class MainNavigationScreen extends StatefulWidget {
 
 class _MainNavigationScreenState extends State<MainNavigationScreen>
     with WidgetsBindingObserver {
+  final DownloadEngine _engine = DownloadEngine();
   int _currentIndex = 0;
 
   @override
@@ -206,6 +208,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
+    _engine.activeTab.addListener(_onEngineTabChanged);
     _syncPersistentUser();
 
     Future.delayed(const Duration(milliseconds: 900), () {
@@ -217,9 +220,34 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
 
   @override
   void dispose() {
+    _engine.activeTab.removeListener(_onEngineTabChanged);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onEngineTabChanged() {
+    if (!mounted) return;
+    final target = _engine.activeTab.value;
+    if (target == 'Queue' && _currentIndex != 1) {
+      _selectTab(1, syncEngine: false);
+    } else if (target == 'Finished' && _currentIndex == 1) {
+      _selectTab(2, syncEngine: false);
+    }
+  }
+
+  void _selectTab(int index, {bool syncEngine = true}) {
+    final clamped = index.clamp(0, 2);
+    if (_currentIndex != clamped) {
+      setState(() => _currentIndex = clamped);
+    }
+    if (syncEngine) {
+      if (clamped == 1 && _engine.activeTab.value != 'Queue') {
+        _engine.activeTab.value = 'Queue';
+      } else if (clamped == 2 && _engine.activeTab.value != 'Finished') {
+        _engine.activeTab.value = 'Finished';
+      }
+    }
   }
 
   void _onConnectivityChanged() {
@@ -340,41 +368,76 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     } catch (_) {}
   }
 
-  Widget _buildSlimTabItem({
+  Widget _buildNavTabItem({
     required int index,
     required IconData icon,
+    required IconData activeIcon,
     required String label,
+    int badgeCount = 0,
   }) {
     final isSelected = _currentIndex == index;
     return Expanded(
       child: GestureDetector(
-        onTap: () => setState(() => _currentIndex = index),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _selectTab(index),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          margin: const EdgeInsets.symmetric(horizontal: 3),
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
           decoration: BoxDecoration(
-            color: isSelected ? const Color(0xFF238636).withOpacity(0.25) : Colors.transparent,
-            borderRadius: BorderRadius.circular(20),
+            color: isSelected
+                ? const Color(0xFF238636).withOpacity(0.24)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
             border: Border.all(
-              color: isSelected ? const Color(0xFF238636) : Colors.transparent,
+              color: isSelected ? const Color(0xFF00E676).withOpacity(0.75) : Colors.transparent,
               width: 1,
             ),
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(
-                icon,
-                size: 15,
-                color: isSelected ? const Color(0xFF00E676) : const Color(0xFF8B949E),
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(
+                    isSelected ? activeIcon : icon,
+                    size: 18,
+                    color: isSelected ? const Color(0xFF00E676) : const Color(0xFF8B949E),
+                  ),
+                  if (badgeCount > 0)
+                    Positioned(
+                      right: -8,
+                      top: -5,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 0.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF00E676),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFF12161D), width: 1),
+                        ),
+                        child: Text(
+                          badgeCount > 99 ? '99+' : '$badgeCount',
+                          style: const TextStyle(
+                            color: Colors.black,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w900,
+                            height: 1.1,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
-              const SizedBox(width: 5),
+              const SizedBox(width: 6),
               Flexible(
                 child: Text(
                   label,
+                  maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                    fontSize: 12,
+                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
                     color: isSelected ? Colors.white : const Color(0xFF8B949E),
                   ),
                 ),
@@ -400,35 +463,56 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
             index: _currentIndex,
             children: [
               WebPortalScreen(
-                onTabChangeRequested: (index) => setState(() => _currentIndex = index),
+                onTabChangeRequested: (index) => _selectTab(index),
               ),
-              const DownloaderScreen(),
+              DownloaderScreen(
+                mode: DownloaderTabMode.queue,
+                isActiveTab: _currentIndex == 1,
+              ),
+              DownloaderScreen(
+                mode: DownloaderTabMode.watch,
+                isActiveTab: _currentIndex == 2,
+              ),
             ],
           ),
           bottomNavigationBar: SafeArea(
             top: false,
-            child: Container(
-              height: 42,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-              decoration: const BoxDecoration(
-                color: Color(0xFF141920),
-                border: Border(top: BorderSide(color: Color(0xFF21262D), width: 0.8)),
-              ),
-              child: Row(
-                children: [
-                  _buildSlimTabItem(
-                    index: 0,
-                    icon: Icons.movie_creation_outlined,
-                    label: 'DATA PLUS ($kAppVersion)',
+            child: ListenableBuilder(
+              listenable: _engine,
+              builder: (context, _) {
+                final qCount = _engine.downloads.where((d) => d.status != 'finished').length;
+                return Container(
+                  height: 48,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF12161D),
+                    border: Border(top: BorderSide(color: Color(0xFF21262D), width: 0.9)),
                   ),
-                  const SizedBox(width: 8),
-                  _buildSlimTabItem(
-                    index: 1,
-                    icon: Icons.download_rounded,
-                    label: 'Downloader',
+                  child: Row(
+                    children: [
+                      _buildNavTabItem(
+                        index: 0,
+                        icon: Icons.movie_filter_outlined,
+                        activeIcon: Icons.movie_filter_rounded,
+                        label: 'ကားရွေး',
+                      ),
+                      _buildNavTabItem(
+                        index: 1,
+                        icon: Icons.downloading_outlined,
+                        activeIcon: Icons.downloading_rounded,
+                        label: 'ဒေါင်းနေဆဲ',
+                        badgeCount: qCount,
+                      ),
+                      _buildNavTabItem(
+                        index: 2,
+                        icon: Icons.play_circle_outline_rounded,
+                        activeIcon: Icons.play_circle_fill_rounded,
+                        label: 'ကြည့်မည်',
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                );
+              },
             ),
           ),
         );
