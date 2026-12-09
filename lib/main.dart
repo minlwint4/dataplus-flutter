@@ -545,7 +545,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                           index: 0,
                           icon: Icons.explore_outlined,
                           activeIcon: Icons.explore_rounded,
-                          label: 'ကားရွေး',
+                          label: 'DATA PLUS',
                           activeAccent: const Color(0xFF00E676),
                         ),
                         _buildNavTabItem(
