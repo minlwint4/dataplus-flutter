@@ -2464,9 +2464,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
 // ============================================================================
 // 🎬 DATA PLUS LIGHTWEIGHT HARDWARE PLAYER (MEDIA_KIT / LIBMPV + 4KB XOR DECRYPT)
-//    • Zero-subtitle, low-RAM MediaCodec HW+ playback tailored for phones & tablets
-//    • Real Hardware Screen Brightness (0% - 100%) + Volume Boost (0% - 200%)
-//    • HW/SW Decoder Toggle + Speed Control + Aspect Ratio + Playlist Prev/Next
+//    • Seek-safe MediaCodec-Copy HW+ decoding (never locks Android Surface BufferQueue)
+//    • Instant keyframe seeking (hr-seek=no) + onChangeEnd Slider scrubbing
+//    • Zero-subtitle, low-RAM playback tailored for phones & tablets
 // ============================================================================
 class DataPlusVideoPlayerScreen extends StatefulWidget {
   final List<File> playlist;
@@ -2499,6 +2499,11 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   Duration _duration = Duration.zero;
   final ValueNotifier<Duration> _positionNotifier = ValueNotifier<Duration>(Duration.zero);
   DateTime _lastUiPositionTick = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Scrubbing / seek coalescing guards so rapid seeks never flood MediaCodec
+  bool _isSliderScrubbing = false;
+  Timer? _seekCoalesceTimer;
+  Duration? _pendingCoalescedSeek;
 
   bool _showControls = true;
   bool _isLocked = false;
@@ -2533,14 +2538,13 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   @override
   void initState() {
     super.initState();
-    // Free cached poster bitmaps from RAM before allocating MediaCodec video surfaces
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
 
     _currentIndex = widget.initialIndex;
     _player = Player(
       configuration: const PlayerConfiguration(
-        bufferSize: 16 * 1024 * 1024, // 16 MiB balanced buffer for low/mid-RAM phones
+        bufferSize: 16 * 1024 * 1024, // 16 MiB balanced buffer
       ),
     );
     _videoController = VideoController(_player);
@@ -2563,12 +2567,17 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       if (_player.platform is NativePlayer) {
         final native = _player.platform as NativePlayer;
         await native.setProperty('volume-max', '200');
+        // Use mediacodec-copy so hardware chip decodes video while frames copy cleanly
+        // to RAM without locking Android SurfaceTexture GraphicBuffers during rapid seeks.
         await native.setProperty(
           'hwdec',
-          _useHardwareDecode ? 'mediacodec,mediacodec-copy' : 'no',
+          _useHardwareDecode ? 'mediacodec-copy,auto-copy' : 'no',
         );
         await native.setProperty('hwdec-codecs', 'all');
-        // Completely disable subtitle & embedded cover-art tracks to prevent phone stutter
+        // Fast keyframe seek (prevents decoding hundreds of frames on every skip)
+        await native.setProperty('hr-seek', 'no');
+        await native.setProperty('hr-seek-framedrop', 'yes');
+        // Disable subtitle & embedded cover-art tracks
         await native.setProperty('sid', 'no');
         await native.setProperty('sub-auto', 'no');
         await native.setProperty('sub-visibility', 'no');
@@ -2655,7 +2664,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
         if (wp != null && wp.hasResumePoint) {
           final savedPos = Duration(milliseconds: wp.posMs);
           if (savedPos > const Duration(seconds: 2) && savedPos < dur - const Duration(seconds: 5)) {
-            _player.seek(savedPos);
+            _performSingleSeek(savedPos);
             _showHud(Icons.restore_rounded, "ကြည့်လက်စမှ ပြန်ဖွင့်သည် (${_formatDuration(savedPos)})");
           }
         }
@@ -2664,6 +2673,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
     _subs.add(_player.stream.position.listen((pos) {
       if (!mounted) return;
+      if (_isSliderScrubbing || _pendingCoalescedSeek != null) return;
       _position = pos;
       if (_duration > Duration.zero) {
         _saveCurrentWatchPosition(flushNow: false);
@@ -2809,6 +2819,10 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   Future<void> _loadCurrentVideo() async {
     _didRestorePosition = false;
     _isAdvancingNext = false;
+    _isSliderScrubbing = false;
+    _seekCoalesceTimer?.cancel();
+    _pendingCoalescedSeek = null;
+
     setState(() {
       _isReady = false;
       _isBuffering = true;
@@ -2820,7 +2834,13 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     });
 
     try {
+      // Stop previous stream & cancel proxy reads before opening the next video
+      try {
+        await _player.stop();
+      } catch (_) {}
+      await DpStreamProxy().cancelActiveStreams();
       await _applyMpvPerformanceOptions();
+
       final file = widget.playlist[_currentIndex];
       final localUrl = await DpStreamProxy().getPlayableUrl(file);
 
@@ -2871,7 +2891,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   void _startHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted && _isPlaying) {
+      if (mounted && _isPlaying && !_isSliderScrubbing) {
         setState(() {
           _showControls = false;
         });
@@ -2908,14 +2928,35 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     });
   }
 
-  void _seekRelative(Duration offset) {
-    if (!_isReady || _duration == Duration.zero) return;
-    var target = _position + offset;
-    if (target < Duration.zero) target = Duration.zero;
-    if (target > _duration) target = _duration;
+  void _performSingleSeek(Duration target) {
+    _seekCoalesceTimer?.cancel();
+    _pendingCoalescedSeek = null;
     _position = target;
     _positionNotifier.value = target;
     _player.seek(target);
+  }
+
+  void _scheduleCoalescedSeek(Duration target) {
+    _position = target;
+    _positionNotifier.value = target;
+    _pendingCoalescedSeek = target;
+    _seekCoalesceTimer?.cancel();
+    _seekCoalesceTimer = Timer(const Duration(milliseconds: 180), () {
+      final dest = _pendingCoalescedSeek;
+      _pendingCoalescedSeek = null;
+      if (dest != null && mounted) {
+        _player.seek(dest);
+      }
+    });
+  }
+
+  void _seekRelative(Duration offset) {
+    if (!_isReady || _duration == Duration.zero) return;
+    final base = _pendingCoalescedSeek ?? _position;
+    var target = base + offset;
+    if (target < Duration.zero) target = Duration.zero;
+    if (target > _duration) target = _duration;
+    _scheduleCoalescedSeek(target);
     _showHud(
       offset.isNegative ? Icons.replay_10_rounded : Icons.forward_10_rounded,
       "${offset.isNegative ? '-10s' : '+10s'} (${_formatDuration(target)})",
@@ -2963,10 +3004,15 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     WatchHistoryService().flushSync();
     _hideTimer?.cancel();
     _hudTimer?.cancel();
+    _seekCoalesceTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
     _positionNotifier.dispose();
+    DpStreamProxy().cancelActiveStreams();
+    try {
+      _player.stop();
+    } catch (_) {}
     _player.dispose();
     PaintingBinding.instance.imageCache.clear();
     _setKeepScreenOn(false);
@@ -3112,8 +3158,9 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               },
               onHorizontalDragEnd: (_) {
                 if (_isLocked || _dragSeekTarget == null) return;
-                _player.seek(_dragSeekTarget!);
+                final target = _dragSeekTarget!;
                 _dragSeekTarget = null;
+                _performSingleSeek(target);
                 _startHideTimer();
               },
               child: const SizedBox.expand(),
@@ -3201,7 +3248,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
             ),
 
           if (!_isLocked && _showControls && !_hasError) ...[
-            // Clean Top Controls Bar (No Subtitle clutter)
+            // Clean Top Controls Bar
             Positioned(
               top: 0,
               left: 0,
@@ -3280,7 +3327,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
               ),
             ),
 
-            // Bottom Controls Bar
+            // Bottom Controls Bar (Slider seeks ONLY onChangeEnd so dragging never floods MediaCodec)
             Positioned(
               bottom: 0,
               left: 0,
@@ -3322,11 +3369,19 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                                     value: curMs,
                                     min: 0.0,
                                     max: maxMs,
+                                    onChangeStart: (_) {
+                                      _isSliderScrubbing = true;
+                                      _hideTimer?.cancel();
+                                    },
                                     onChanged: (val) {
+                                      final previewPos = Duration(milliseconds: val.round());
+                                      _position = previewPos;
+                                      _positionNotifier.value = previewPos;
+                                    },
+                                    onChangeEnd: (val) {
+                                      _isSliderScrubbing = false;
                                       final seekPos = Duration(milliseconds: val.round());
-                                      _position = seekPos;
-                                      _positionNotifier.value = seekPos;
-                                      _player.seek(seekPos);
+                                      _performSingleSeek(seekPos);
                                       _startHideTimer();
                                     },
                                   ),
