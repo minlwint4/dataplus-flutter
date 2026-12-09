@@ -8,7 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// Local loopback HTTP server (127.0.0.1) that transparently unscrambles
 /// the first 4 KB (4096 bytes) of DATA PLUS XOR-scrambled video files on-the-fly
-/// using a key derived from the local phone's persistent device_id.
+/// using native Stream backpressure (addStream) so playback never spikes RAM
+/// or stutters during high-bitrate 1080p streaming and seeking.
 class DpStreamProxy {
   static final DpStreamProxy _instance = DpStreamProxy._internal();
   factory DpStreamProxy() => _instance;
@@ -217,6 +218,7 @@ class DpStreamProxy {
 
   Future<void> _handleRequest(HttpRequest req) async {
     final resp = req.response;
+    resp.bufferOutput = false;
     try {
       final segs = req.uri.pathSegments;
       if (segs.length < 3 || segs[0] != 'v' || segs[1] != _sessionToken) {
@@ -287,39 +289,58 @@ class DpStreamProxy {
         return;
       }
 
-      final raf = await file.open(mode: FileMode.read);
-      try {
-        await raf.setPosition(start);
-        int currentPos = start;
-        int remaining = contentLength;
-        const int chunkSize = 256 * 1024;
-        final int keyLen = keyBytes.length;
-
-        while (remaining > 0) {
-          final toRead = remaining < chunkSize ? remaining : chunkSize;
-          final bytes = await raf.read(toRead);
-          if (bytes.isEmpty) break;
-
-          if (isScrambled && currentPos < headerSize) {
-            final int limit = (headerSize - currentPos < bytes.length)
-                ? (headerSize - currentPos)
-                : bytes.length;
-            for (int i = 0; i < limit; i++) {
-              bytes[i] = bytes[i] ^ keyBytes[(currentPos + i) % keyLen];
-            }
-          }
-
-          resp.add(bytes);
-          currentPos += bytes.length;
-          remaining -= bytes.length;
+      // Fast path: unscrambled file OR range starts past the 4 KB XOR header.
+      // Native addStream() provides kernel-level flow control / backpressure so
+      // mpv reads only what its demuxer buffer needs without RAM bloat.
+      if (!isScrambled || start >= headerSize) {
+        try {
+          await resp.addStream(file.openRead(start, end + 1));
+        } catch (_) {
+          // Client aborted range request during seek; safe to ignore.
         }
-        await resp.flush();
+        try {
+          await resp.close();
+        } catch (_) {}
+        return;
+      }
+
+      // Scrambled file overlapping [0 .. headerSize - 1]:
+      // 1. Decrypt only the small header slice in memory (<= 4096 bytes)
+      final int headerEnd = (end < headerSize - 1) ? end : (headerSize - 1);
+      final int headerLen = headerEnd - start + 1;
+      RandomAccessFile? raf;
+      try {
+        raf = await file.open(mode: FileMode.read);
+        await raf.setPosition(start);
+        final headerBytes = await raf.read(headerLen);
+        final int keyLen = keyBytes.length;
+        for (int i = 0; i < headerBytes.length; i++) {
+          headerBytes[i] = headerBytes[i] ^ keyBytes[(start + i) % keyLen];
+        }
+        resp.add(headerBytes);
       } catch (_) {
+        try {
+          await raf?.close();
+        } catch (_) {}
+        try {
+          await resp.close();
+        } catch (_) {}
+        return;
       } finally {
         try {
-          await raf.close();
+          await raf?.close();
         } catch (_) {}
       }
+
+      // 2. Pipe the remaining unscrambled body [headerSize .. end] with native backpressure
+      if (end >= headerSize) {
+        try {
+          await resp.addStream(file.openRead(headerSize, end + 1));
+        } catch (_) {
+          // Client aborted range request during seek; safe to ignore.
+        }
+      }
+
       try {
         await resp.close();
       } catch (_) {}
