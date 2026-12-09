@@ -9,6 +9,7 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../services/download_engine.dart';
 import '../services/offline_cache_service.dart';
 import 'downloader_screen.dart';
+import '../main.dart';
 
 class WebPortalScreen extends StatefulWidget {
   final Function(int)? onTabChangeRequested;
@@ -392,6 +393,39 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                 var sName = '$savedName';
                 var isOffline = $isOfflineNow;
 
+                (function() {
+                  var appVer = '$kAppVersion';
+                  if (!appVer) return;
+                  function injectHeaderVersion() {
+                    if (document.getElementById('dpHeaderVersionBadge')) return;
+                    var headerScope = document.querySelector('header, nav, .navbar, .topbar, .header') || document.body;
+                    if (!headerScope) return;
+                    var candidates = headerScope.querySelectorAll('a, span, div, h1, h2, h3, strong, b');
+                    for (var i = 0; i < candidates.length; i++) {
+                      var el = candidates[i];
+                      if (el.children.length > 0) continue;
+                      var txt = (el.textContent || '').trim();
+                      if (txt === 'DATA PLUS' || txt === 'DATA_PLUS') {
+                        var rect = el.getBoundingClientRect();
+                        if (rect.top >= 0 && rect.top < 120) {
+                          var badge = document.createElement('span');
+                          badge.id = 'dpHeaderVersionBadge';
+                          badge.textContent = 'v' + appVer;
+                          badge.style.cssText = 'display:inline-flex;align-items:center;margin-left:6px;padding:1.5px 7px;border-radius:10px;background:rgba(56,189,248,0.16);border:1px solid rgba(56,189,248,0.45);color:#7dd3fc;font-size:10.5px;font-weight:700;letter-spacing:0.3px;vertical-align:middle;line-height:1.25;';
+                          if (el.parentNode) {
+                            el.parentNode.insertBefore(badge, el.nextSibling);
+                          } else {
+                            el.appendChild(badge);
+                          }
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  injectHeaderVersion();
+                  setTimeout(injectHeaderVersion, 250);
+                })();
+
                 if (devId && devId !== '') {
                   window.DP_DEVICE_ID = devId;
                   localStorage.setItem('dp_device_id', devId);
@@ -652,7 +686,6 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           seriesCount: sc,
           serverUrl: realBaseUrl,
         );
-        unawaited(OfflineCacheService.instance.refreshUserCopiedCache());
       }
 
       widget.onTabChangeRequested?.call(1);
@@ -695,9 +728,6 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
       }
       final file = File(_userNameFilePath);
       await file.writeAsString(cleanName);
-      if (OfflineCacheService.instance.isOnline) {
-        unawaited(OfflineCacheService.instance.refreshUserCopiedCache());
-      }
       final oldFile = File(_oldUserNameFilePath);
       if (await oldFile.exists()) {
         try { await oldFile.delete(); } catch (_) {}
