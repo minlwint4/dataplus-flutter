@@ -1009,10 +1009,13 @@ class OfflineCacheService {
     _isSyncing = true;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
+    bool reportedCacheSync = false;
+    String activeDevId = '';
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final devId = prefs.getString('device_id') ?? '';
+      activeDevId = devId;
       final userName = await _getSavedUserName();
 
       final corePaths = [
@@ -1141,6 +1144,16 @@ class OfflineCacheService {
 
       _syncTotalCount = itemsToSync.length;
       _syncDoneCount = 0;
+      if (_syncTotalCount > 0) {
+        reportedCacheSync = true;
+        unawaited(_reportCacheProgress(
+          host,
+          devId,
+          done: 0,
+          total: _syncTotalCount,
+          syncing: true,
+        ));
+      }
 
       // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို ဆွဲသိမ်းခြင်း
       const int batchSize = 5;
@@ -1162,7 +1175,13 @@ class OfflineCacheService {
 
           final cleanRel = rel.replaceAll('\\', '/');
           final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
-          final detailHtml = await _prefetchTextPath(host, '/folder/$encodedRel', devId);
+          final detailHtml = await _prefetchTextPath(
+            host,
+            '/folder/$encodedRel',
+            devId,
+            cacheDone: _syncDoneCount,
+            cacheTotal: _syncTotalCount,
+          );
 
           if (detailHtml != null && detailHtml.isNotEmpty) {
             manifest[rel] = {'modified_time': mod.toString(), 'poster': poster};
@@ -1180,6 +1199,16 @@ class OfflineCacheService {
           }
           _syncDoneCount++;
         }));
+
+        if (_syncTotalCount > 0 && _isOnline) {
+          unawaited(_reportCacheProgress(
+            host,
+            devId,
+            done: _syncDoneCount,
+            total: _syncTotalCount,
+            syncing: true,
+          ));
+        }
 
         if (i % 10 == 0) {
           try {
@@ -1218,11 +1247,57 @@ class OfflineCacheService {
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
     } finally {
+      if (reportedCacheSync) {
+        unawaited(_reportCacheProgress(
+          host,
+          activeDevId,
+          done: _syncDoneCount,
+          total: _syncTotalCount,
+          syncing: false,
+        ));
+      }
       _isSyncing = false;
     }
   }
 
-  Future<String?> _prefetchTextPath(String host, String pathWithQuery, String devId) async {
+  Future<void> _reportCacheProgress(
+    String host,
+    String devId, {
+    required int done,
+    required int total,
+    required bool syncing,
+  }) async {
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+      final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
+      req.headers.contentType = ContentType.json;
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      req.add(utf8.encode(jsonEncode({
+        'device_id': devId,
+        'done': done,
+        'total': total,
+        'syncing': syncing,
+      })));
+      final resp = await req.close().timeout(const Duration(milliseconds: 1500));
+      await resp.drain();
+      client.close();
+    } catch (_) {
+      try {
+        client?.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<String?> _prefetchTextPath(
+    String host,
+    String pathWithQuery,
+    String devId, {
+    int cacheDone = 0,
+    int cacheTotal = 0,
+  }) async {
     HttpClient? client;
     try {
       final parsed = Uri.parse('http://$host:1000$pathWithQuery');
@@ -1235,6 +1310,14 @@ class OfflineCacheService {
 
       client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
       final req = await client.getUrl(fetchUri);
+      req.headers.set('X-DP-Cache-Sync', '1');
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      if (cacheTotal > 0) {
+        req.headers.set('X-DP-Cache-Done', '$cacheDone');
+        req.headers.set('X-DP-Cache-Total', '$cacheTotal');
+      }
       final resp = await req.close().timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200) {
         final bytes = await _readAllBytes(resp);
