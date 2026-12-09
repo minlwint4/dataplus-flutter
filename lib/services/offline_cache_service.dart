@@ -169,6 +169,43 @@ class OfflineCacheService {
     return normQuery.isEmpty ? decodedPath : '$decodedPath?$normQuery';
   }
 
+  String _normalizeMediaRelPath(String rawPath) {
+    String p = rawPath.trim();
+    for (int i = 0; i < 2; i++) {
+      if (p.contains('%')) {
+        try {
+          final dec = Uri.decodeComponent(p);
+          if (dec == p) break;
+          p = dec;
+        } catch (_) {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    p = p.replaceAll('\\', '/').replaceAll('+', ' ').trim();
+    while (p.contains('//')) {
+      p = p.replaceAll('//', '/');
+    }
+    while (p.startsWith('/')) {
+      p = p.substring(1);
+    }
+
+    // Strip absolute disk/media root prefixes (e.g., D:/media/MOVIES/... -> MOVIES/...)
+    final lower = p.toLowerCase();
+    final mIdx = lower.indexOf('/movies/');
+    if (mIdx != -1) {
+      p = p.substring(mIdx + 1);
+    } else {
+      final sIdx = lower.indexOf('/series/');
+      if (sIdx != -1) {
+        p = p.substring(sIdx + 1);
+      }
+    }
+    return p.toLowerCase();
+  }
+
   String _normalizeBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -181,10 +218,187 @@ class OfflineCacheService {
         .replaceAll('+', ' ')
         .trim();
     if (pVal.isNotEmpty) {
-      final cleanP = pVal.startsWith('/') ? pVal.substring(1) : pVal;
+      String cleanP = pVal;
+      while (cleanP.contains('//')) {
+        cleanP = cleanP.replaceAll('//', '/');
+      }
+      while (cleanP.startsWith('/')) {
+        cleanP = cleanP.substring(1);
+      }
       return '$decodedPath?path=${cleanP.toLowerCase()}';
     }
     return decodedPath;
+  }
+
+  String _normalizeCanonicalBinaryKey(Uri uri) {
+    String decodedPath = uri.path;
+    try {
+      decodedPath = Uri.decodeComponent(uri.path);
+    } catch (_) {}
+    decodedPath = decodedPath.replaceAll('\\', '/').trim().toLowerCase();
+
+    final rawP = uri.queryParameters['path'] ?? '';
+    if (rawP.isNotEmpty) {
+      final canonP = _normalizeMediaRelPath(rawP);
+      if (canonP.isNotEmpty) {
+        return '$decodedPath?path=$canonP';
+      }
+    }
+    return decodedPath;
+  }
+
+  List<Uri> _extractImageUrisFromHtml(String host, String html) {
+    final results = <Uri>[];
+    final seen = <String>{};
+
+    void addCandidate(String rawMatch) {
+      String raw = _unescapeHtmlAttr(rawMatch).trim();
+      if (raw.isEmpty) return;
+      final qIdx = raw.indexOf('/api/');
+      if (qIdx == -1) return;
+      raw = raw.substring(qIdx);
+      while (raw.isNotEmpty &&
+          (raw.endsWith("'") || raw.endsWith('"') || raw.endsWith(')') || raw.endsWith(';'))) {
+        raw = raw.substring(0, raw.length - 1);
+      }
+      final safeRaw = raw.replaceAll(' ', '%20');
+      final uri = Uri.tryParse('http://$host:1000$safeRaw');
+      if (uri == null) return;
+      final dedup = _normalizeCanonicalBinaryKey(uri);
+      if (seen.add(dedup)) {
+        results.add(uri);
+      }
+    }
+
+    final patterns = [
+      RegExp(r'"(?:https?://[^"/]+)?(/api/(?:poster|thumbnail)\?[^"<>]+)"'),
+      RegExp(r"'(?:https?://[^'/]+)?(/api/(?:poster|thumbnail)\?[^'<>]+)'"),
+      RegExp(r'''url\(\s*(?:https?://[^/\)\s]+)?(/api/(?:poster|thumbnail)\?[^\)\s"'<>]+)\s*\)'''),
+    ];
+    for (final re in patterns) {
+      for (final m in re.allMatches(html)) {
+        final g = m.group(1);
+        if (g != null && g.isNotEmpty) {
+          addCandidate(g);
+        }
+      }
+    }
+    return results;
+  }
+
+  Map<String, dynamic>? _findCachedBinaryOnDisk(Uri uri, String defaultMime, {String? referer}) {
+    if (_postersDir == null) return null;
+
+    Map<String, dynamic>? tryKey(String normalizedKey) {
+      if (normalizedKey.isEmpty) return null;
+      final key = _hashKey(normalizedKey);
+      final bin = File('${_postersDir!.path}/$key.bin');
+      if (!bin.existsSync()) return null;
+      try {
+        if (bin.lengthSync() <= 0) return null;
+      } catch (_) {
+        return null;
+      }
+      Map<String, String> meta = {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
+      final metaFile = File('${_postersDir!.path}/$key.meta');
+      if (metaFile.existsSync()) {
+        try {
+          meta = _parseBinaryMeta(metaFile.readAsStringSync(), defaultMime);
+        } catch (_) {}
+      }
+      return {'file': bin, 'meta': meta};
+    }
+
+    // 1. Exact key match
+    final exactKey = _normalizeBinaryKey(uri);
+    final exactHit = tryKey(exactKey);
+    if (exactHit != null) return exactHit;
+
+    // 2. Canonical relative key match (e.g., D:\media\MOVIES\...\folder.jpg -> movies/.../folder.jpg)
+    final canonKey = _normalizeCanonicalBinaryKey(uri);
+    if (canonKey != exactKey) {
+      final canonHit = tryKey(canonKey);
+      if (canonHit != null) return canonHit;
+    }
+
+    // 3. Cross-endpoint (/api/poster <-> /api/thumbnail) and folder.jpg fallback
+    final rawP = uri.queryParameters['path'] ?? '';
+    if (rawP.isNotEmpty) {
+      final canonP = _normalizeMediaRelPath(rawP);
+      if (canonP.isNotEmpty) {
+        final lowerEndpoint = uri.path.toLowerCase();
+        if (lowerEndpoint.startsWith('/api/thumbnail')) {
+          final crossHit = tryKey('/api/poster?path=$canonP');
+          if (crossHit != null) return crossHit;
+        } else if (lowerEndpoint.startsWith('/api/poster')) {
+          final crossHit = tryKey('/api/thumbnail?path=$canonP');
+          if (crossHit != null) return crossHit;
+        }
+
+        // Resolve folder.jpg from the file's directory or parent directory
+        String dir = canonP;
+        if (!dir.endsWith('/folder.jpg')) {
+          final lastSlash = dir.lastIndexOf('/');
+          if (lastSlash > 0) {
+            dir = dir.substring(0, lastSlash);
+            if (dir.contains('/')) {
+              final dirHit = tryKey('/api/poster?path=$dir/folder.jpg');
+              if (dirHit != null) return dirHit;
+            }
+          }
+        } else {
+          dir = dir.substring(0, dir.length - '/folder.jpg'.length);
+        }
+
+        // Walk up nested subfolders (e.g., series/show/season 1 -> series/show)
+        while (dir.contains('/')) {
+          final idx = dir.lastIndexOf('/');
+          if (idx <= 0) break;
+          dir = dir.substring(0, idx);
+          if (!dir.contains('/')) break;
+          final parentHit = tryKey('/api/poster?path=$dir/folder.jpg');
+          if (parentHit != null) return parentHit;
+        }
+      }
+    }
+
+    // 4. Referer fallback: if viewing /folder/MOVIES/<Show> or /folder/SERIES/<Show>, serve its cached folder.jpg
+    if (referer != null && referer.isNotEmpty) {
+      final refUri = Uri.tryParse(referer);
+      if (refUri != null) {
+        String refPath = refUri.path;
+        try {
+          refPath = Uri.decodeComponent(refPath);
+        } catch (_) {}
+        refPath = refPath.replaceAll('\\', '/').trim();
+        if (refPath.toLowerCase().startsWith('/folder/')) {
+          String relDir = refPath.substring('/folder/'.length);
+          while (relDir.startsWith('/')) {
+            relDir = relDir.substring(1);
+          }
+          while (relDir.endsWith('/')) {
+            relDir = relDir.substring(0, relDir.length - 1);
+          }
+          final canonDir = _normalizeMediaRelPath(relDir);
+          if (canonDir.contains('/')) {
+            final refHit = tryKey('/api/poster?path=$canonDir/folder.jpg');
+            if (refHit != null) return refHit;
+
+            String pDir = canonDir;
+            while (pDir.contains('/')) {
+              final idx = pDir.lastIndexOf('/');
+              if (idx <= 0) break;
+              pDir = pDir.substring(0, idx);
+              if (!pDir.contains('/')) break;
+              final parentRefHit = tryKey('/api/poster?path=$pDir/folder.jpg');
+              if (parentRefHit != null) return parentRefHit;
+            }
+          }
+        }
+      }
+    }
+
+    return null;
   }
 
   Map<String, String> _parseBinaryMeta(String raw, String defaultMime) {
@@ -441,7 +655,11 @@ class OfflineCacheService {
     final lower = path.toLowerCase();
     return lower.startsWith('/api/poster') ||
         lower.startsWith('/api/thumbnail') ||
-        lower.startsWith('/static/');
+        lower.startsWith('/static/') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp');
   }
 
   Future<void> _handleIncomingRequest(HttpRequest request) async {
@@ -743,27 +961,38 @@ class OfflineCacheService {
 
   Future<void> _handleCachedBinary(HttpRequest request) async {
     final uri = request.uri;
-    final key = _hashKey(_normalizeBinaryKey(uri));
-    final cachedFile = File('${_postersDir!.path}/$key.bin');
-    final metaFile = File('${_postersDir!.path}/$key.meta');
+    final referer = request.headers.value('referer');
+    final exactNorm = _normalizeBinaryKey(uri);
+    final canonNorm = _normalizeCanonicalBinaryKey(uri);
+    final primaryKey = _hashKey(canonNorm);
+    final cachedFile = File('${_postersDir!.path}/$primaryKey.bin');
+    final metaFile = File('${_postersDir!.path}/$primaryKey.meta');
     final defaultMime = uri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
 
-    final bool hasLocalCache = await cachedFile.exists() && await cachedFile.length() > 0;
+    final localHit = _findCachedBinaryOnDisk(uri, defaultMime, referer: referer);
+    final File? localFile = localHit != null ? localHit['file'] as File : null;
+    final Map<String, String> localMeta = localHit != null
+        ? Map<String, String>.from(localHit['meta'] as Map)
+        : {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
+
+    final bool hasPrimaryCache = await cachedFile.exists() && await cachedFile.length() > 0;
     Map<String, String> meta = {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
     if (await metaFile.exists()) {
       try {
         meta = _parseBinaryMeta(await metaFile.readAsString(), defaultMime);
       } catch (_) {}
+    } else if (localHit != null) {
+      meta = localMeta;
     }
 
     final host = _isOnline ? _activeUpstreamHost : null;
 
-    // 1. Offline ဖြစ်နေပါက Disk Cache ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
+    // 1. Offline ဖြစ်နေပါက Disk Cache ထဲမှ ချက်ချင်း ထုတ်ပေးမည် (Absolute/Relative/Folder Fallback အားလုံး ပါဝင်သည်)
     if (host == null) {
-      if (hasLocalCache) {
-        request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
+      if (localFile != null) {
+        request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
         request.response.headers.set('Cache-Control', 'public, max-age=604800');
-        await cachedFile.openRead().pipe(request.response);
+        await localFile.openRead().pipe(request.response);
         return;
       }
       request.response.statusCode = HttpStatus.notFound;
@@ -781,14 +1010,25 @@ class OfflineCacheService {
       uri,
       saveToFile: cachedFile,
       metaFile: metaFile,
-      ifModifiedSince: (hasLocalCache && !versionChanged) ? meta['last_modified'] : null,
-      ifNoneMatch: (hasLocalCache && !versionChanged) ? meta['etag'] : null,
-      existingFile: hasLocalCache ? cachedFile : null,
+      ifModifiedSince: (hasPrimaryCache && !versionChanged) ? meta['last_modified'] : null,
+      ifNoneMatch: (hasPrimaryCache && !versionChanged) ? meta['etag'] : null,
+      existingFile: hasPrimaryCache ? cachedFile : null,
       existingMeta: meta,
-      timeoutMs: hasLocalCache ? 1800 : 5000,
+      timeoutMs: (hasPrimaryCache || localFile != null) ? 1800 : 5000,
     );
 
     if (bytes != null && bytes.isNotEmpty) {
+      if (exactNorm != canonNorm) {
+        try {
+          final exactHash = _hashKey(exactNorm);
+          await File('${_postersDir!.path}/$exactHash.bin').writeAsBytes(bytes);
+          if (await metaFile.exists()) {
+            await File('${_postersDir!.path}/$exactHash.meta')
+                .writeAsString(await metaFile.readAsString());
+          }
+        } catch (_) {}
+      }
+
       String finalMime = meta['mime'] ?? defaultMime;
       if (await metaFile.exists()) {
         try {
@@ -803,9 +1043,9 @@ class OfflineCacheService {
       return;
     }
 
-    if (hasLocalCache) {
-      request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
-      await cachedFile.openRead().pipe(request.response);
+    if (localFile != null) {
+      request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
+      await localFile.openRead().pipe(request.response);
       return;
     }
 
@@ -952,7 +1192,7 @@ class OfflineCacheService {
   }
 
   Future<void> _syncSingleBinaryAsset(String host, Uri assetUri, {bool forceRefresh = false}) async {
-    final key = _hashKey(_normalizeBinaryKey(assetUri));
+    final key = _hashKey(_normalizeCanonicalBinaryKey(assetUri));
     final binFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
     final defaultMime = assetUri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
@@ -1050,15 +1290,12 @@ class OfflineCacheService {
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
-      final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
-      if (homeHtml.isNotEmpty) {
-        final homePosterMatches = RegExp(r'/api/poster\?path=([^"\s]+)').allMatches(homeHtml);
-        for (final m in homePosterMatches) {
+      for (final corePage in ['/', '/folder/MOVIES', '/folder/SERIES']) {
+        final pageHtml = (cachedHtmlMap[corePage] ?? '').toString();
+        if (pageHtml.isEmpty) continue;
+        for (final imgUri in _extractImageUrisFromHtml(host, pageHtml)) {
           if (!_isOnline) break;
-          final rawQ = _unescapeHtmlAttr(m.group(1) ?? '');
-          if (rawQ.isEmpty) continue;
-          final pUri = Uri.parse('http://$host:1000/api/poster?path=$rawQ');
-          await _syncSingleBinaryAsset(host, pUri, forceRefresh: false);
+          await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
       }
 
@@ -1095,7 +1332,8 @@ class OfflineCacheService {
               final rel = (rawItem['relative_path'] ?? '').toString().replaceAll('\\', '/').trim();
               if (rel.isEmpty) continue;
               final modTime = (rawItem['modified_time'] ?? 0).toString();
-              final poster = (rawItem['poster'] ?? '$rel/folder.jpg').toString();
+              final rawPosterStr = (rawItem['poster'] ?? '').toString().trim();
+              final poster = rawPosterStr.isNotEmpty ? rawPosterStr : '$rel/folder.jpg';
               uniqueFolders[rel] = {
                 'relative_path': rel,
                 'modified_time': modTime,
@@ -1189,12 +1427,11 @@ class OfflineCacheService {
               _indexDetailHtmlFiles(detailHtml, poster);
             }
 
-            final thumbMatches = RegExp(r'/api/thumbnail\?path=([^"&\s]+)').allMatches(detailHtml);
-            for (final m in thumbMatches) {
-              final rawThumbParam = _unescapeHtmlAttr(m.group(1) ?? '');
-              if (rawThumbParam.isEmpty) continue;
-              final thumbUri = Uri.parse('http://$host:1000/api/thumbnail?path=$rawThumbParam');
-              await _syncSingleBinaryAsset(host, thumbUri, forceRefresh: false);
+            // Sync ALL /api/poster and /api/thumbnail images referenced inside the detail/synopsis page
+            final detailImages = _extractImageUrisFromHtml(host, detailHtml);
+            for (final imgUri in detailImages) {
+              if (!_isOnline) break;
+              await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
             }
           }
           _syncDoneCount++;
@@ -1228,13 +1465,37 @@ class OfflineCacheService {
         final batch = existingItemsForPosterCheck.sublist(i, end);
 
         await Future.wait(batch.map((item) async {
+          final rel = item['relative_path'].toString();
           final mod = item['modified_time'];
-          final poster = (item['poster'] ?? '').toString();
+          final rawPoster = (item['poster'] ?? '').toString().trim();
+          final poster = rawPoster.isNotEmpty ? rawPoster : '$rel/folder.jpg';
           if (poster.isNotEmpty) {
             final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
             final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
             await _syncSingleBinaryAsset(host, posterUri, forceRefresh: false);
           }
+
+          // Also ensure any missing /api/poster or /api/thumbnail inside already-cached detailHtml is fetched
+          try {
+            final cleanRel = rel.replaceAll('\\', '/');
+            final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
+            final pageKey = _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
+            final pFile = File('${_pagesDir!.path}/$pageKey.json');
+            if (await pFile.exists()) {
+              final rawJson = jsonDecode(await pFile.readAsString());
+              final bodyHtml = (rawJson is Map ? rawJson['body'] : '')?.toString() ?? '';
+              if (bodyHtml.isNotEmpty) {
+                for (final imgUri in _extractImageUrisFromHtml(host, bodyHtml)) {
+                  if (!_isOnline) break;
+                  final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
+                  final bin = File('${_postersDir!.path}/$k.bin');
+                  if (!bin.existsSync() || bin.lengthSync() <= 0) {
+                    await _syncSingleBinaryAsset(host, imgUri, forceRefresh: true);
+                  }
+                }
+              }
+            }
+          } catch (_) {}
         }));
 
         await Future.delayed(const Duration(milliseconds: 25));
@@ -1585,7 +1846,7 @@ class OfflineCacheService {
 
     File? checkPath(String p) {
       final uri = Uri(path: '/api/poster', queryParameters: {'path': p});
-      final key = _hashKey(_normalizeBinaryKey(uri));
+      final key = _hashKey(_normalizeCanonicalBinaryKey(uri));
       final f = File('${_postersDir!.path}/$key.bin');
       if (f.existsSync()) {
         try {
