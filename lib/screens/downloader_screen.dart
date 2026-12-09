@@ -16,8 +16,17 @@ import '../services/watch_history_service.dart';
 import '../services/offline_cache_service.dart';
 import '../main.dart';
 
+enum DownloaderTabMode { queue, watch }
+
 class DownloaderScreen extends StatefulWidget {
-  const DownloaderScreen({super.key});
+  final DownloaderTabMode mode;
+  final bool isActiveTab;
+
+  const DownloaderScreen({
+    super.key,
+    this.mode = DownloaderTabMode.queue,
+    this.isActiveTab = true,
+  });
 
   static String? pendingCustomerName;
   static int pendingMovieCount = 0;
@@ -45,29 +54,52 @@ class DownloaderScreen extends StatefulWidget {
 class _DownloaderScreenState extends State<DownloaderScreen> {
   final engine = DownloadEngine();
   final watchHistory = WatchHistoryService();
-  late String currentTab;
 
   bool _wasDownloading = false;
   bool _isVoucherShowing = false;
   bool _isDuplicateDialogShowing = false;
   Player? _voicePlayer;
 
+  // Watch Library state (Search & Long-Press multi-select mode)
+  bool _isWatchSelectionMode = false;
+  bool _isWatchSearching = false;
+  final TextEditingController _watchSearchController = TextEditingController();
+  String _watchSearchQuery = '';
+
+  bool get _isWatchMode => widget.mode == DownloaderTabMode.watch;
+
   @override
   void initState() {
     super.initState();
-    currentTab = engine.activeTab.value;
-    engine.activeTab.addListener(_handleTabChange);
     engine.addListener(_handleEngineStateChange);
     watchHistory.addListener(_handleWatchHistoryChanged);
     watchHistory.init();
     OfflineCacheService.instance.posterIndexVersion.addListener(_handlePosterIndexChanged);
     OfflineCacheService.instance.ensurePosterIndexReady();
-    _updateOrientations(currentTab);
+    if (widget.isActiveTab) {
+      _updateOrientations();
+    }
 
-    if (engine.hasDuplicates) {
+    if (!_isWatchMode && engine.hasDuplicates) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _triggerDuplicateDialog();
       });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant DownloaderScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isActiveTab && !oldWidget.isActiveTab) {
+      _updateOrientations();
+      if (!_isWatchMode && engine.hasDuplicates && !_isDuplicateDialogShowing) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _triggerDuplicateDialog();
+        });
+      }
+    }
+    if (!widget.isActiveTab && oldWidget.isActiveTab && _isWatchSelectionMode) {
+      _exitWatchSelectionMode();
     }
   }
 
@@ -83,16 +115,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     }
   }
 
-  void _handleTabChange() {
-    if (mounted) {
-      setState(() {
-        currentTab = engine.activeTab.value;
-      });
-      _updateOrientations(currentTab);
-    }
-  }
-
   void _handleEngineStateChange() {
+    if (_isWatchMode) return;
+
     if (engine.hasDuplicates && !_isDuplicateDialogShowing && mounted) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _triggerDuplicateDialog();
@@ -109,6 +134,32 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       _wasDownloading = false;
       _triggerVoucherAndVoice();
     }
+  }
+
+  void _enterWatchSelectionMode([DownloadItem? initialItem]) {
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _isWatchSelectionMode = true;
+      for (final d in engine.downloads) {
+        if (d.status == 'finished') {
+          d.isSelected = false;
+        }
+      }
+      if (initialItem != null) {
+        initialItem.isSelected = true;
+      }
+    });
+  }
+
+  void _exitWatchSelectionMode() {
+    setState(() {
+      _isWatchSelectionMode = false;
+      for (final d in engine.downloads) {
+        if (d.status == 'finished') {
+          d.isSelected = false;
+        }
+      }
+    });
   }
 
   // 🌟 Finished / Storage ထဲတွင် ရှိပြီးသား ဖိုင်အမည်တူ တွေ့ရှိပါက Overwrite / Ignore ရွေးချယ်ခိုင်းခြင်း
@@ -153,7 +204,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      "အောက်ပါဖိုင်များသည် Finished / Storage ထဲတွင် ရှိပြီးသား ဖြစ်နေပါသည်။ အစားထိုးဒေါင်းမည် (Overwrite) လား ကျော်သွားမည် (Ignore) လား ရွေးချယ်ပါ -",
+                      "အောက်ပါဖိုင်များသည် ကြည့်မည် / Storage ထဲတွင် ရှိပြီးသား ဖြစ်နေပါသည်။ အစားထိုးဒေါင်းမည် (Overwrite) လား ကျော်သွားမည် (Ignore) လား ရွေးချယ်ပါ -",
                       style: TextStyle(color: Color(0xFFC9D1D9), fontSize: 12),
                     ),
                     if (dups.length > 1) ...[
@@ -359,101 +410,24 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       if (files.isEmpty || !mounted) return;
 
       await _stopVoicePlayback();
-      final player = Player();
-      _voicePlayer = player;
+      _voicePlayer = Player();
 
-      for (final relativeUrl in files) {
-        if (!_isVoucherShowing || !mounted || _voicePlayer != player) break;
-        final fullUrl = '$workingServer$relativeUrl';
+      final List<Media> playlist = files
+          .map((fn) => Media('$workingServer/static/voice/${Uri.encodeComponent(fn.toString())}'))
+          .toList();
 
-        try {
-          final done = Completer<void>();
-          late StreamSubscription<bool> sub;
-          sub = player.stream.completed.listen((completed) {
-            if (completed && !done.isCompleted) {
-              done.complete();
-            }
-          });
-          await player.open(Media(fullUrl), play: true);
-          await done.future.timeout(const Duration(seconds: 8), onTimeout: () {});
-          await sub.cancel();
-          await Future.delayed(const Duration(milliseconds: 60));
-        } catch (_) {}
-      }
-
-      if (_voicePlayer == player) {
-        _voicePlayer = null;
-        await player.dispose();
-      }
+      await _voicePlayer!.open(Playlist(playlist), play: true);
     } catch (_) {}
   }
 
   Future<void> _stopVoicePlayback() async {
     try {
-      final p = _voicePlayer;
-      _voicePlayer = null;
-      if (p != null) {
-        await p.stop();
-        await p.dispose();
+      if (_voicePlayer != null) {
+        await _voicePlayer!.stop();
+        await _voicePlayer!.dispose();
+        _voicePlayer = null;
       }
     } catch (_) {}
-  }
-
-  Future<void> _sendPrintJob(BuildContext ctx, String serverUrl, String customer, int mc, int sc) async {
-    final List<String> targetServers = [
-      serverUrl,
-      'http://10.10.10.10:1000',
-      'http://192.168.1.50:1000',
-    ].toSet().toList();
-
-    bool printSuccess = false;
-    String lastError = "ဆာဗာသို့ ချိတ်ဆက်မရပါ";
-
-    for (final target in targetServers) {
-      if (target.isEmpty) continue;
-      try {
-        final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 2000);
-        final req = await client.postUrl(Uri.parse('$target/api/voucher/print'));
-        req.headers.set('Content-Type', 'application/json');
-        req.add(utf8.encode(jsonEncode({
-          'customer': customer,
-          'movie_count': mc,
-          'series_count': sc,
-        })));
-        final resp = await req.close();
-        final respBody = await resp.transform(utf8.decoder).join();
-        client.close();
-
-        if (resp.statusCode == HttpStatus.ok) {
-          printSuccess = true;
-          break;
-        } else {
-          lastError = "Server ($target): HTTP ${resp.statusCode} - $respBody";
-        }
-      } catch (e) {
-        lastError = "ချိတ်ဆက်မှုမအောင်မြင်ပါ ($target): $e";
-      }
-    }
-
-    if (!ctx.mounted) return;
-
-    if (printSuccess) {
-      ScaffoldMessenger.of(ctx).showSnackBar(
-        const SnackBar(
-          content: Text("✅ ဘောက်ချာ ထုတ်ပြီးပါပြီ"),
-          backgroundColor: Color(0xFF238636),
-          duration: Duration(seconds: 2),
-        ),
-      );
-    } else {
-      ScaffoldMessenger.of(ctx).showSnackBar(
-        SnackBar(
-          content: Text("⚠️ $lastError"),
-          backgroundColor: const Color(0xFFB91C1C),
-          duration: const Duration(seconds: 4),
-        ),
-      );
-    }
   }
 
   Future<void> _showVoucherDialog({
@@ -643,8 +617,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     return false;
   }
 
-  void _updateOrientations(String tab) {
-    if (tab == 'Finished' || _isTabletDevice()) {
+  void _updateOrientations() {
+    if (_isWatchMode || _isTabletDevice()) {
       SystemChrome.setPreferredOrientations([
         DeviceOrientation.portraitUp,
         DeviceOrientation.portraitDown,
@@ -660,11 +634,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
   @override
   void dispose() {
+    _watchSearchController.dispose();
     _stopVoicePlayback();
     OfflineCacheService.instance.posterIndexVersion.removeListener(_handlePosterIndexChanged);
     watchHistory.removeListener(_handleWatchHistoryChanged);
     engine.removeListener(_handleEngineStateChange);
-    engine.activeTab.removeListener(_handleTabChange);
     if (_isTabletDevice()) {
       SystemChrome.setPreferredOrientations([
         DeviceOrientation.portraitUp,
@@ -689,7 +663,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         });
       },
       child: Padding(
-        padding: EdgeInsets.fromLTRB(6, isFinished ? 16 : 10, 14, isFinished ? 16 : 10),
+        padding: EdgeInsets.fromLTRB(4, isFinished ? 14 : 10, 10, isFinished ? 14 : 10),
         child: SizedBox(
           height: 22,
           width: 22,
@@ -698,7 +672,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
               value: item.isSelected,
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               visualDensity: VisualDensity.compact,
-              activeColor: const Color(0xFF238636),
+              activeColor: const Color(0xFF00E676),
+              checkColor: Colors.black,
               side: const BorderSide(color: Color(0xFF8B949E), width: 1.5),
               onChanged: (_) {},
             ),
@@ -708,22 +683,22 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     );
   }
 
-  Widget _buildFinishedFallbackThumb({required bool isApk}) {
+  Widget _buildFinishedFallbackThumb({required bool isApk, double width = 44, double height = 60}) {
     return Container(
-      width: 44,
-      height: 60,
+      width: width,
+      height: height,
       decoration: BoxDecoration(
         color: const Color(0xFF0D1117),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: const Color(0xFF2B3A4F), width: 0.8),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFF2B3A4F), width: 0.9),
       ),
       child: Center(
         child: Container(
           padding: const EdgeInsets.all(6),
           decoration: BoxDecoration(
             color: isApk
-                ? const Color(0xFF58A6FF).withOpacity(0.14)
-                : const Color(0xFF00E676).withOpacity(0.14),
+                ? const Color(0xFF58A6FF).withOpacity(0.15)
+                : const Color(0xFF00E676).withOpacity(0.15),
             shape: BoxShape.circle,
           ),
           child: Icon(
@@ -736,44 +711,52 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     );
   }
 
-  Widget _buildFinishedThumbnail(DownloadItem item, bool isApk) {
+  Widget _buildFinishedThumbnail(
+    DownloadItem item,
+    bool isApk, {
+    double width = 44,
+    double height = 60,
+    bool showPlayBadge = false,
+  }) {
     if (isApk) {
-      return _buildFinishedFallbackThumb(isApk: true);
+      return _buildFinishedFallbackThumb(isApk: true, width: width, height: height);
     }
     final File? posterFile = OfflineCacheService.instance.getCachedPosterForFileSync(item.name);
     if (posterFile == null) {
-      return _buildFinishedFallbackThumb(isApk: false);
+      return _buildFinishedFallbackThumb(isApk: false, width: width, height: height);
     }
     return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(8),
       child: SizedBox(
-        width: 44,
-        height: 60,
+        width: width,
+        height: height,
         child: Stack(
           fit: StackFit.expand,
           children: [
             Image.file(
               posterFile,
               fit: BoxFit.cover,
-              cacheWidth: 120,
-              errorBuilder: (_, __, ___) => _buildFinishedFallbackThumb(isApk: false),
+              cacheWidth: 140,
+              errorBuilder: (_, __, ___) =>
+                  _buildFinishedFallbackThumb(isApk: false, width: width, height: height),
             ),
-            Positioned(
-              right: 3,
-              bottom: 3,
-              child: Container(
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: Colors.black.withOpacity(0.68),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.play_arrow_rounded,
-                  size: 13,
-                  color: Color(0xFF00E676),
+            if (showPlayBadge)
+              Positioned(
+                right: 3,
+                bottom: 3,
+                child: Container(
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.72),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.play_arrow_rounded,
+                    size: 13,
+                    color: Color(0xFF00E676),
+                  ),
                 ),
               ),
-            ),
           ],
         ),
       ),
@@ -785,6 +768,14 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     double mb = bytes / (1024 * 1024);
     if (mb >= 1024) return "${(mb / 1024).toStringAsFixed(1)} GB";
     return "${mb.toStringAsFixed(1)} MB";
+  }
+
+  String _formatDurationMs(int ms) {
+    final d = Duration(milliseconds: ms);
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return h > 0 ? "$h:$m:$s" : "$m:$s";
   }
 
   Future<void> _showAddUrlDialog() async {
@@ -803,7 +794,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E232B),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         title: Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -909,6 +900,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         builder: (context, setModalState) {
           return AlertDialog(
             backgroundColor: const Color(0xFF1E232B),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             title: const Row(
               children: [
                 Icon(Icons.settings_suggest, color: Color(0xFF58A6FF), size: 22),
@@ -930,7 +922,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     contentPadding: EdgeInsets.zero,
                     dense: true,
                     title: const Text("📱 ဖုန်း Storage (Internal)", style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
-                    subtitle: Text("လက်ကျန်: ${_formatBytes(engine.freeStorageBytes)}", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
+                    subtitle: Text("လက်ကျန်: ${_formatBytes(engine.freeStorageBytes)} / ${_formatBytes(engine.totalStorageBytes)}", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
                     onChanged: (val) {
                       if (val != null) {
                         engine.setStorageTarget(val);
@@ -953,7 +945,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       ],
                     ),
                     subtitle: Text(
-                      engine.isSdAvailable ? "လက်ကျန်: ${_formatBytes(engine.freeSdBytes)}" : "ဖုန်းထဲတွင် SD ကတ် ထည့်မထားပါ",
+                      engine.isSdAvailable
+                          ? "လက်ကျန်: ${_formatBytes(engine.freeSdBytes)} / ${_formatBytes(engine.totalSdBytes)}"
+                          : "ဖုန်းထဲတွင် SD ကတ် ထည့်မထားပါ",
                       style: TextStyle(color: engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFFF85149), fontSize: 11),
                     ),
                     onChanged: engine.isSdAvailable
@@ -1147,12 +1141,17 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           backgroundColor: const Color(0xFF1E232B),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           title: Row(
             children: [
-              const Icon(Icons.delete_forever, color: Color(0xFFF85149), size: 26),
+              const Icon(Icons.delete_forever, color: Color(0xFFF85149), size: 24),
               const SizedBox(width: 8),
-              Text(title, style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.bold),
+                ),
+              ),
             ],
           ),
           content: Column(
@@ -1191,6 +1190,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
       if (confirmed == true) {
         engine.deleteFinishedItems(items, deleteActualFile: true);
+        if (_isWatchSelectionMode) {
+          _isWatchSelectionMode = false;
+        }
         setState(() {});
       }
     } else {
@@ -1215,7 +1217,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     }
   }
 
-  // 🌟 Finished ထဲမှ ဗီဒီယိုများကို Built-in All-Format MediaKit Player ဖြင့်သာ ဖွင့်ခြင်း
+  // 🌟 ကြည့်မည် Tab မှ ဗီဒီယိုများကို Built-in All-Format MediaKit Player ဖြင့်သာ ဖွင့်ခြင်း
   Future<void> _openDownloadedFile(DownloadItem item) async {
     final finishedList = engine.downloads
         .where((d) => d.status == 'finished' && !d.name.toLowerCase().endsWith('.apk'))
@@ -1279,7 +1281,991 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         ),
       ),
     );
-    _updateOrientations(currentTab);
+    _updateOrientations();
+  }
+
+  // ==========================================================================
+  // TAB 1 UI: ဒေါင်းနေဆဲ (QUEUE / TRANSFER SCREEN)
+  // ==========================================================================
+  Widget _buildQueueScreen(BuildContext context) {
+    final queueList = engine.downloads.where((d) => d.status != 'finished').toList();
+    final qCount = queueList.length;
+    final selectedItems = queueList.where((d) => d.isSelected).toList();
+    final totalQueueBytes = queueList.fold(0, (sum, item) => sum + item.sizeBytes);
+    final isInternalActive = engine.storageTarget == 'internal';
+    final isSdActive = engine.storageTarget == 'sdcard';
+    final bool isAnyDownloading =
+        engine.downloads.any((d) => d.status == 'downloading' || engine.isDownloading);
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0D1117),
+      body: SafeArea(
+        child: Column(
+          children: [
+            // Clean AppBar
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
+              child: Row(
+                children: [
+                  const Icon(Icons.downloading_rounded, color: Color(0xFF00E676), size: 22),
+                  const SizedBox(width: 8),
+                  const Text(
+                    "ဒေါင်းနေဆဲ",
+                    style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                  if (qCount > 0) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF238636).withOpacity(0.25),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
+                      ),
+                      child: Text(
+                        "$qCount",
+                        style: const TextStyle(color: Color(0xFF00E676), fontSize: 11.5, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                  const Spacer(),
+                  IconButton(
+                    icon: const Icon(Icons.settings_outlined, color: Color(0xFFC9D1D9), size: 22),
+                    onPressed: _showStorageSettingDialog,
+                    tooltip: "Settings & Update",
+                    padding: const EdgeInsets.all(6),
+                    constraints: const BoxConstraints(),
+                  ),
+                  const SizedBox(width: 4),
+                  PopupMenuButton<String>(
+                    icon: const Icon(Icons.more_vert_rounded, color: Color(0xFFC9D1D9), size: 22),
+                    color: const Color(0xFF1E232B),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    onSelected: (val) {
+                      if (val == 'add_url') {
+                        _showAddUrlDialog();
+                      } else if (val == 'select_all') {
+                        setState(() {
+                          final nextVal = !(queueList.isNotEmpty && queueList.every((d) => d.isSelected));
+                          for (final d in queueList) {
+                            d.isSelected = nextVal;
+                          }
+                        });
+                      } else if (val == 'delete_selected' && selectedItems.isNotEmpty) {
+                        _confirmDelete(
+                          items: selectedItems,
+                          title: "ရွေးထားသော စာရင်းဖျက်မည် (${selectedItems.length})",
+                          isFinishedTab: false,
+                        );
+                      }
+                    },
+                    itemBuilder: (ctx) => [
+                      const PopupMenuItem<String>(
+                        value: 'add_url',
+                        child: Row(
+                          children: [
+                            Icon(Icons.add_link_rounded, color: Color(0xFF00E676), size: 18),
+                            SizedBox(width: 10),
+                            Text("Download Link ထည့်ရန်", style: TextStyle(color: Colors.white, fontSize: 13)),
+                          ],
+                        ),
+                      ),
+                      if (qCount > 0)
+                        PopupMenuItem<String>(
+                          value: 'select_all',
+                          child: Row(
+                            children: [
+                              const Icon(Icons.select_all_rounded, color: Color(0xFF58A6FF), size: 18),
+                              const SizedBox(width: 10),
+                              Text(
+                                queueList.every((d) => d.isSelected) ? "ရွေးချယ်မှု ဖြုတ်မည်" : "အားလုံး ရွေးချယ်မည်",
+                                style: const TextStyle(color: Colors.white, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (selectedItems.isNotEmpty)
+                        PopupMenuItem<String>(
+                          value: 'delete_selected',
+                          child: Row(
+                            children: [
+                              const Icon(Icons.delete_sweep_rounded, color: Color(0xFFF85149), size: 18),
+                              const SizedBox(width: 10),
+                              Text(
+                                "ရွေးထားသည်များ ဖျက်မည် (${selectedItems.length})",
+                                style: const TextStyle(color: Color(0xFFF85149), fontSize: 13, fontWeight: FontWeight.bold),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+            // Compact 1-Line Storage Chips
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => engine.setStorageTarget('internal'),
+                      borderRadius: BorderRadius.circular(20),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: isInternalActive ? const Color(0xFF162722) : const Color(0xFF161B22),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: isInternalActive
+                                ? (engine.isStorageLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
+                                : const Color(0xFF2B3A4F),
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.phone_android_rounded,
+                              size: 14,
+                              color: isInternalActive ? const Color(0xFF00E676) : const Color(0xFF8B949E),
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                "ဖုန်း: ${_formatBytes(engine.freeStorageBytes)} free",
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isInternalActive ? Colors.white : const Color(0xFF8B949E),
+                                  fontSize: 11.5,
+                                  fontWeight: isInternalActive ? FontWeight.bold : FontWeight.normal,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: InkWell(
+                      onTap: engine.isSdAvailable ? () => engine.setStorageTarget('sdcard') : null,
+                      borderRadius: BorderRadius.circular(20),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: isSdActive ? const Color(0xFF162722) : const Color(0xFF161B22),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: isSdActive ? const Color(0xFF00E676) : const Color(0xFF2B3A4F),
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.sd_card_rounded,
+                              size: 14,
+                              color: isSdActive
+                                  ? const Color(0xFF00E676)
+                                  : (engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFF484F58)),
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                engine.isSdAvailable
+                                    ? "SD: ${_formatBytes(engine.freeSdBytes)} free"
+                                    : "SD ကတ် မရှိပါ",
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isSdActive
+                                      ? Colors.white
+                                      : (engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFF484F58)),
+                                  fontSize: 11.5,
+                                  fontWeight: isSdActive ? FontWeight.bold : FontWeight.normal,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Slim Action Row (Start All / Pause All + Total Size + Bulk Delete if selected)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+              child: Row(
+                children: [
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: isAnyDownloading ? const Color(0xFFD97706) : const Color(0xFF238636),
+                      disabledBackgroundColor: const Color(0xFF21262D),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      minimumSize: Size.zero,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                      elevation: 0,
+                    ),
+                    onPressed: qCount == 0
+                        ? null
+                        : () {
+                            if (isAnyDownloading) {
+                              engine.pauseAll();
+                            } else {
+                              engine.startAllQueued();
+                            }
+                          },
+                    icon: Icon(
+                      isAnyDownloading ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      size: 18,
+                      color: qCount == 0 ? const Color(0xFF6E7681) : Colors.white,
+                    ),
+                    label: Text(
+                      isAnyDownloading ? "ခေတ္တရပ်မည်" : "စတင်ဒေါင်းမည်",
+                      style: TextStyle(
+                        color: qCount == 0 ? const Color(0xFF6E7681) : Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  if (selectedItems.isNotEmpty) ...[
+                    InkWell(
+                      onTap: () {
+                        setState(() {
+                          final nextVal = !queueList.every((d) => d.isSelected);
+                          for (final d in queueList) {
+                            d.isSelected = nextVal;
+                          }
+                        });
+                      },
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF161B22),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: const Color(0xFF30363D)),
+                        ),
+                        child: Text(
+                          queueList.every((d) => d.isSelected) ? "Unselect" : "Select All",
+                          style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 11, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    InkWell(
+                      onTap: () => _confirmDelete(
+                        items: selectedItems,
+                        title: "ရွေးထားသော စာရင်းဖျက်မည် (${selectedItems.length})",
+                        isFinishedTab: false,
+                      ),
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF7F1D1D).withOpacity(0.5),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: const Color(0xFFF85149)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.delete_outline, color: Color(0xFFF85149), size: 14),
+                            const SizedBox(width: 3),
+                            Text(
+                              "${selectedItems.length}",
+                              style: const TextStyle(color: Color(0xFFF85149), fontSize: 11, fontWeight: FontWeight.bold),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ] else if (qCount > 0) ...[
+                    Text(
+                      "စုစုပေါင်း: ${_formatBytes(totalQueueBytes)}",
+                      style: const TextStyle(color: Color(0xFF8B949E), fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+
+            // Queue List
+            Expanded(
+              child: queueList.isEmpty
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.cloud_done_outlined, size: 46, color: Colors.white.withOpacity(0.18)),
+                          const SizedBox(height: 10),
+                          const Text(
+                            "ဒေါင်းလုဒ်ဆွဲရန် ဖိုင်များ မရှိသေးပါ",
+                            style: TextStyle(color: Color(0xFF8B949E), fontSize: 13.5),
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            "'ကားရွေး' Tab မှ ဇာတ်ကားများ ရွေးချယ်ဒေါင်းလုဒ်ဆွဲနိုင်ပါသည်",
+                            style: TextStyle(color: Color(0xFF6E7681), fontSize: 11.5),
+                          ),
+                        ],
+                      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
+                      itemCount: queueList.length,
+                      itemBuilder: (context, index) {
+                        final item = queueList[index];
+                        final isActive = item.status == 'downloading';
+                        return Container(
+                          margin: const EdgeInsets.symmetric(vertical: 4),
+                          padding: const EdgeInsets.fromLTRB(6, 8, 10, 10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF161B22),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: item.isSelected
+                                  ? const Color(0xFF00E676)
+                                  : (isActive ? const Color(0xFF238636) : const Color(0xFF21262D)),
+                              width: item.isSelected ? 1.4 : 1,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  _buildSelectionCheckbox(item, isFinished: false),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(20),
+                                    onTap: () => engine.togglePauseResume(item),
+                                    child: Container(
+                                      padding: const EdgeInsets.all(6),
+                                      decoration: BoxDecoration(
+                                        color: isActive ? const Color(0xFFD97706) : const Color(0xFF238636),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(
+                                        isActive ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                        size: 16,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 9),
+                                  Expanded(
+                                    child: Text(
+                                      item.name,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  InkWell(
+                                    onTap: () => _confirmDelete(
+                                      items: [item],
+                                      title: "စာရင်းဖျက်ခြင်း",
+                                      isFinishedTab: false,
+                                    ),
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: const Padding(
+                                      padding: EdgeInsets.all(5.0),
+                                      child: Icon(Icons.close_rounded, color: Color(0xFF8B949E), size: 19),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Padding(
+                                padding: const EdgeInsets.only(left: 10),
+                                child: Column(
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text(
+                                          _formatBytes(item.sizeBytes),
+                                          style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11),
+                                        ),
+                                        Text(
+                                          isActive
+                                              ? "${item.speed} • ${item.eta}"
+                                              : (item.isPaused ? "Paused" : "Queued"),
+                                          style: TextStyle(
+                                            color: isActive ? const Color(0xFF00E676) : const Color(0xFF8B949E),
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                        Text(
+                                          "${(item.progress * 100).toStringAsFixed(0)}%",
+                                          style: const TextStyle(color: Color(0xFFC9D1D9), fontSize: 11, fontWeight: FontWeight.w600),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 5),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(3),
+                                      child: LinearProgressIndicator(
+                                        value: item.progress,
+                                        backgroundColor: const Color(0xFF21262D),
+                                        color: isActive ? const Color(0xFF00E676) : const Color(0xFF38BDF8),
+                                        minHeight: 4.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ==========================================================================
+  // TAB 2 UI: ကြည့်မည် (CLEAN VIDEO LIBRARY + CONTINUE WATCHING + LONG-PRESS)
+  // ==========================================================================
+  Widget _buildWatchLibraryScreen(BuildContext context) {
+    final allFinished = engine.downloads
+        .where((d) => d.status == 'finished')
+        .toList()
+      ..sort((a, b) => DownloadEngine.naturalCompare(a.name, b.name));
+
+    final queryLower = _watchSearchQuery.trim().toLowerCase();
+    final filteredList = queryLower.isEmpty
+        ? allFinished
+        : allFinished.where((d) => d.name.toLowerCase().contains(queryLower)).toList();
+
+    final selectedItems = allFinished.where((d) => d.isSelected).toList();
+
+    // Find the most recently watched unfinished video for Continue Watching
+    DownloadItem? continueItem;
+    WatchProgress? continueProgress;
+    int latestWatchTs = -1;
+    for (final item in allFinished) {
+      if (item.name.toLowerCase().endsWith('.apk')) continue;
+      final wp = watchHistory.getProgress(item.name);
+      if (wp != null && wp.hasResumePoint && wp.updatedAt > latestWatchTs) {
+        latestWatchTs = wp.updatedAt;
+        continueItem = item;
+        continueProgress = wp;
+      }
+    }
+
+    final bool showContinueCard =
+        !_isWatchSelectionMode && queryLower.isEmpty && continueItem != null && continueProgress != null;
+
+    return PopScope(
+      canPop: !_isWatchSelectionMode && !_isWatchSearching,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_isWatchSelectionMode) {
+          _exitWatchSelectionMode();
+        } else if (_isWatchSearching) {
+          setState(() {
+            _isWatchSearching = false;
+            _watchSearchQuery = '';
+            _watchSearchController.clear();
+          });
+        }
+      },
+      child: Scaffold(
+        backgroundColor: const Color(0xFF0D1117),
+        body: SafeArea(
+          child: Column(
+            children: [
+              // Clean Top Bar (Switches smoothly into Selection Bar on Long-Press)
+              if (_isWatchSelectionMode)
+                Container(
+                  padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF161B22),
+                    border: Border(bottom: BorderSide(color: Color(0xFF30363D), width: 0.8)),
+                  ),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded, color: Colors.white, size: 22),
+                        onPressed: _exitWatchSelectionMode,
+                        tooltip: "ပယ်ဖျက်မည်",
+                        padding: const EdgeInsets.all(6),
+                        constraints: const BoxConstraints(),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        "ရွေးထားသည် (${selectedItems.length})",
+                        style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
+                      ),
+                      const Spacer(),
+                      InkWell(
+                        onTap: () {
+                          setState(() {
+                            final allSel = filteredList.isNotEmpty && filteredList.every((d) => d.isSelected);
+                            for (final d in filteredList) {
+                              d.isSelected = !allSel;
+                            }
+                          });
+                        },
+                        borderRadius: BorderRadius.circular(16),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF21262D),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.5)),
+                          ),
+                          child: Text(
+                            filteredList.isNotEmpty && filteredList.every((d) => d.isSelected)
+                                ? "Unselect"
+                                : "Select All",
+                            style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 11.5, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFB91C1C),
+                          disabledBackgroundColor: const Color(0xFF21262D),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                          elevation: 0,
+                        ),
+                        onPressed: selectedItems.isEmpty
+                            ? null
+                            : () => _confirmDelete(
+                                  items: selectedItems,
+                                  title: "ဗီဒီယိုများ ဖျက်မည် (${selectedItems.length})",
+                                  isFinishedTab: true,
+                                ),
+                        icon: const Icon(Icons.delete_outline_rounded, size: 16, color: Colors.white),
+                        label: const Text(
+                          "ဖျက်မည်",
+                          style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                Container(
+                  padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.video_library_rounded, color: Color(0xFF00E676), size: 22),
+                      const SizedBox(width: 8),
+                      const Text(
+                        "ကြည့်မည်",
+                        style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                      ),
+                      if (allFinished.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF238636).withOpacity(0.25),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
+                          ),
+                          child: Text(
+                            "${allFinished.length}",
+                            style: const TextStyle(color: Color(0xFF00E676), fontSize: 11.5, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                      const Spacer(),
+                      if (allFinished.isNotEmpty) ...[
+                        IconButton(
+                          icon: Icon(
+                            _isWatchSearching ? Icons.search_off_rounded : Icons.search_rounded,
+                            color: _isWatchSearching ? const Color(0xFF00E676) : const Color(0xFFC9D1D9),
+                            size: 22,
+                          ),
+                          onPressed: () {
+                            setState(() {
+                              _isWatchSearching = !_isWatchSearching;
+                              if (!_isWatchSearching) {
+                                _watchSearchQuery = '';
+                                _watchSearchController.clear();
+                              }
+                            });
+                          },
+                          tooltip: "ဇာတ်ကား ရှာရန်",
+                          padding: const EdgeInsets.all(6),
+                          constraints: const BoxConstraints(),
+                        ),
+                        const SizedBox(width: 6),
+                        IconButton(
+                          icon: const Icon(Icons.delete_outline_rounded, color: Color(0xFFC9D1D9), size: 22),
+                          onPressed: () => _enterWatchSelectionMode(),
+                          tooltip: "ရွေးချယ်ဖျက်ရန် (သို့) ဖိထားပါ",
+                          padding: const EdgeInsets.all(6),
+                          constraints: const BoxConstraints(),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+
+              // Inline Search Bar when toggled
+              if (_isWatchSearching && !_isWatchSelectionMode)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: SizedBox(
+                    height: 38,
+                    child: TextField(
+                      controller: _watchSearchController,
+                      autofocus: true,
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      onChanged: (val) => setState(() => _watchSearchQuery = val),
+                      decoration: InputDecoration(
+                        filled: true,
+                        fillColor: const Color(0xFF161B22),
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+                        hintText: "ကူးထားသော ဇာတ်ကားအမည် ရှာရန်...",
+                        hintStyle: const TextStyle(color: Color(0xFF8B949E), fontSize: 12.5),
+                        prefixIcon: const Icon(Icons.search_rounded, color: Color(0xFF8B949E), size: 18),
+                        suffixIcon: _watchSearchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.close_rounded, color: Color(0xFF8B949E), size: 17),
+                                onPressed: () {
+                                  _watchSearchController.clear();
+                                  setState(() => _watchSearchQuery = '');
+                                },
+                              )
+                            : null,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(20),
+                          borderSide: const BorderSide(color: Color(0xFF30363D)),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(20),
+                          borderSide: const BorderSide(color: Color(0xFF00E676)),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+              // Video Library List (with Featured Continue Watching at top)
+              Expanded(
+                child: filteredList.isEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.movie_outlined, size: 46, color: Colors.white.withOpacity(0.18)),
+                            const SizedBox(height: 10),
+                            Text(
+                              queryLower.isNotEmpty
+                                  ? "'$_watchSearchQuery' နှင့် ကိုက်ညီသော ဇာတ်ကား မတွေ့ပါ"
+                                  : "ပြီးဆုံးသွားသော ဇာတ်ကားများ မရှိသေးပါ",
+                              style: const TextStyle(color: Color(0xFF8B949E), fontSize: 13.5),
+                            ),
+                          ],
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(10, 2, 10, 14),
+                        itemCount: filteredList.length + (showContinueCard ? 1 : 0),
+                        itemBuilder: (context, idx) {
+                          if (showContinueCard && idx == 0) {
+                            final cw = continueItem!;
+                            final wp = continueProgress!;
+                            final pct = (wp.ratio * 100).toStringAsFixed(0);
+                            return Container(
+                              margin: const EdgeInsets.fromLTRB(0, 2, 0, 10),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                gradient: const LinearGradient(
+                                  colors: [Color(0xFF162232), Color(0xFF131B26)],
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                ),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.45), width: 1.1),
+                              ),
+                              child: InkWell(
+                                onTap: () => _openDownloadedFile(cw),
+                                borderRadius: BorderRadius.circular(12),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Row(
+                                      children: [
+                                        Icon(Icons.history_rounded, color: Color(0xFF38BDF8), size: 15),
+                                        SizedBox(width: 5),
+                                        Text(
+                                          "ဆက်ကြည့်ရန် (Continue Watching)",
+                                          style: TextStyle(
+                                            color: Color(0xFF38BDF8),
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        _buildFinishedThumbnail(cw, false, width: 48, height: 66),
+                                        const SizedBox(width: 11),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                cw.name,
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                              const SizedBox(height: 6),
+                                              Row(
+                                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                children: [
+                                                  Text(
+                                                    "${_formatDurationMs(wp.posMs)} / ${_formatDurationMs(wp.durMs)}",
+                                                    style: const TextStyle(
+                                                      color: Color(0xFF93C5FD),
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                  Text(
+                                                    "$pct%",
+                                                    style: const TextStyle(
+                                                      color: Color(0xFF00E676),
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.bold,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 5),
+                                              ClipRRect(
+                                                borderRadius: BorderRadius.circular(3),
+                                                child: LinearProgressIndicator(
+                                                  value: wp.ratio,
+                                                  backgroundColor: const Color(0xFF21262D),
+                                                  color: const Color(0xFF00E676),
+                                                  minHeight: 4,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Container(
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: const BoxDecoration(
+                                            color: Color(0xFF00E676),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: const Icon(
+                                            Icons.play_arrow_rounded,
+                                            color: Colors.black,
+                                            size: 20,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
+
+                          final itemIndex = showContinueCard ? idx - 1 : idx;
+                          final item = filteredList[itemIndex];
+                          final bool isApk = item.name.toLowerCase().endsWith('.apk');
+                          final wp = isApk ? null : watchHistory.getProgress(item.name);
+
+                          return Container(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            decoration: BoxDecoration(
+                              color: item.isSelected
+                                  ? const Color(0xFF172821)
+                                  : const Color(0xFF161B22),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: item.isSelected
+                                    ? const Color(0xFF00E676)
+                                    : const Color(0xFF21262D),
+                                width: item.isSelected ? 1.4 : 1,
+                              ),
+                            ),
+                            child: InkWell(
+                              onTap: () {
+                                if (_isWatchSelectionMode) {
+                                  setState(() {
+                                    item.isSelected = !item.isSelected;
+                                  });
+                                } else {
+                                  _openDownloadedFile(item);
+                                }
+                              },
+                              onLongPress: () {
+                                if (!_isWatchSelectionMode) {
+                                  _enterWatchSelectionMode(item);
+                                } else {
+                                  setState(() {
+                                    item.isSelected = !item.isSelected;
+                                  });
+                                }
+                              },
+                              borderRadius: BorderRadius.circular(12),
+                              child: Padding(
+                                padding: EdgeInsets.fromLTRB(
+                                  _isWatchSelectionMode ? 4 : 10,
+                                  8,
+                                  10,
+                                  8,
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    if (_isWatchSelectionMode) ...[
+                                      _buildSelectionCheckbox(item, isFinished: true),
+                                      const SizedBox(width: 2),
+                                    ],
+                                    _buildFinishedThumbnail(
+                                      item,
+                                      isApk,
+                                      width: 44,
+                                      height: 60,
+                                      showPlayBadge: false,
+                                    ),
+                                    const SizedBox(width: 11),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            item.name,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          const SizedBox(height: 5),
+                                          Row(
+                                            children: [
+                                              Text(
+                                                _formatBytes(item.sizeBytes),
+                                                style: const TextStyle(
+                                                  color: Color(0xFF8B949E),
+                                                  fontSize: 11,
+                                                ),
+                                              ),
+                                              if (wp != null && wp.isCompleted) ...[
+                                                const SizedBox(width: 8),
+                                                const Flexible(
+                                                  child: Text(
+                                                    "• ကြည့်ပြီး ✓",
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      color: Color(0xFF00E676),
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.bold,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ] else if (wp != null && wp.hasResumePoint) ...[
+                                                const SizedBox(width: 8),
+                                                Flexible(
+                                                  child: Text(
+                                                    "• ${_formatDurationMs(wp.posMs)} / ${_formatDurationMs(wp.durMs)}",
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      color: Color(0xFF58A6FF),
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                          if (wp != null && (wp.hasResumePoint || wp.isCompleted)) ...[
+                                            const SizedBox(height: 5),
+                                            ClipRRect(
+                                              borderRadius: BorderRadius.circular(2),
+                                              child: LinearProgressIndicator(
+                                                value: wp.isCompleted ? 1.0 : wp.ratio,
+                                                backgroundColor: const Color(0xFF21262D),
+                                                color: wp.isCompleted
+                                                    ? const Color(0xFF00E676)
+                                                    : const Color(0xFF58A6FF),
+                                                minHeight: 3,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    if (!_isWatchSelectionMode)
+                                      Container(
+                                        padding: const EdgeInsets.all(7),
+                                        decoration: BoxDecoration(
+                                          color: isApk
+                                              ? const Color(0xFF58A6FF).withOpacity(0.16)
+                                              : const Color(0xFF00E676).withOpacity(0.16),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Icon(
+                                          isApk ? Icons.install_mobile_rounded : Icons.play_arrow_rounded,
+                                          color: isApk ? const Color(0xFF58A6FF) : const Color(0xFF00E676),
+                                          size: 20,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -1287,575 +2273,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     return ListenableBuilder(
       listenable: engine,
       builder: (context, _) {
-        final qCount = engine.downloads.where((d) => d.status != 'finished').length;
-        final fCount = engine.downloads.where((d) => d.status == 'finished').length;
-
-        final currentList = engine.downloads.where((d) =>
-          (currentTab == 'Finished' && d.status == 'finished') ||
-          (currentTab == 'Queue' && d.status != 'finished')
-        ).toList();
-        if (currentTab == 'Finished') {
-          currentList.sort((a, b) => DownloadEngine.naturalCompare(a.name, b.name));
+        if (_isWatchMode) {
+          return _buildWatchLibraryScreen(context);
         }
-        final selectedItems = currentList.where((d) => d.isSelected).toList();
-
-        final totalQueueBytes = engine.downloads
-            .where((d) => d.status != 'finished')
-            .fold(0, (sum, item) => sum + item.sizeBytes);
-
-        final isInternalActive = engine.storageTarget == 'internal';
-        final isSdActive = engine.storageTarget == 'sdcard';
-        final bool isAnyDownloading = engine.downloads.any((d) => d.status == 'downloading' || engine.isDownloading);
-
-        return Scaffold(
-          backgroundColor: const Color(0xFF101317),
-          body: SafeArea(
-            child: Column(
-              children: [
-                if (currentTab == 'Queue') ...[
-                  Container(
-                    margin: const EdgeInsets.fromLTRB(8, 6, 8, 4),
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF16222F),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: engine.isStorageLow ? const Color(0xFFFF4444) : const Color(0xFF2563EB),
-                        width: 1.0,
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: InkWell(
-                            onTap: () => engine.setStorageTarget('internal'),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                              decoration: BoxDecoration(
-                                color: isInternalActive ? const Color(0xFF1E2F44) : const Color(0xFF0F1824),
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(color: isInternalActive ? const Color(0xFF00E676) : const Color(0xFF2B3A4F)),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      const Row(
-                                        children: [
-                                          Icon(Icons.phone_android, color: Color(0xFF00E676), size: 13),
-                                          SizedBox(width: 3),
-                                          Text("ဖုန်း Storage", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10.5)),
-                                        ],
-                                      ),
-                                      if (isInternalActive)
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                          decoration: BoxDecoration(color: const Color(0xFF00E676), borderRadius: BorderRadius.circular(3)),
-                                          child: const Text("သုံးနေ", style: TextStyle(color: Colors.black, fontSize: 8.5, fontWeight: FontWeight.bold)),
-                                        )
-                                    ],
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Text(_formatBytes(engine.freeStorageBytes), style: const TextStyle(color: Color(0xFF00E676), fontWeight: FontWeight.bold, fontSize: 12)),
-                                      Text("/ ${_formatBytes(engine.totalStorageBytes)}", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 9.5)),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 3),
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(2),
-                                    child: LinearProgressIndicator(
-                                      value: engine.totalStorageBytes > 0 ? (1.0 - (engine.freeStorageBytes / engine.totalStorageBytes)) : 0.0,
-                                      backgroundColor: const Color(0xFF263342),
-                                      color: const Color(0xFF00E676),
-                                      minHeight: 3.5,
-                                    ),
-                                  )
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: InkWell(
-                            onTap: engine.isSdAvailable ? () => engine.setStorageTarget('sdcard') : null,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                              decoration: BoxDecoration(
-                                color: isSdActive ? const Color(0xFF1E2F44) : const Color(0xFF0F1824),
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(color: isSdActive ? const Color(0xFF00E676) : const Color(0xFF2B3A4F)),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      const Row(
-                                        children: [
-                                          Icon(Icons.sd_card, color: Color(0xFF00E676), size: 13),
-                                          SizedBox(width: 3),
-                                          Text("SD ကတ်", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10.5)),
-                                        ],
-                                      ),
-                                      if (isSdActive)
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                          decoration: BoxDecoration(color: const Color(0xFF00E676), borderRadius: BorderRadius.circular(3)),
-                                          child: const Text("သုံးနေ", style: TextStyle(color: Colors.black, fontSize: 8.5, fontWeight: FontWeight.bold)),
-                                        )
-                                    ],
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Text(engine.isSdAvailable ? _formatBytes(engine.freeSdBytes) : "မရှိပါ", style: const TextStyle(color: Color(0xFF00E676), fontWeight: FontWeight.bold, fontSize: 12)),
-                                      Text(engine.isSdAvailable ? "/ ${_formatBytes(engine.totalSdBytes)}" : "", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 9.5)),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 3),
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(2),
-                                    child: LinearProgressIndicator(
-                                      value: (engine.isSdAvailable && engine.totalSdBytes > 0) ? (1.0 - (engine.freeSdBytes / engine.totalSdBytes)) : 0.0,
-                                      backgroundColor: const Color(0xFF263342),
-                                      color: const Color(0xFF00E676),
-                                      minHeight: 3.5,
-                                    ),
-                                  )
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF16222F),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: const Color(0xFF2563EB), width: 0.8),
-                    ),
-                    child: Row(
-                      children: [
-                        const Text("ဒေါင်းလုဒ်အစုအဝေးအရွယ်အစား: ", style: TextStyle(color: Color(0xFF8B949E), fontSize: 11.5)),
-                        Text(_formatBytes(totalQueueBytes), style: const TextStyle(color: Color(0xFF00E676), fontWeight: FontWeight.bold, fontSize: 12)),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    child: SizedBox(
-                      width: double.infinity,
-                      height: 38,
-                      child: ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: isAnyDownloading ? const Color(0xFFD97706) : const Color(0xFF238636),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                        ),
-                        onPressed: () {
-                          if (isAnyDownloading) {
-                            engine.pauseAll();
-                          } else {
-                            engine.startAllQueued();
-                          }
-                        },
-                        icon: Icon(isAnyDownloading ? Icons.pause : Icons.play_arrow, size: 18, color: Colors.white),
-                        label: Text(
-                          isAnyDownloading ? "ခေတ္တရပ်မည် (Pause All)" : "စတင်ဒေါင်းမည် (Start All)",
-                          style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-
-                Container(
-                  margin: const EdgeInsets.fromLTRB(8, 4, 8, 4),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF16222F),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: const Color(0xFF2563EB), width: 0.8),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(currentTab == 'Finished' ? Icons.video_library : Icons.hourglass_empty, color: const Color(0xFF58A6FF), size: 16),
-                          const SizedBox(width: 6),
-                          Text(
-                            currentTab == 'Finished' ? "FINISHED (ဗီဒီယိုများ - $fCount)" : "QUEUE (ဆိုင်းငံ့စာရင်း - $qCount)",
-                            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        children: [
-                          OutlinedButton(
-                            style: OutlinedButton.styleFrom(
-                              side: const BorderSide(color: Color(0xFF2563EB)),
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
-                              minimumSize: const Size(0, 28),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                            ),
-                            onPressed: currentList.isEmpty
-                                ? null
-                                : () {
-                                    setState(() {
-                                      final selectVal = !currentList.every((d) => d.isSelected);
-                                      for (var d in currentList) {
-                                        d.isSelected = selectVal;
-                                      }
-                                    });
-                                  },
-                            child: Text(
-                              currentList.isNotEmpty && currentList.every((d) => d.isSelected)
-                                  ? "Unselect"
-                                  : "Select All",
-                              style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 11),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          IconButton(
-                            onPressed: () {
-                              if (selectedItems.isEmpty) {
-                                ScaffoldMessenger.of(context).clearSnackBars();
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text(
-                                      "⚠️ ဖျက်မည့်ဖိုင်ကို အရင်ရွေးချယ်ပါ (အားလုံးဖျက်လိုပါက Select All ကို အရင်နှိပ်ပါ)",
-                                      style: TextStyle(color: Colors.white, fontSize: 12),
-                                    ),
-                                    backgroundColor: Color(0xFF1E293B),
-                                    duration: Duration(seconds: 2),
-                                  ),
-                                );
-                                return;
-                              }
-                              _confirmDelete(
-                                items: selectedItems,
-                                title: currentTab == 'Finished'
-                                    ? "ရွေးထားသော ဗီဒီယိုများ ဖျက်မည် (${selectedItems.length})"
-                                    : "ရွေးထားသော ဆိုင်းငံ့စာရင်း ဖျက်မည် (${selectedItems.length})",
-                                isFinishedTab: currentTab == 'Finished',
-                              );
-                            },
-                            icon: Icon(
-                              Icons.delete_sweep_rounded,
-                              color: selectedItems.isNotEmpty
-                                  ? const Color(0xFFF85149)
-                                  : const Color(0xFF6E7681),
-                              size: 26,
-                            ),
-                            tooltip: selectedItems.isNotEmpty
-                                ? "ရွေးထားသည်များ ဖျက်မည် (${selectedItems.length})"
-                                : "ဖျက်မည့်ဖိုင်ကို အရင်ရွေးပါ",
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(),
-                          ),
-                        ],
-                      )
-                    ],
-                  ),
-                ),
-
-                Expanded(
-                  child: currentList.isEmpty
-                      ? Center(
-                          child: Text(
-                            currentTab == 'Finished' ? "ပြီးဆုံးသွားသော ဇာတ်ကားများ မရှိသေးပါ" : "ဒေါင်းလုဒ်ဆွဲရန် ဖိုင်များ မရှိသေးပါ",
-                            style: const TextStyle(color: Color(0xFF8B949E), fontSize: 13),
-                          ),
-                        )
-                      : ListView.builder(
-                          itemCount: currentList.length,
-                          itemBuilder: (context, index) {
-                            final item = currentList[index];
-                            final isFinished = currentTab == 'Finished';
-                            final bool isApk = item.name.toLowerCase().endsWith('.apk');
-
-                            return Card(
-                              color: const Color(0xFF161B22),
-                              margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                                side: BorderSide(
-                                  color: item.isSelected ? const Color(0xFF238636) : const Color(0xFF2B3A4F),
-                                  width: item.isSelected ? 1.5 : 1,
-                                ),
-                              ),
-                              child: InkWell(
-                                onTap: isFinished ? () => _openDownloadedFile(item) : null,
-                                borderRadius: BorderRadius.circular(8),
-                                child: Padding(
-                                  padding: EdgeInsets.fromLTRB(4, isFinished ? 6 : 8, 10, isFinished ? 6 : 12),
-                                  child: isFinished
-                                      ? Row(
-                                          crossAxisAlignment: CrossAxisAlignment.center,
-                                          children: [
-                                            _buildSelectionCheckbox(item, isFinished: true),
-                                            const SizedBox(width: 4),
-                                            _buildFinishedThumbnail(item, isApk),
-                                            const SizedBox(width: 10),
-                                            Expanded(
-                                              child: Builder(
-                                                builder: (_) {
-                                                  final wp = isApk ? null : watchHistory.getProgress(item.name);
-                                                  String fmtMs(int ms) {
-                                                    final d = Duration(milliseconds: ms);
-                                                    final h = d.inHours;
-                                                    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-                                                    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-                                                    return h > 0 ? "$h:$m:$s" : "$m:$s";
-                                                  }
-                                                  return Column(
-                                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      Text(
-                                                        item.name,
-                                                        style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
-                                                        maxLines: 2,
-                                                        overflow: TextOverflow.ellipsis,
-                                                      ),
-                                                      const SizedBox(height: 5),
-                                                      Row(
-                                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                        children: [
-                                                          Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                                          if (wp != null && wp.isCompleted)
-                                                            const Flexible(
-                                                              child: Padding(
-                                                                padding: EdgeInsets.only(left: 6),
-                                                                child: Text(
-                                                                  "ကြည့်ပြီး ✓",
-                                                                  maxLines: 1,
-                                                                  overflow: TextOverflow.ellipsis,
-                                                                  style: TextStyle(color: Color(0xFF00E676), fontSize: 10.5, fontWeight: FontWeight.bold),
-                                                                ),
-                                                              ),
-                                                            )
-                                                          else if (wp != null && wp.hasResumePoint)
-                                                            Flexible(
-                                                              child: Padding(
-                                                                padding: const EdgeInsets.only(left: 6),
-                                                                child: Text(
-                                                                  "ကြည့်လက်စ ${fmtMs(wp.posMs)} / ${fmtMs(wp.durMs)}",
-                                                                  maxLines: 1,
-                                                                  overflow: TextOverflow.ellipsis,
-                                                                  style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 10.5, fontWeight: FontWeight.w600),
-                                                                ),
-                                                              ),
-                                                            ),
-                                                        ],
-                                                      ),
-                                                      if (wp != null && (wp.hasResumePoint || wp.isCompleted)) ...[
-                                                        const SizedBox(height: 4),
-                                                        ClipRRect(
-                                                          borderRadius: BorderRadius.circular(2),
-                                                          child: LinearProgressIndicator(
-                                                            value: wp.isCompleted ? 1.0 : wp.ratio,
-                                                            backgroundColor: const Color(0xFF21262D),
-                                                            color: wp.isCompleted ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
-                                                            minHeight: 3,
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ],
-                                                  );
-                                                },
-                                              ),
-                                            ),
-                                            const SizedBox(width: 6),
-                                            InkWell(
-                                              onTap: () => _confirmDelete(
-                                                items: [item],
-                                                title: "ဖိုင်ဖျက်ခြင်း",
-                                                isFinishedTab: true,
-                                              ),
-                                              child: const Padding(
-                                                padding: EdgeInsets.all(4.0),
-                                                child: Icon(Icons.delete_outline, color: Color(0xFFF85149), size: 22),
-                                              ),
-                                            ),
-                                          ],
-                                        )
-                                      : Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Row(
-                                              children: [
-                                                _buildSelectionCheckbox(item, isFinished: false),
-                                                const SizedBox(width: 6),
-                                                InkWell(
-                                                  borderRadius: BorderRadius.circular(20),
-                                                  onTap: () => engine.togglePauseResume(item),
-                                                  child: Padding(
-                                                    padding: const EdgeInsets.all(4),
-                                                    child: Container(
-                                                      padding: const EdgeInsets.all(5),
-                                                      decoration: BoxDecoration(
-                                                        color: item.status == 'downloading' ? const Color(0xFFD97706) : const Color(0xFF238636),
-                                                        shape: BoxShape.circle,
-                                                      ),
-                                                      child: Icon(
-                                                        item.status == 'downloading' ? Icons.pause : Icons.play_arrow,
-                                                        size: 15,
-                                                        color: Colors.white,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Expanded(
-                                                  child: Text(
-                                                    item.name,
-                                                    style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.bold),
-                                                    maxLines: 2,
-                                                    overflow: TextOverflow.ellipsis,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                InkWell(
-                                                  onTap: () => _confirmDelete(
-                                                    items: [item],
-                                                    title: "စာရင်းဖျက်ခြင်း",
-                                                    isFinishedTab: false,
-                                                  ),
-                                                  child: const Padding(
-                                                    padding: EdgeInsets.all(4.0),
-                                                    child: Icon(Icons.delete_outline, color: Color(0xFFF85149), size: 22),
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                            const SizedBox(height: 4),
-                                            Padding(
-                                              padding: const EdgeInsets.only(left: 6),
-                                              child: Column(
-                                                children: [
-                                                  Row(
-                                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                    children: [
-                                                      Text(_formatBytes(item.sizeBytes), style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                                      Text("${item.speed} • ${item.eta}", style: const TextStyle(color: Color(0xFF00E676), fontSize: 11, fontWeight: FontWeight.bold)),
-                                                      Text("${(item.progress * 100).toStringAsFixed(0)}%", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                                                    ],
-                                                  ),
-                                                  const SizedBox(height: 6),
-                                                  ClipRRect(
-                                                    borderRadius: BorderRadius.circular(3),
-                                                    child: LinearProgressIndicator(
-                                                      value: item.progress,
-                                                      backgroundColor: const Color(0xFF21262D),
-                                                      color: const Color(0xFF00E676),
-                                                      minHeight: 4,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                ),
-
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  color: const Color(0xFF16222F),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.settings_suggest, color: Color(0xFF58A6FF), size: 24),
-                        onPressed: _showStorageSettingDialog,
-                        tooltip: "Settings",
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: InkWell(
-                                onTap: () => engine.activeTab.value = 'Queue',
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
-                                  decoration: BoxDecoration(
-                                    color: currentTab == 'Queue' ? const Color(0xFF1F6FEB) : const Color(0xFF0F1824),
-                                    borderRadius: BorderRadius.circular(18),
-                                    border: Border.all(color: currentTab == 'Queue' ? const Color(0xFF58A6FF) : const Color(0xFF2B3A4F)),
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      const Icon(Icons.downloading, size: 16, color: Colors.white),
-                                      const SizedBox(width: 6),
-                                      Text("Queue ($qCount)", style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            InkWell(
-                              onTap: _showAddUrlDialog,
-                              borderRadius: BorderRadius.circular(18),
-                              child: Container(
-                                padding: const EdgeInsets.all(7),
-                                decoration: const BoxDecoration(
-                                  color: Color(0xFF00E676),
-                                  shape: BoxShape.circle,
-                                ),
-                                child: const Icon(Icons.add, size: 20, color: Colors.black),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: InkWell(
-                                onTap: () => engine.activeTab.value = 'Finished',
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
-                                  decoration: BoxDecoration(
-                                    color: currentTab == 'Finished' ? const Color(0xFF238636) : const Color(0xFF0F1824),
-                                    borderRadius: BorderRadius.circular(18),
-                                    border: Border.all(color: currentTab == 'Finished' ? const Color(0xFF00E676) : const Color(0xFF2B3A4F)),
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      const Icon(Icons.check_circle_outline, size: 16, color: Colors.white),
-                                      const SizedBox(width: 6),
-                                      Text("Finished ($fCount)", style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
+        return _buildQueueScreen(context);
       },
     );
   }
