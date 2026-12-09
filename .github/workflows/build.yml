@@ -153,6 +153,7 @@ jobs:
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
+          import android.provider.Settings
           import android.text.TextUtils
           import android.util.TypedValue
           import android.view.GestureDetector
@@ -509,8 +510,7 @@ jobs:
                       val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                       volumeLevel = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
 
-                      val curWinB = window.attributes.screenBrightness
-                      brightnessLevel = if (curWinB in 0.01f..1.0f) curWinB else 0.7f
+                      brightnessLevel = readInitialSystemBrightness()
                       touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
                       buildUi()
@@ -924,7 +924,7 @@ jobs:
                                       }
                                   }
                                   2 -> {
-                                      val delta = -(dy / (height * 0.65f))
+                                      val delta = -(dy / (height * 0.50f))
                                       applyBrightness((dragStartBrightness + delta).coerceIn(0.01f, 1.0f))
                                   }
                                   3 -> {
@@ -1191,6 +1191,30 @@ jobs:
                       }
                   } catch (_: Throwable) {}
                   scheduleHideControls()
+              }
+
+              private fun readInitialSystemBrightness(): Float {
+                  return try {
+                      val curWinB = window.attributes.screenBrightness
+                      if (curWinB in 0.01f..1.0f) return curWinB
+                      val sysVal = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, -1)
+                      if (sysVal >= 0) {
+                          var maxVal = 255
+                          val resId = resources.getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android")
+                          if (resId != 0) {
+                              val cfgMax = resources.getInteger(resId)
+                              if (cfgMax > 0) maxVal = cfgMax
+                          }
+                          if (sysVal > maxVal) {
+                              maxVal = if (sysVal > 2047) 4095 else if (sysVal > 1023) 2047 else 1023
+                          }
+                          (sysVal.toFloat() / maxVal.toFloat()).coerceIn(0.05f, 1.0f)
+                      } else {
+                          0.7f
+                      }
+                  } catch (_: Throwable) {
+                      0.7f
+                  }
               }
 
               private fun applyBrightness(value: Float) {
