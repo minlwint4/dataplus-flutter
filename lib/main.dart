@@ -374,6 +374,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     required IconData activeIcon,
     required String label,
     int badgeCount = 0,
+    Color activeAccent = const Color(0xFF00E676),
+    Color badgeColor = const Color(0xFF00E676),
   }) {
     final isSelected = _currentIndex == index;
     return Expanded(
@@ -381,18 +383,35 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
         behavior: HitTestBehavior.opaque,
         onTap: () => _selectTab(index),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          margin: const EdgeInsets.symmetric(horizontal: 3),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          margin: const EdgeInsets.symmetric(horizontal: 2.5),
           padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
           decoration: BoxDecoration(
-            color: isSelected
-                ? const Color(0xFF238636).withOpacity(0.24)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(18),
+            gradient: isSelected
+                ? LinearGradient(
+                    colors: [
+                      activeAccent.withOpacity(0.24),
+                      activeAccent.withOpacity(0.10),
+                    ],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  )
+                : null,
+            borderRadius: BorderRadius.circular(20),
             border: Border.all(
-              color: isSelected ? const Color(0xFF00E676).withOpacity(0.75) : Colors.transparent,
-              width: 1,
+              color: isSelected ? activeAccent.withOpacity(0.75) : Colors.transparent,
+              width: 1.1,
             ),
+            boxShadow: isSelected
+                ? [
+                    BoxShadow(
+                      color: activeAccent.withOpacity(0.16),
+                      blurRadius: 10,
+                      offset: const Offset(0, 2),
+                    ),
+                  ]
+                : null,
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -400,21 +419,35 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
               Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  Icon(
-                    isSelected ? activeIcon : icon,
-                    size: 18,
-                    color: isSelected ? const Color(0xFF00E676) : const Color(0xFF8B949E),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: isSelected ? activeAccent.withOpacity(0.18) : Colors.transparent,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      isSelected ? activeIcon : icon,
+                      size: 17.5,
+                      color: isSelected ? activeAccent : const Color(0xFF8B949E),
+                    ),
                   ),
                   if (badgeCount > 0)
                     Positioned(
                       right: -8,
-                      top: -5,
+                      top: -4,
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 0.5),
+                        padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF00E676),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: const Color(0xFF12161D), width: 1),
+                          color: badgeColor,
+                          borderRadius: BorderRadius.circular(9),
+                          border: Border.all(color: const Color(0xFF121824), width: 1.1),
+                          boxShadow: [
+                            BoxShadow(
+                              color: badgeColor.withOpacity(0.45),
+                              blurRadius: 4,
+                            ),
+                          ],
                         ),
                         child: Text(
                           badgeCount > 99 ? '99+' : '$badgeCount',
@@ -422,7 +455,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                             color: Colors.black,
                             fontSize: 9,
                             fontWeight: FontWeight.w900,
-                            height: 1.1,
+                            height: 1.05,
                           ),
                         ),
                       ),
@@ -436,8 +469,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                    fontSize: 11.8,
+                    letterSpacing: 0.1,
+                    fontWeight: isSelected ? FontWeight.w800 : FontWeight.w500,
                     color: isSelected ? Colors.white : const Color(0xFF8B949E),
                   ),
                 ),
@@ -481,35 +515,61 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
               listenable: _engine,
               builder: (context, _) {
                 final qCount = _engine.downloads.where((d) => d.status != 'finished').length;
+                final fCount = _engine.downloads.where((d) => d.status == 'finished').length;
                 return Container(
-                  height: 48,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 7),
                   decoration: const BoxDecoration(
-                    color: Color(0xFF12161D),
-                    border: Border(top: BorderSide(color: Color(0xFF21262D), width: 0.9)),
+                    color: Color(0xFF0B0F17),
+                    border: Border(top: BorderSide(color: Color(0xFF1E293B), width: 0.9)),
                   ),
-                  child: Row(
-                    children: [
-                      _buildNavTabItem(
-                        index: 0,
-                        icon: Icons.movie_filter_outlined,
-                        activeIcon: Icons.movie_filter_rounded,
-                        label: 'ကားရွေး',
+                  child: Container(
+                    height: 46,
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFF141B29), Color(0xFF101622)],
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
                       ),
-                      _buildNavTabItem(
-                        index: 1,
-                        icon: Icons.downloading_outlined,
-                        activeIcon: Icons.downloading_rounded,
-                        label: 'ဒေါင်းနေဆဲ',
-                        badgeCount: qCount,
-                      ),
-                      _buildNavTabItem(
-                        index: 2,
-                        icon: Icons.play_circle_outline_rounded,
-                        activeIcon: Icons.play_circle_fill_rounded,
-                        label: 'ကြည့်မည်',
-                      ),
-                    ],
+                      borderRadius: BorderRadius.circular(25),
+                      border: Border.all(color: const Color(0xFF263247), width: 1.0),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black54,
+                          blurRadius: 12,
+                          offset: Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      children: [
+                        _buildNavTabItem(
+                          index: 0,
+                          icon: Icons.explore_outlined,
+                          activeIcon: Icons.explore_rounded,
+                          label: 'ကားရွေး',
+                          activeAccent: const Color(0xFF00E676),
+                        ),
+                        _buildNavTabItem(
+                          index: 1,
+                          icon: Icons.downloading_outlined,
+                          activeIcon: Icons.downloading_rounded,
+                          label: 'ဒေါင်းနေဆဲ',
+                          badgeCount: qCount,
+                          activeAccent: const Color(0xFF00E676),
+                          badgeColor: const Color(0xFF00E676),
+                        ),
+                        _buildNavTabItem(
+                          index: 2,
+                          icon: Icons.play_circle_outline_rounded,
+                          activeIcon: Icons.play_circle_fill_rounded,
+                          label: 'ကြည့်မည်',
+                          badgeCount: fCount,
+                          activeAccent: const Color(0xFF38BDF8),
+                          badgeColor: const Color(0xFF38BDF8),
+                        ),
+                      ],
+                    ),
                   ),
                 );
               },
