@@ -483,10 +483,11 @@ jobs:
             --build-name=1.0.${{ github.run_number }} \
             --build-number=${{ github.run_number }} \
             --dart-define=APP_VERSION=1.0.${{ github.run_number }}
-          ls -lh build/app/outputs/flutter-apk/app-release.apk
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/dataplus.apk
+          ls -lh build/app/outputs/flutter-apk/dataplus.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: DATAPLUS_v1.0.${{ github.run_number }}
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/dataplus.apk
