@@ -2496,6 +2496,8 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
+  final ValueNotifier<Duration> _positionNotifier = ValueNotifier<Duration>(Duration.zero);
+  DateTime _lastUiPositionTick = DateTime.fromMillisecondsSinceEpoch(0);
   Tracks _tracks = const Tracks();
   Track _activeTrack = const Track();
 
@@ -2533,7 +2535,11 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
-    _player = Player();
+    _player = Player(
+      configuration: const PlayerConfiguration(
+        bufferSize: 32 * 1024 * 1024, // 32 MiB smooth demuxer buffer
+      ),
+    );
     _videoController = VideoController(_player);
 
     _enterFullscreenLandscape();
@@ -2549,16 +2555,34 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     WatchHistoryService().updateProgress(fileName, _position, _duration, flushNow: flushNow);
   }
 
-  Future<void> _initNativeControlsAndStart() async {
-    await WatchHistoryService().init();
-    // Allow libmpv software audio boost up to 200% (like MX Player SW boost)
+  Future<void> _applyMpvPerformanceOptions() async {
     try {
       if (_player.platform is NativePlayer) {
         final native = _player.platform as NativePlayer;
         await native.setProperty('volume-max', '200');
-        await native.setProperty('hwdec', 'auto-safe');
+        await native.setProperty(
+          'hwdec',
+          _useHardwareDecode ? 'mediacodec,mediacodec-copy,auto' : 'no',
+        );
+        await native.setProperty('hwdec-codecs', 'all');
+        await native.setProperty('vd-lavc-fast', 'yes');
+        await native.setProperty('vd-lavc-threads', '4');
+        await native.setProperty(
+          'vd-lavc-skiploopfilter',
+          _useHardwareDecode ? 'default' : 'nonref',
+        );
+        await native.setProperty('framedrop', 'vo');
+        await native.setProperty('cache', 'yes');
+        await native.setProperty('demuxer-max-bytes', '33554432'); // 32 MiB forward cache
+        await native.setProperty('demuxer-max-back-bytes', '16777216'); // 16 MiB backward cache
+        await native.setProperty('demuxer-readahead-secs', '20');
       }
     } catch (_) {}
+  }
+
+  Future<void> _initNativeControlsAndStart() async {
+    await WatchHistoryService().init();
+    await _applyMpvPerformanceOptions();
 
     // Read current Android hardware brightness via screen_brightness 1.0.1 (Flutter 3.24 compatible)
     try {
@@ -2637,7 +2661,14 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       if (_duration > Duration.zero) {
         _saveCurrentWatchPosition(flushNow: false);
       }
-      setState(() {});
+      // Update only the lightweight position ValueNotifier (throttled) instead of rebuilding
+      // the entire full-screen Video widget tree on every mpv position tick.
+      final now = DateTime.now();
+      final minGapMs = _showControls ? 220 : 1000;
+      if (now.difference(_lastUiPositionTick).inMilliseconds >= minGapMs) {
+        _lastUiPositionTick = now;
+        _positionNotifier.value = pos;
+      }
     }));
 
     _subs.add(_player.stream.tracks.listen((tracks) {
@@ -2744,17 +2775,12 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
 
   Future<void> _toggleDecoder() async {
     _useHardwareDecode = !_useHardwareDecode;
-    try {
-      if (_player.platform is NativePlayer) {
-        final native = _player.platform as NativePlayer;
-        await native.setProperty('hwdec', _useHardwareDecode ? 'auto-safe' : 'no');
-      }
-    } catch (_) {}
+    await _applyMpvPerformanceOptions();
     if (mounted) {
       setState(() {});
       _showHud(
         Icons.memory_rounded,
-        _useHardwareDecode ? "Decoder: HW+ (Hardware)" : "Decoder: SW (Software)",
+        _useHardwareDecode ? "Decoder: HW+ (MediaCodec)" : "Decoder: SW (Software)",
       );
       _startHideTimer();
     }
@@ -2795,6 +2821,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
       _errorText = '';
       _position = Duration.zero;
       _duration = Duration.zero;
+      _positionNotifier.value = Duration.zero;
     });
 
     try {
@@ -2857,6 +2884,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
   }
 
   void _toggleControls() {
+    _positionNotifier.value = _position;
     setState(() {
       _showControls = !_showControls;
     });
@@ -2889,6 +2917,8 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     var target = _position + offset;
     if (target < Duration.zero) target = Duration.zero;
     if (target > _duration) target = _duration;
+    _position = target;
+    _positionNotifier.value = target;
     _player.seek(target);
     _showHud(
       offset.isNegative ? Icons.replay_10_rounded : Icons.forward_10_rounded,
@@ -3043,6 +3073,7 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     for (final s in _subs) {
       s.cancel();
     }
+    _positionNotifier.dispose();
     _player.dispose();
     _setKeepScreenOn(false);
     if (_hasNativeBrightness) {
@@ -3065,7 +3096,6 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
     final currentFile = widget.playlist[_currentIndex];
     final title = currentFile.path.split('/').last;
     final maxMs = _duration.inMilliseconds > 0 ? _duration.inMilliseconds.toDouble() : 1.0;
-    final curMs = _position.inMilliseconds.toDouble().clamp(0.0, maxMs);
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -3398,37 +3428,46 @@ class _DataPlusVideoPlayerScreenState extends State<DataPlusVideoPlayerScreen> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Row(
-                        children: [
-                          Text(
-                            _formatDuration(_position),
-                            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                          ),
-                          Expanded(
-                            child: SliderTheme(
-                              data: SliderTheme.of(context).copyWith(
-                                trackHeight: 3.5,
-                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                                activeTrackColor: const Color(0xFF00E676),
-                                inactiveTrackColor: Colors.white24,
-                                thumbColor: const Color(0xFF00E676),
+                      ValueListenableBuilder<Duration>(
+                        valueListenable: _positionNotifier,
+                        builder: (context, posVal, _) {
+                          final curMs = posVal.inMilliseconds.toDouble().clamp(0.0, maxMs);
+                          return Row(
+                            children: [
+                              Text(
+                                _formatDuration(posVal),
+                                style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
                               ),
-                              child: Slider(
-                                value: curMs,
-                                min: 0.0,
-                                max: maxMs,
-                                onChanged: (val) {
-                                  _player.seek(Duration(milliseconds: val.round()));
-                                  _startHideTimer();
-                                },
+                              Expanded(
+                                child: SliderTheme(
+                                  data: SliderTheme.of(context).copyWith(
+                                    trackHeight: 3.5,
+                                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                                    activeTrackColor: const Color(0xFF00E676),
+                                    inactiveTrackColor: Colors.white24,
+                                    thumbColor: const Color(0xFF00E676),
+                                  ),
+                                  child: Slider(
+                                    value: curMs,
+                                    min: 0.0,
+                                    max: maxMs,
+                                    onChanged: (val) {
+                                      final seekPos = Duration(milliseconds: val.round());
+                                      _position = seekPos;
+                                      _positionNotifier.value = seekPos;
+                                      _player.seek(seekPos);
+                                      _startHideTimer();
+                                    },
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
-                          Text(
-                            _formatDuration(_duration),
-                            style: const TextStyle(color: Colors.white70, fontSize: 12),
-                          ),
-                        ],
+                              Text(
+                                _formatDuration(_duration),
+                                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                              ),
+                            ],
+                          );
+                        },
                       ),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
