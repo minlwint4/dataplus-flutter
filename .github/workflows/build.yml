@@ -76,6 +76,16 @@ jobs:
             sed -i 's/compileSdkVersion .*/compileSdkVersion 34/g' android/app/build.gradle || true
             sed -i '/defaultConfig {/a \        ndk {\n            abiFilters "armeabi-v7a", "arm64-v8a"\n        }' android/app/build.gradle
             sed -i '/buildTypes {/i \    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }' android/app/build.gradle
+
+            cat << 'PROGUARD_EOF' > android/app/proguard-rules.pro
+          -keep class androidx.media3.** { *; }
+          -dontwarn androidx.media3.**
+          -keep class com.dataplus.dataplus_app.** { *; }
+          -dontwarn com.dataplus.dataplus_app.**
+          PROGUARD_EOF
+
+            sed -i '/release {/a \            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"' android/app/build.gradle
+
             cat << 'GRADLE_DEPS_EOF' >> android/app/build.gradle
 
           dependencies {
@@ -121,7 +131,7 @@ jobs:
           sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>' android/app/src/main/AndroidManifest.xml
           sed -i 's/<application/<application android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true"/g' android/app/src/main/AndroidManifest.xml
 
-          sed -i '/<\/application>/i \        <activity\n            android:name=".DataPlusPlayerActivity"\n            android:exported="false"\n            android:screenOrientation="sensorLandscape"\n            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"\n            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" \/>\n        <provider\n            android:name="androidx.core.content.FileProvider"\n            android:authorities="${applicationId}.fileProvider"\n            android:exported="false"\n            android:grantUriPermissions="true">\n            <meta-data\n                android:name="android.support.FILE_PROVIDER_PATHS"\n                android:resource="@xml/filepaths" \/>\n        <\/provider>\n        <service\n            android:name=".DownloadForegroundService"\n            android:foregroundServiceType="dataSync"\n            android:exported="false" \/>' android/app/src/main/AndroidManifest.xml
+          sed -i '/<\/application>/i \        <activity\n            android:name=".DataPlusPlayerActivity"\n            android:exported="false"\n            android:hardwareAccelerated="true"\n            android:screenOrientation="sensorLandscape"\n            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"\n            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" \/>\n        <provider\n            android:name="androidx.core.content.FileProvider"\n            android:authorities="${applicationId}.fileProvider"\n            android:exported="false"\n            android:grantUriPermissions="true">\n            <meta-data\n                android:name="android.support.FILE_PROVIDER_PATHS"\n                android:resource="@xml/filepaths" \/>\n        <\/provider>\n        <service\n            android:name=".DownloadForegroundService"\n            android:foregroundServiceType="dataSync"\n            android:exported="false" \/>' android/app/src/main/AndroidManifest.xml
 
           mkdir -p android/app/src/main/kotlin/com/dataplus/dataplus_app
 
@@ -132,9 +142,9 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.ActivityInfo
+          import android.content.res.ColorStateList
           import android.graphics.Color
           import android.graphics.Typeface
-          import android.content.res.ColorStateList
           import android.graphics.drawable.GradientDrawable
           import android.media.AudioManager
           import android.media.audiofx.LoudnessEnhancer
@@ -172,21 +182,32 @@ jobs:
           import androidx.media3.exoplayer.DefaultLoadControl
           import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.exoplayer.SeekParameters
-          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import androidx.media3.exoplayer.source.ProgressiveMediaSource
           import androidx.media3.extractor.DefaultExtractorsFactory
           import org.json.JSONObject
           import java.io.File
           import java.io.IOException
           import java.io.RandomAccessFile
+          import java.util.Locale
           import kotlin.math.abs
           import kotlin.math.max
           import kotlin.math.min
           import kotlin.math.roundToInt
 
           /**
+           * In-memory handoff holder so large playlists (100+ episodes) never hit
+           * Android's Binder TransactionTooLargeException when starting the player Activity.
+           */
+          object PlayerLaunchData {
+              @Volatile var playlist: List<String> = emptyList()
+              @Volatile var initialIndex: Int = 0
+              @Volatile var keyBytes: ByteArray = ByteArray(0)
+              @Volatile var resumeJson: String = "{}"
+          }
+
+          /**
            * Direct file DataSource for Media3 ExoPlayer that transparently decrypts the first
            * 4096 bytes of DATA PLUS 4KB XOR-scrambled videos on ExoPlayer's background thread.
-           * Zero loopback HTTP server, zero Dart main-thread overhead, instant OS lseek().
            */
           class XorFileDataSource(
               private val keyBytes: ByteArray
@@ -342,13 +363,13 @@ jobs:
 
           /**
            * Native Android Media3 ExoPlayer Activity for DATA PLUS.
-           * • Pure SurfaceView hardware rendering (zero texture copy, zero stutter on rapid swipe/seek)
+           * • Pure SurfaceView hardware rendering + ProgressiveMediaSource (zero reflection)
+           * • Crash-safe lifecycle: immersive mode applied AFTER setContentView()
            * • Gesture controls: Horizontal Swipe Seek, Double-Tap -10s/+10s, Left Brightness, Right Volume + 200% Boost
-           * • Top/Bottom minimalist controls: Speed, Rotation, Fit/Stretch/Zoom, Screen Lock, Prev/Next Playlist
-           * • Syncs Continue Watching progress back to Flutter on finish
            */
           class DataPlusPlayerActivity : Activity() {
 
+              private var uiReady: Boolean = false
               private lateinit var rootLayout: FrameLayout
               private lateinit var surfaceView: SurfaceView
               private lateinit var gestureLayer: View
@@ -374,6 +395,7 @@ jobs:
               private lateinit var hudBar: ProgressBar
 
               private var exoPlayer: ExoPlayer? = null
+              private var progressiveSourceFactory: ProgressiveMediaSource.Factory? = null
               private var loudnessEnhancer: LoudnessEnhancer? = null
               private lateinit var audioManager: AudioManager
 
@@ -413,20 +435,20 @@ jobs:
 
               private val handler = Handler(Looper.getMainLooper())
               private val hideControlsRunnable = Runnable {
-                  if (!isScrubbing && exoPlayer?.isPlaying == true) {
+                  if (uiReady && !isScrubbing && exoPlayer?.isPlaying == true) {
                       setControlsVisible(false)
                   }
               }
               private val hideHudRunnable = Runnable {
-                  hudContainer.visibility = View.GONE
+                  if (uiReady) hudContainer.visibility = View.GONE
               }
               private val hideUnlockRunnable = Runnable {
-                  unlockPill.visibility = View.GONE
+                  if (uiReady) unlockPill.visibility = View.GONE
               }
               private val progressTicker = object : Runnable {
                   override fun run() {
                       val p = exoPlayer
-                      if (p != null && !isScrubbing) {
+                      if (uiReady && p != null && !isScrubbing) {
                           val dur = p.duration
                           val pos = p.currentPosition
                           if (dur > 0 && dur != C.TIME_UNSET) {
@@ -444,47 +466,74 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                      window.attributes = window.attributes.apply {
-                          layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                      }
-                  }
-                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                  enterImmersiveMode()
-
-                  playlist = intent.getStringArrayListExtra("playlist") ?: emptyList()
-                  currentIndex = intent.getIntExtra("initialIndex", 0).coerceIn(0, max(0, playlist.size - 1))
-                  keyBytes = intent.getByteArrayExtra("keyBytes") ?: ByteArray(0)
-                  val resumeJson = intent.getStringExtra("resumeJson") ?: "{}"
                   try {
-                      val obj = JSONObject(resumeJson)
-                      val keys = obj.keys()
-                      while (keys.hasNext()) {
-                          val k = keys.next()
-                          resumeMap[k.lowercase()] = obj.optLong(k, 0L)
+                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                          try {
+                              window.attributes = window.attributes.apply {
+                                  layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                              }
+                          } catch (_: Throwable) {}
                       }
-                  } catch (_: Exception) {}
+                      try {
+                          requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                      } catch (_: Throwable) {}
 
-                  audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                  val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                  val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                  volumeLevel = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                      playlist = if (PlayerLaunchData.playlist.isNotEmpty()) {
+                          PlayerLaunchData.playlist
+                      } else {
+                          intent.getStringArrayListExtra("playlist") ?: emptyList()
+                      }
+                      currentIndex = PlayerLaunchData.initialIndex.coerceIn(0, max(0, playlist.size - 1))
+                      keyBytes = if (PlayerLaunchData.keyBytes.isNotEmpty()) {
+                          PlayerLaunchData.keyBytes
+                      } else {
+                          intent.getByteArrayExtra("keyBytes") ?: ByteArray(0)
+                      }
+                      val resumeJson = if (PlayerLaunchData.resumeJson.isNotEmpty()) {
+                          PlayerLaunchData.resumeJson
+                      } else {
+                          intent.getStringExtra("resumeJson") ?: "{}"
+                      }
+                      try {
+                          val obj = JSONObject(resumeJson)
+                          val keys = obj.keys()
+                          while (keys.hasNext()) {
+                              val k = keys.next()
+                              resumeMap[k.lowercase()] = obj.optLong(k, 0L)
+                          }
+                      } catch (_: Throwable) {}
 
-                  val curWinB = window.attributes.screenBrightness
-                  brightnessLevel = if (curWinB in 0.01f..1.0f) curWinB else 0.7f
-                  touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+                      audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                      val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                      volumeLevel = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
 
-                  buildUi()
-                  setupGestureHandling()
+                      val curWinB = window.attributes.screenBrightness
+                      brightnessLevel = if (curWinB in 0.01f..1.0f) curWinB else 0.7f
+                      touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
-                  if (playlist.isEmpty()) {
+                      buildUi()
+                      uiReady = true
+                      setupGestureHandling()
+
+                      // IMPORTANT: Always apply immersive mode AFTER setContentView() so decorView/insetsController exist!
+                      window.decorView.post { enterImmersiveMode() }
+
+                      if (playlist.isEmpty()) {
+                          finishWithResult()
+                          return
+                      }
+
+                      initExoPlayer()
+                      loadVideoAt(currentIndex)
+                  } catch (t: Throwable) {
+                      val errIntent = Intent().apply {
+                          putExtra("errorMsg", "${t.javaClass.simpleName}: ${t.message}")
+                      }
+                      setResult(RESULT_CANCELED, errIntent)
                       finish()
-                      return
                   }
-
-                  initExoPlayer()
-                  loadVideoAt(currentIndex)
               }
 
               private fun dp(value: Int): Int {
@@ -753,7 +802,7 @@ jobs:
                       FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
                   )
 
-                  // 5. Floating Unlock Pill (visible on tap when screen is locked)
+                  // 5. Floating Unlock Pill
                   unlockPill = TextView(this).apply {
                       text = "🔒 သော့ဖွင့်ရန် နှိပ်ပါ"
                       setTextColor(Color.WHITE)
@@ -903,13 +952,14 @@ jobs:
               private fun initExoPlayer() {
                   val dataSourceFactory = XorFileDataSourceFactory(keyBytes)
                   val extractorsFactory = DefaultExtractorsFactory()
-                  val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+                  // Direct ProgressiveMediaSource.Factory (zero DASH/HLS reflection under R8)
+                  progressiveSourceFactory = ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
+
                   val loadControl = DefaultLoadControl.Builder()
                       .setBufferDurationsMs(15_000, 30_000, 1_000, 2_000)
                       .build()
 
                   val player = ExoPlayer.Builder(this)
-                      .setMediaSourceFactory(mediaSourceFactory)
                       .setLoadControl(loadControl)
                       .build()
 
@@ -1005,13 +1055,14 @@ jobs:
                               enabled = false
                           }
                       }
-                  } catch (_: Exception) {
+                  } catch (_: Throwable) {
                       loudnessEnhancer = null
                   }
               }
 
               private fun loadVideoAt(index: Int) {
                   val player = exoPlayer ?: return
+                  val factory = progressiveSourceFactory ?: return
                   didRestoreForCurrent = false
                   isAdvancingNext = false
                   isScrubbing = false
@@ -1025,7 +1076,8 @@ jobs:
                   seekBar.progress = 0
                   loadingSpinner.visibility = View.VISIBLE
 
-                  player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+                  val mediaSource = factory.createMediaSource(MediaItem.fromUri(Uri.fromFile(file)))
+                  player.setMediaSource(mediaSource)
                   player.playbackParameters = PlaybackParameters(speeds[speedIndex])
                   player.prepare()
                   player.playWhenReady = true
@@ -1033,6 +1085,7 @@ jobs:
               }
 
               private fun updateSurfaceLayout() {
+                  if (!uiReady) return
                   val containerW = rootLayout.width
                   val containerH = rootLayout.height
                   if (containerW <= 0 || containerH <= 0) return
@@ -1130,19 +1183,23 @@ jobs:
 
               private fun toggleOrientation() {
                   isLandscape = !isLandscape
-                  requestedOrientation = if (isLandscape) {
-                      ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                  } else {
-                      ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                  }
+                  try {
+                      requestedOrientation = if (isLandscape) {
+                          ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                      } else {
+                          ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                      }
+                  } catch (_: Throwable) {}
                   scheduleHideControls()
               }
 
               private fun applyBrightness(value: Float) {
                   brightnessLevel = value.coerceIn(0.01f, 1.0f)
-                  val lp = window.attributes
-                  lp.screenBrightness = brightnessLevel
-                  window.attributes = lp
+                  try {
+                      val lp = window.attributes
+                      lp.screenBrightness = brightnessLevel
+                      window.attributes = lp
+                  } catch (_: Throwable) {}
                   val pct = (brightnessLevel * 100f).roundToInt()
                   showHud("☀️ အလင်းအမှောင်: $pct%", pct, false)
               }
@@ -1157,20 +1214,20 @@ jobs:
                       val targetIdx = (volumeLevel * maxVol).roundToInt().coerceIn(0, maxVol)
                       try {
                           audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
-                      } catch (_: Exception) {}
+                      } catch (_: Throwable) {}
                       try {
                           loudnessEnhancer?.setTargetGain(0)
                           loudnessEnhancer?.enabled = false
-                      } catch (_: Exception) {}
+                      } catch (_: Throwable) {}
                   } else {
                       try {
                           audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, 0)
-                      } catch (_: Exception) {}
+                      } catch (_: Throwable) {}
                       try {
                           val gainMb = ((volumeLevel - 1.0f) * 1500f).toInt().coerceIn(0, 1500)
                           loudnessEnhancer?.setTargetGain(gainMb)
                           loudnessEnhancer?.enabled = true
-                      } catch (_: Exception) {}
+                      } catch (_: Throwable) {}
                   }
 
                   val label = if (boosted) "🔊 အသံ: $pct% (BOOST)" else if (pct == 0) "🔇 အသံ: 0%" else "🔊 အသံ: $pct%"
@@ -1178,6 +1235,7 @@ jobs:
               }
 
               private fun setControlsVisible(visible: Boolean) {
+                  if (!uiReady) return
                   showControls = visible
                   controlsOverlay.visibility = if (visible) View.VISIBLE else View.GONE
                   if (visible) {
@@ -1193,12 +1251,14 @@ jobs:
               }
 
               private fun showUnlockPillTemporarily() {
+                  if (!uiReady) return
                   unlockPill.visibility = View.VISIBLE
                   handler.removeCallbacks(hideUnlockRunnable)
                   handler.postDelayed(hideUnlockRunnable, 3000L)
               }
 
               private fun showHud(text: String, progressPct: Int?, isBoostWarning: Boolean) {
+                  if (!uiReady) return
                   hudTitle.text = text
                   if (progressPct != null) {
                       hudBar.visibility = View.VISIBLE
@@ -1225,7 +1285,7 @@ jobs:
                       entry.put("durMs", durMs)
                       watchUpdates.put(fileName, entry)
                       resumeMap[fileName.lowercase()] = posMs.coerceIn(0L, durMs)
-                  } catch (_: Exception) {}
+                  } catch (_: Throwable) {}
               }
 
               private fun saveCurrentPositionSnapshot() {
@@ -1242,35 +1302,37 @@ jobs:
                   val m = (totalSec % 3600L) / 60L
                   val s = totalSec % 60L
                   return if (h > 0) {
-                      String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+                      String.format(Locale.US, "%d:%02d:%02d", h, m, s)
                   } else {
-                      String.format(java.util.Locale.US, "%02d:%02d", m, s)
+                      String.format(Locale.US, "%02d:%02d", m, s)
                   }
               }
 
               @Suppress("DEPRECATION")
               private fun enterImmersiveMode() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                      window.setDecorFitsSystemWindows(false)
-                      window.insetsController?.let { controller ->
-                          controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                          controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                          window.setDecorFitsSystemWindows(false)
+                          window.insetsController?.let { controller ->
+                              controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                              controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                          }
+                      } else {
+                          window.decorView.systemUiVisibility = (
+                              View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                  or View.SYSTEM_UI_FLAG_FULLSCREEN
+                                  or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                  or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                  or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                  or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          )
                       }
-                  } else {
-                      window.decorView.systemUiVisibility = (
-                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                              or View.SYSTEM_UI_FLAG_FULLSCREEN
-                              or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                              or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                              or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                              or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                      )
-                  }
+                  } catch (_: Throwable) {}
               }
 
               override fun onWindowFocusChanged(hasFocus: Boolean) {
                   super.onWindowFocusChanged(hasFocus)
-                  if (hasFocus) {
+                  if (hasFocus && uiReady) {
                       enterImmersiveMode()
                   }
               }
@@ -1278,7 +1340,9 @@ jobs:
               override fun onPause() {
                   super.onPause()
                   saveCurrentPositionSnapshot()
-                  exoPlayer?.playWhenReady = false
+                  try {
+                      exoPlayer?.playWhenReady = false
+                  } catch (_: Throwable) {}
               }
 
               private fun finishWithResult() {
@@ -1304,11 +1368,11 @@ jobs:
                   handler.removeCallbacksAndMessages(null)
                   try {
                       loudnessEnhancer?.release()
-                  } catch (_: Exception) {}
+                  } catch (_: Throwable) {}
                   loudnessEnhancer = null
                   try {
                       exoPlayer?.release()
-                  } catch (_: Exception) {}
+                  } catch (_: Throwable) {}
                   exoPlayer = null
                   super.onDestroy()
               }
@@ -1624,8 +1688,13 @@ jobs:
                   } else if (requestCode == NATIVE_PLAYER_REQ) {
                       val res = pendingPlayerResult
                       pendingPlayerResult = null
-                      val updatesJson = data?.getStringExtra("watchUpdatesJson") ?: "{}"
-                      res?.success(updatesJson)
+                      val errMsg = data?.getStringExtra("errorMsg")
+                      if (!errMsg.isNullOrEmpty()) {
+                          res?.error("PLAYER_CRASH", errMsg, null)
+                      } else {
+                          val updatesJson = data?.getStringExtra("watchUpdatesJson") ?: "{}"
+                          res?.success(updatesJson)
+                      }
                   }
               }
 
@@ -1641,18 +1710,17 @@ jobs:
                                   val initialIndex = call.argument<Int>("initialIndex") ?: 0
                                   val keyBytes = call.argument<ByteArray>("keyBytes") ?: ByteArray(0)
                                   val resumeJson = call.argument<String>("resumeJson") ?: "{}"
+                                  PlayerLaunchData.playlist = ArrayList(playlistArg)
+                                  PlayerLaunchData.initialIndex = initialIndex
+                                  PlayerLaunchData.keyBytes = keyBytes
+                                  PlayerLaunchData.resumeJson = resumeJson
                                   pendingPlayerResult?.success("{}")
                                   pendingPlayerResult = result
-                                  val intent = Intent(this, DataPlusPlayerActivity::class.java).apply {
-                                      putStringArrayListExtra("playlist", ArrayList(playlistArg))
-                                      putExtra("initialIndex", initialIndex)
-                                      putExtra("keyBytes", keyBytes)
-                                      putExtra("resumeJson", resumeJson)
-                                  }
+                                  val intent = Intent(this, DataPlusPlayerActivity::class.java)
                                   startActivityForResult(intent, NATIVE_PLAYER_REQ)
-                              } catch (e: Exception) {
+                              } catch (e: Throwable) {
                                   pendingPlayerResult = null
-                                  result.error("PLAYER_ERROR", e.message, null)
+                                  result.error("PLAYER_ERROR", "${e.javaClass.simpleName}: ${e.message}", null)
                               }
                           }
                           "playVoiceSequence" -> {
@@ -1855,7 +1923,6 @@ jobs:
                   }
               }
           }
-
           MAIN_KT_EOF
 
       - name: Install Dependencies & Patch Plugin SDK/Kotlin Versions
