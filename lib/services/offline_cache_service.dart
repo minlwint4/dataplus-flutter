@@ -21,6 +21,10 @@ class OfflineCacheService {
   static const String _hiddenSystemDir = '/storage/emulated/0/Download/.Dataplus';
   static const String _userNameFilePath = '/storage/emulated/0/Download/.Dataplus/user_name.txt';
   static const String _oldUserNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
+  static const String _updateApkPath = '/storage/emulated/0/Download/.Dataplus/dataplus_update.apk';
+  static const String _legacyUpdateApkPath = '/storage/emulated/0/Download/DataPlus/dataplus_update.apk';
+  static const String _prefCacheEpoch = 'dp_applied_cache_epoch';
+  static const String _prefClearToken = 'dp_applied_clear_token';
 
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<int> posterIndexVersion = ValueNotifier<int>(0);
@@ -39,6 +43,9 @@ class OfflineCacheService {
   String? _activeUpstreamHost;
   bool _isOnline = false;
   bool _isSyncing = false;
+  bool _isClearingCache = false;
+  bool _cancelSyncRequested = false;
+  DateTime _lastRemoteClearTime = DateTime.fromMillisecondsSinceEpoch(0);
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
   static const MethodChannel _networkChannel = MethodChannel('com.dataplus/storage');
@@ -247,6 +254,14 @@ class OfflineCacheService {
     if (rawP.isNotEmpty) {
       final canonP = _normalizeMediaRelPath(rawP);
       if (canonP.isNotEmpty) {
+        // Unify /api/thumbnail and /api/poster for image files so folder.jpg is never cached twice
+        if (decodedPath == '/api/thumbnail' &&
+            (canonP.endsWith('.jpg') ||
+                canonP.endsWith('.jpeg') ||
+                canonP.endsWith('.png') ||
+                canonP.endsWith('.webp'))) {
+          decodedPath = '/api/poster';
+        }
         return '$decodedPath?path=$canonP';
       }
     }
@@ -315,16 +330,16 @@ class OfflineCacheService {
       return {'file': bin, 'meta': meta};
     }
 
-    // 1. Exact key match
-    final exactKey = _normalizeBinaryKey(uri);
-    final exactHit = tryKey(exactKey);
-    if (exactHit != null) return exactHit;
-
-    // 2. Canonical relative key match (e.g., D:\media\MOVIES\...\folder.jpg -> movies/.../folder.jpg)
+    // 1. Canonical relative key match first (single deduplicated cache file per image)
     final canonKey = _normalizeCanonicalBinaryKey(uri);
-    if (canonKey != exactKey) {
-      final canonHit = tryKey(canonKey);
-      if (canonHit != null) return canonHit;
+    final canonHit = tryKey(canonKey);
+    if (canonHit != null) return canonHit;
+
+    // 2. Legacy exact key fallback (backward compatibility for pre-existing cache entries)
+    final exactKey = _normalizeBinaryKey(uri);
+    if (exactKey != canonKey) {
+      final exactHit = tryKey(exactKey);
+      if (exactHit != null) return exactHit;
     }
 
     // 3. Cross-endpoint (/api/poster <-> /api/thumbnail) and folder.jpg fallback
@@ -1020,7 +1035,6 @@ class OfflineCacheService {
   Future<void> _handleCachedBinary(HttpRequest request) async {
     final uri = request.uri;
     final referer = request.headers.value('referer');
-    final exactNorm = _normalizeBinaryKey(uri);
     final canonNorm = _normalizeCanonicalBinaryKey(uri);
     final primaryKey = _hashKey(canonNorm);
     final cachedFile = File('${_postersDir!.path}/$primaryKey.bin');
@@ -1076,17 +1090,6 @@ class OfflineCacheService {
     );
 
     if (bytes != null && bytes.isNotEmpty) {
-      if (exactNorm != canonNorm) {
-        try {
-          final exactHash = _hashKey(exactNorm);
-          await File('${_postersDir!.path}/$exactHash.bin').writeAsBytes(bytes);
-          if (await metaFile.exists()) {
-            await File('${_postersDir!.path}/$exactHash.meta')
-                .writeAsString(await metaFile.readAsString());
-          }
-        } catch (_) {}
-      }
-
       String finalMime = meta['mime'] ?? defaultMime;
       if (await metaFile.exists()) {
         try {
@@ -1303,8 +1306,9 @@ class OfflineCacheService {
 
   // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host) async {
-    if (_isSyncing) return;
+    if (_isSyncing || _isClearingCache || _cacheRoot == null || _pagesDir == null || _postersDir == null) return;
     _isSyncing = true;
+    _cancelSyncRequested = false;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
     bool reportedCacheSync = false;
@@ -1329,7 +1333,7 @@ class OfflineCacheService {
 
       final Map cachedHtmlMap = {};
       for (final p in corePaths) {
-        if (!_isOnline) break;
+        if (!_isOnline || _cancelSyncRequested) break;
         final html = await _prefetchTextPath(host, p, devId);
         if (html != null) {
           cachedHtmlMap[p] = html;
@@ -1343,7 +1347,7 @@ class OfflineCacheService {
         '/static/folder.jpg',
       ];
       for (final staticPath in staticAssets) {
-        if (!_isOnline) break;
+        if (!_isOnline || _cancelSyncRequested) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
@@ -1352,7 +1356,7 @@ class OfflineCacheService {
         final pageHtml = (cachedHtmlMap[corePage] ?? '').toString();
         if (pageHtml.isEmpty) continue;
         for (final imgUri in _extractImageUrisFromHtml(host, pageHtml)) {
-          if (!_isOnline) break;
+          if (!_isOnline || _cancelSyncRequested) break;
           await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
       }
@@ -1454,7 +1458,7 @@ class OfflineCacheService {
       // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို ဆွဲသိမ်းခြင်း
       const int batchSize = 5;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
-        if (!_isOnline) break;
+        if (!_isOnline || _cancelSyncRequested) break;
         final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
         final batch = itemsToSync.sublist(i, end);
 
@@ -1488,7 +1492,7 @@ class OfflineCacheService {
             // Sync ALL /api/poster and /api/thumbnail images referenced inside the detail/synopsis page
             final detailImages = _extractImageUrisFromHtml(host, detailHtml);
             for (final imgUri in detailImages) {
-              if (!_isOnline) break;
+              if (!_isOnline || _cancelSyncRequested) break;
               await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
             }
           }
@@ -1516,7 +1520,7 @@ class OfflineCacheService {
       // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း
       const int checkBatchSize = 8;
       for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
-        if (!_isOnline) break;
+        if (!_isOnline || _cancelSyncRequested) break;
         final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
             ? i + checkBatchSize
             : existingItemsForPosterCheck.length;
@@ -1544,7 +1548,7 @@ class OfflineCacheService {
               final bodyHtml = (rawJson is Map ? rawJson['body'] : '')?.toString() ?? '';
               if (bodyHtml.isNotEmpty) {
                 for (final imgUri in _extractImageUrisFromHtml(host, bodyHtml)) {
-                  if (!_isOnline) break;
+                  if (!_isOnline || _cancelSyncRequested) break;
                   final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
                   final bin = File('${_postersDir!.path}/$k.bin');
                   if (!bin.existsSync() || bin.lengthSync() <= 0) {
@@ -1559,10 +1563,12 @@ class OfflineCacheService {
         await Future.delayed(const Duration(milliseconds: 25));
       }
 
-      await manifestFile.writeAsString(jsonEncode(manifest));
-      await _saveThumbMap();
-      await buildPosterIndex();
-      await _enforceCacheSizeLimit();
+      if (!_cancelSyncRequested) {
+        await manifestFile.writeAsString(jsonEncode(manifest));
+        await _saveThumbMap();
+        await buildPosterIndex();
+        await _enforceCacheSizeLimit();
+      }
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
     } finally {
@@ -1588,6 +1594,8 @@ class OfflineCacheService {
   }) async {
     HttpClient? client;
     try {
+      final int cacheBytes = syncing ? 0 : await getCacheSizeBytes();
+      final double cacheMb = double.parse((cacheBytes / (1024 * 1024)).toStringAsFixed(1));
       client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
       final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
       req.headers.contentType = ContentType.json;
@@ -1599,10 +1607,29 @@ class OfflineCacheService {
         'done': done,
         'total': total,
         'syncing': syncing,
+        if (!syncing) 'cache_mb': cacheMb,
       })));
       final resp = await req.close().timeout(const Duration(milliseconds: 1500));
-      await resp.drain();
-      client.close();
+      if (resp.statusCode == 200) {
+        final body = await resp.transform(utf8.decoder).join();
+        client.close();
+        if (body.trim().startsWith('{')) {
+          try {
+            final parsed = jsonDecode(body);
+            if (parsed is Map) {
+              unawaited(applyRemoteMaintenanceCommands(
+                Map<String, dynamic>.from(parsed),
+                serverHost: host,
+                deviceId: devId,
+                allowApkClean: true,
+              ));
+            }
+          } catch (_) {}
+        }
+      } else {
+        await resp.drain();
+        client.close();
+      }
     } catch (_) {
       try {
         client?.close();
@@ -1753,6 +1780,267 @@ class OfflineCacheService {
           }
           total -= (entry.value as FileStat).size;
         } catch (_) {}
+      }
+
+      // Clean up any orphaned .meta files whose .bin was removed
+      final allMeta = await _postersDir!
+          .list()
+          .where((e) => e is File && e.path.endsWith('.meta'))
+          .cast<File>()
+          .toList();
+      for (final mf in allMeta) {
+        final binPath = '${mf.path.substring(0, mf.path.length - 5)}.bin';
+        if (!File(binPath).existsSync()) {
+          try {
+            await mf.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  // ==================== 🧹 REMOTE CLEAR CACHE & AUTO CLEAN APK ====================
+
+  Future<int> getCacheSizeBytes() async {
+    int total = 0;
+    try {
+      final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
+      if (!await root.exists()) return 0;
+      await for (final entity in root.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          final lowerName = entity.path.split('/').last.toLowerCase();
+          if (lowerName == 'offline_cart.json') continue;
+          try {
+            total += await entity.length();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  /// Automatically deletes leftover update APK installer files after app update completes.
+  Future<bool> cleanUpdateApk() async {
+    bool cleaned = false;
+    for (final path in [_updateApkPath, _legacyUpdateApkPath]) {
+      try {
+        final f = File(path);
+        if (await f.exists()) {
+          await f.delete();
+          cleaned = true;
+        }
+      } catch (_) {}
+    }
+    return cleaned;
+  }
+
+  /// Safely wipes cached posters, cached HTML pages, manifest.json, and thumb_map.json
+  /// while preserving user videos, watch_history.json, device_id.txt, user_name.txt, and offline_cart.json.
+  Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
+    if (_isClearingCache) return false;
+    _isClearingCache = true;
+    _cancelSyncRequested = true;
+
+    try {
+      // Wait briefly if a background sync batch is finishing its current write
+      int waitSteps = 0;
+      while (_isSyncing && waitSteps < 15) {
+        await Future.delayed(const Duration(milliseconds: 100));
+        waitSteps++;
+      }
+
+      final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
+      final posters = _postersDir ?? Directory('${root.path}/posters');
+      final pages = _pagesDir ?? Directory('${root.path}/pages');
+
+      for (final dir in [posters, pages]) {
+        try {
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+          await dir.create(recursive: true);
+        } catch (_) {
+          try {
+            if (await dir.exists()) {
+              await for (final entity in dir.list(followLinks: false)) {
+                try {
+                  await entity.delete(recursive: true);
+                } catch (_) {}
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      for (final metaName in ['manifest.json', 'thumb_map.json']) {
+        try {
+          final mf = File('${root.path}/$metaName');
+          if (await mf.exists()) {
+            await mf.delete();
+          }
+        } catch (_) {}
+      }
+
+      try {
+        final nomedia = File('${root.path}/.nomedia');
+        if (!await nomedia.exists()) {
+          await nomedia.writeAsString('');
+        }
+      } catch (_) {}
+
+      _thumbMap.clear();
+      _copiedPathPosterMap.clear();
+      _manifestPosterEntries.clear();
+      _resolvedPosterCache.clear();
+      _posterIndexLoaded = false;
+      _syncDoneCount = 0;
+      _syncTotalCount = 0;
+      posterIndexVersion.value++;
+      return true;
+    } catch (e) {
+      debugPrint('[OfflineCache] Clear cache error: $e');
+      return false;
+    } finally {
+      _cancelSyncRequested = false;
+      _isClearingCache = false;
+      if (resyncAfter && _isOnline && _activeUpstreamHost != null) {
+        final host = _activeUpstreamHost!;
+        Future.delayed(const Duration(milliseconds: 500), () {
+          if (_isOnline && !_isClearingCache) {
+            unawaited(syncCatalogInBackground(host));
+          }
+        });
+      }
+    }
+  }
+
+  bool _isTruthyFlag(dynamic val) {
+    if (val == null) return false;
+    if (val is bool) return val;
+    if (val is num) return val != 0;
+    final s = val.toString().trim().toLowerCase();
+    return s == 'true' || s == '1' || s == 'yes';
+  }
+
+  Future<void> _sendMaintenanceAck(
+    String? serverHost,
+    String? deviceId, {
+    bool clearedCache = false,
+    bool cleanedApk = false,
+    int? cacheEpoch,
+    String? clearToken,
+  }) async {
+    final host = (serverHost != null && serverHost.isNotEmpty)
+        ? serverHost
+        : _activeUpstreamHost;
+    if (host == null || host.isEmpty) return;
+
+    HttpClient? client;
+    try {
+      String devId = (deviceId ?? '').trim();
+      if (devId.isEmpty) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          devId = (prefs.getString('device_id') ?? '').trim();
+        } catch (_) {}
+      }
+      final cacheBytes = await getCacheSizeBytes();
+      final cacheMb = double.parse((cacheBytes / (1024 * 1024)).toStringAsFixed(1));
+
+      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1500);
+      final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/maintenance_ack'));
+      req.headers.contentType = ContentType.json;
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      req.add(utf8.encode(jsonEncode({
+        'device_id': devId,
+        'cleared_cache': clearedCache,
+        'cleaned_apk': cleanedApk,
+        if (cacheEpoch != null) 'cache_epoch': cacheEpoch,
+        if (clearToken != null && clearToken.isNotEmpty) 'clear_cache_token': clearToken,
+        'cache_mb': cacheMb,
+      })));
+      final resp = await req.close().timeout(const Duration(milliseconds: 1800));
+      await resp.drain();
+      client.close();
+    } catch (_) {
+      try {
+        client?.close();
+      } catch (_) {}
+    }
+  }
+
+  /// Processes Admin Panel remote maintenance commands returned in
+  /// /api/app_version, /api/user/sync_device, or /api/user/cache_progress:
+  ///   • cache_epoch (int)       -> Global clear cache across all customer phones
+  ///   • clear_cache (bool)      -> Per-device clear cache (+ optional clear_cache_token)
+  ///   • clean_apk (bool)        -> Delete leftover dataplus_update.apk
+  Future<void> applyRemoteMaintenanceCommands(
+    Map<String, dynamic> data, {
+    String? serverHost,
+    String? deviceId,
+    bool allowApkClean = true,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      bool didClearCache = false;
+      bool didCleanApk = false;
+      int? appliedEpoch;
+      String? appliedToken;
+
+      // 1. Global Cache Reset via cache_epoch
+      final rawEpoch = data['cache_epoch'];
+      final int serverEpoch = rawEpoch is int
+          ? rawEpoch
+          : int.tryParse(rawEpoch?.toString() ?? '') ?? 0;
+      if (serverEpoch > 0) {
+        final localEpoch = prefs.getInt(_prefCacheEpoch) ?? 0;
+        if (serverEpoch > localEpoch) {
+          final ok = await clearOfflineCache(resyncAfter: true);
+          if (ok) {
+            await prefs.setInt(_prefCacheEpoch, serverEpoch);
+            didClearCache = true;
+            appliedEpoch = serverEpoch;
+          }
+        }
+      }
+
+      // 2. Per-Device Clear Cache via clear_cache: true (+ optional clear_cache_token)
+      if (!didClearCache && _isTruthyFlag(data['clear_cache'])) {
+        final rawToken = (data['clear_cache_token'] ?? data['clear_cache_id'] ?? '').toString().trim();
+        final lastToken = prefs.getString(_prefClearToken) ?? '';
+        final bool shouldRun = rawToken.isNotEmpty
+            ? (rawToken != lastToken)
+            : DateTime.now().difference(_lastRemoteClearTime) >= const Duration(seconds: 30);
+
+        if (shouldRun) {
+          _lastRemoteClearTime = DateTime.now();
+          final ok = await clearOfflineCache(resyncAfter: true);
+          if (ok) {
+            if (rawToken.isNotEmpty) {
+              await prefs.setString(_prefClearToken, rawToken);
+              appliedToken = rawToken;
+            }
+            didClearCache = true;
+          }
+        }
+      }
+
+      // 3. Remote Auto Clean APK via clean_apk: true
+      if (allowApkClean && _isTruthyFlag(data['clean_apk'])) {
+        didCleanApk = await cleanUpdateApk();
+      }
+
+      if (didClearCache || didCleanApk) {
+        unawaited(_sendMaintenanceAck(
+          serverHost,
+          deviceId,
+          clearedCache: didClearCache,
+          cleanedApk: didCleanApk,
+          cacheEpoch: appliedEpoch,
+          clearToken: appliedToken,
+        ));
       }
     } catch (_) {}
   }
