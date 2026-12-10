@@ -1486,8 +1486,8 @@ class OfflineCacheService {
         ));
       }
 
-      // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို ဆွဲသိမ်းခြင်း
-      const int batchSize = 5;
+      // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို အမြန်ဆွဲသိမ်းခြင်း
+      const int batchSize = 12;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
         if (!_isOnline) break;
         final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
@@ -1540,16 +1540,16 @@ class OfflineCacheService {
           ));
         }
 
-        if (i % 10 == 0) {
+        if (i % 24 == 0) {
           try {
             await manifestFile.writeAsString(jsonEncode(manifest));
           } catch (_) {}
         }
-        await Future.delayed(const Duration(milliseconds: 40));
+        await Future.delayed(const Duration(milliseconds: 8));
       }
 
       // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း
-      const int checkBatchSize = 8;
+      const int checkBatchSize = 16;
       for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
         if (!_isOnline) break;
         final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
@@ -1591,7 +1591,7 @@ class OfflineCacheService {
           } catch (_) {}
         }));
 
-        await Future.delayed(const Duration(milliseconds: 25));
+        await Future.delayed(const Duration(milliseconds: 5));
       }
 
       await manifestFile.writeAsString(jsonEncode(manifest));
@@ -1915,38 +1915,57 @@ class OfflineCacheService {
     return cleaned;
   }
 
-  /// Safely wipes cached posters, cached HTML pages, manifest.json, and thumb_map.json
-  /// while preserving user videos, watch_history.json, device_id.txt, user_name.txt, and offline_cart.json.
-  Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
+  Future<void> _deleteDirectoryContentsFast(Directory dir) async {
     try {
-      int waitSteps = 0;
-      while (_isSyncing && waitSteps < 15) {
-        await Future.delayed(const Duration(milliseconds: 100));
-        waitSteps++;
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+        return;
       }
+      final List<Future<void>> ops = [];
+      await for (final entity in dir.list(followLinks: false)) {
+        ops.add(
+          entity.delete(recursive: true).catchError((_) => entity),
+        );
+        if (ops.length >= 48) {
+          await Future.wait(ops);
+          ops.clear();
+        }
+      }
+      if (ops.isNotEmpty) {
+        await Future.wait(ops);
+      }
+    } catch (_) {
+      try {
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+        await dir.create(recursive: true);
+      } catch (_) {}
+    }
+  }
 
+  /// Fast, non-blocking cache wipe that clears in-memory indexes immediately,
+  /// deletes posters/pages in parallel batches, and triggers immediate re-sync.
+  Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
+    // Reset in-memory indexes & UI state immediately so user sees instant feedback
+    _thumbMap.clear();
+    _copiedPathPosterMap.clear();
+    _manifestPosterEntries.clear();
+    _resolvedPosterCache.clear();
+    _posterIndexLoaded = false;
+    _syncDoneCount = 0;
+    _syncTotalCount = 0;
+    posterIndexVersion.value++;
+
+    try {
       final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
       final posters = _postersDir ?? Directory('${root.path}/posters');
       final pages = _pagesDir ?? Directory('${root.path}/pages');
 
-      for (final dir in [posters, pages]) {
-        try {
-          if (await dir.exists()) {
-            await dir.delete(recursive: true);
-          }
-          await dir.create(recursive: true);
-        } catch (_) {
-          try {
-            if (await dir.exists()) {
-              await for (final entity in dir.list(followLinks: false)) {
-                try {
-                  await entity.delete(recursive: true);
-                } catch (_) {}
-              }
-            }
-          } catch (_) {}
-        }
-      }
+      await Future.wait([
+        _deleteDirectoryContentsFast(posters),
+        _deleteDirectoryContentsFast(pages),
+      ]);
 
       for (final metaName in ['manifest.json', 'thumb_map.json']) {
         try {
@@ -1964,25 +1983,14 @@ class OfflineCacheService {
         }
       } catch (_) {}
 
-      _thumbMap.clear();
-      _copiedPathPosterMap.clear();
-      _manifestPosterEntries.clear();
-      _resolvedPosterCache.clear();
-      _posterIndexLoaded = false;
-      _syncDoneCount = 0;
-      _syncTotalCount = 0;
-      posterIndexVersion.value++;
       return true;
     } catch (e) {
       debugPrint('[OfflineCache] Clear cache error: $e');
       return false;
     } finally {
-      if (resyncAfter && _isOnline && _activeUpstreamHost != null) {
-        final host = _activeUpstreamHost!;
-        Future.delayed(const Duration(milliseconds: 500), () {
-          if (_isOnline && !_isSyncing) {
-            unawaited(syncCatalogInBackground(host));
-          }
+      if (resyncAfter) {
+        Future.delayed(const Duration(milliseconds: 150), () {
+          unawaited(checkConnectivityAndSync(forceSync: true));
         });
       }
     }
