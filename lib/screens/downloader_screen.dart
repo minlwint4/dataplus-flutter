@@ -1033,28 +1033,25 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         ),
                         onPressed: isClearingCache
                             ? null
-                            : () async {
-                                setModalState(() => isClearingCache = true);
-                                await OfflineCacheService.instance.clearOfflineCache(resyncAfter: false);
-                                await OfflineCacheService.instance.cleanUpdateApk();
-                                final newBytes = await OfflineCacheService.instance.getCacheSizeBytes();
-                                if (context.mounted) {
-                                  setModalState(() {
-                                    cacheBytes = newBytes;
-                                    isClearingCache = false;
-                                  });
-                                }
+                            : () {
+                                setModalState(() {
+                                  cacheBytes = 0;
+                                  isClearingCache = false;
+                                });
                                 if (mounted) {
                                   ScaffoldMessenger.of(this.context).showSnackBar(
                                     const SnackBar(
-                                      content: Text("✅ Cache ရှင်းပြီးပါပြီ (ပိုစတာများကို ဆိုဒ်သေးဖြင့် ပြန်သွင်းပေးပါမည်)"),
+                                      content: Text("🧹 Cache ရှင်းနေသည် — Cache အသစ် ချက်ချင်း ပြန်ဆွဲပေးပါမည်"),
                                       backgroundColor: Color(0xFF238636),
-                                      duration: Duration(seconds: 3),
+                                      duration: Duration(seconds: 2),
                                     ),
                                   );
                                 }
-                                // Restart lightweight compressed catalog sync in background
-                                unawaited(OfflineCacheService.instance.checkConnectivityAndSync(forceSync: true));
+                                unawaited(() async {
+                                  await OfflineCacheService.instance.clearOfflineCache(resyncAfter: false);
+                                  await OfflineCacheService.instance.cleanUpdateApk();
+                                  await OfflineCacheService.instance.checkConnectivityAndSync(forceSync: true);
+                                }());
                               },
                         icon: const Icon(Icons.cleaning_services_rounded, size: 13, color: Color(0xFFFBBF24)),
                         label: const Text("Cache ရှင်းမည်", style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.bold)),
