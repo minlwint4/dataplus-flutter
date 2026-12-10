@@ -941,7 +941,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     );
   }
 
-  void _showStorageSettingDialog() {
+  Future<void> _showStorageSettingDialog() async {
+    int cacheBytes = await OfflineCacheService.instance.getCacheSizeBytes();
+    bool isClearingCache = false;
+    if (!mounted) return;
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1007,6 +1010,54 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                             }
                           }
                         : null,
+                  ),
+                  const Divider(color: Color(0xFF30363D), height: 18),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text("Offline Cache", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                          Text(
+                            isClearingCache ? "ရှင်းလင်းနေသည်..." : _formatBytes(cacheBytes),
+                            style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Color(0xFFF59E0B)),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          minimumSize: Size.zero,
+                        ),
+                        onPressed: isClearingCache
+                            ? null
+                            : () async {
+                                setModalState(() => isClearingCache = true);
+                                await OfflineCacheService.instance.clearOfflineCache(resyncAfter: true);
+                                await OfflineCacheService.instance.cleanUpdateApk();
+                                final newBytes = await OfflineCacheService.instance.getCacheSizeBytes();
+                                if (context.mounted) {
+                                  setModalState(() {
+                                    cacheBytes = newBytes;
+                                    isClearingCache = false;
+                                  });
+                                }
+                                if (mounted) {
+                                  ScaffoldMessenger.of(this.context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text("✅ Cache နှင့် Update APK အဟောင်းများ ရှင်းပြီးပါပြီ"),
+                                      backgroundColor: Color(0xFF238636),
+                                      duration: Duration(seconds: 2),
+                                    ),
+                                  );
+                                }
+                              },
+                        icon: const Icon(Icons.cleaning_services_rounded, size: 13, color: Color(0xFFFBBF24)),
+                        label: const Text("Cache ရှင်းမည်", style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.bold)),
+                      ),
+                    ],
                   ),
                   const Divider(color: Color(0xFF30363D), height: 18),
                   Row(
