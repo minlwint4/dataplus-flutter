@@ -1,17 +1,47 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
+import 'package:image/image.dart' as img;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+
+Uint8List _compressPosterBytesIsolate(Uint8List rawBytes) {
+  try {
+    final decoded = img.decodeImage(rawBytes);
+    if (decoded == null) return rawBytes;
+
+    img.Image working = decoded;
+    if (decoded.width > OfflineCacheService._posterTargetMaxWidth) {
+      working = img.copyResize(
+        decoded,
+        width: OfflineCacheService._posterTargetMaxWidth,
+        interpolation: img.Interpolation.linear,
+      );
+    }
+    final jpgBytes = img.encodeJpg(
+      working,
+      quality: OfflineCacheService._posterJpegQuality,
+    );
+    if (jpgBytes.isNotEmpty && jpgBytes.length < rawBytes.length) {
+      return Uint8List.fromList(jpgBytes);
+    }
+  } catch (_) {}
+  return rawBytes;
+}
 
 class OfflineCacheService {
   OfflineCacheService._();
   static final OfflineCacheService instance = OfflineCacheService._();
 
   static const int localProxyPort = 18888;
-  static const int maxCacheBytes = 1024 * 1024 * 1024; // 1 GB Max Limit
+  static const int maxCacheBytes = 250 * 1024 * 1024; // 250 MB Max Limit (with 340px JPEG compression)
+  static const int _posterTargetMaxWidth = 340;
+  static const int _posterJpegQuality = 74;
+  static const int _posterCompressThresholdBytes = 65 * 1024; // Compress any image > 65 KB
   static const List<String> _candidateHosts = [
     '127.0.0.1',
     '10.10.10.10',
@@ -1567,6 +1597,7 @@ class OfflineCacheService {
         await manifestFile.writeAsString(jsonEncode(manifest));
         await _saveThumbMap();
         await buildPosterIndex();
+        await _shrinkOversizedCachedPosters();
         await _enforceCacheSizeLimit();
       }
     } catch (e) {
@@ -1726,20 +1757,34 @@ class OfflineCacheService {
       }
 
       if (resp.statusCode == 200) {
-        final bytes = await _readAllBytes(resp);
-        if (bytes.isNotEmpty) {
-          final mime = resp.headers.contentType?.toString() ?? 'image/jpeg';
+        final rawBytes = await _readAllBytes(resp);
+        Uint8List finalBytes = rawBytes;
+        if (rawBytes.isNotEmpty) {
+          final lowerPath = uri.path.toLowerCase();
+          final isLogo = lowerPath.endsWith('/logo.png') || lowerPath.endsWith('logo.png');
+          String mime = resp.headers.contentType?.toString() ?? 'image/jpeg';
+
+          if (!isLogo && rawBytes.length > _posterCompressThresholdBytes) {
+            try {
+              final compressed = await Isolate.run(() => _compressPosterBytesIsolate(rawBytes));
+              if (compressed.isNotEmpty && compressed.length < rawBytes.length) {
+                finalBytes = compressed;
+                mime = 'image/jpeg';
+              }
+            } catch (_) {}
+          }
+
           final metaObj = {
             'mime': mime,
             'v': uri.queryParameters['v'] ?? '',
             'last_modified': resp.headers.value('last-modified') ?? '',
             'etag': resp.headers.value('etag') ?? '',
           };
-          await saveToFile.writeAsBytes(bytes);
+          await saveToFile.writeAsBytes(finalBytes);
           await metaFile.writeAsString(jsonEncode(metaObj));
         }
         client.close();
-        return bytes;
+        return finalBytes;
       }
       client.close();
     } catch (_) {
@@ -1748,6 +1793,43 @@ class OfflineCacheService {
       } catch (_) {}
     }
     return null;
+  }
+
+  /// Compresses any existing oversized (> 75 KB) poster .bin files on disk in-place
+  /// so legacy 500 KB+ full-resolution posters shrink down to ~30 KB JPEG thumbnails.
+  Future<void> _shrinkOversizedCachedPosters() async {
+    try {
+      if (_postersDir == null || !await _postersDir!.exists()) return;
+      final files = await _postersDir!
+          .list()
+          .where((e) => e is File && e.path.endsWith('.bin'))
+          .cast<File>()
+          .toList();
+
+      for (final binFile in files) {
+        if (_cancelSyncRequested || _isClearingCache) break;
+        try {
+          final len = await binFile.length();
+          if (len <= 75 * 1024) continue;
+
+          final rawBytes = await binFile.readAsBytes();
+          final compressed = await Isolate.run(() => _compressPosterBytesIsolate(rawBytes));
+          if (compressed.isNotEmpty && compressed.length < rawBytes.length) {
+            await binFile.writeAsBytes(compressed);
+            final metaPath = '${binFile.path.substring(0, binFile.path.length - 4)}.meta';
+            final mFile = File(metaPath);
+            if (await mFile.exists()) {
+              try {
+                final meta = _parseBinaryMeta(await mFile.readAsString(), 'image/jpeg');
+                meta['mime'] = 'image/jpeg';
+                await mFile.writeAsString(jsonEncode(meta));
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+        await Future.delayed(const Duration(milliseconds: 10));
+      }
+    } catch (_) {}
   }
 
   Future<void> _enforceCacheSizeLimit() async {
