@@ -16,6 +16,7 @@ dependencies:
   shared_preferences: ^2.2.3
   android_intent_plus: ^5.1.0
   crypto: ^3.0.3
+  image: ^4.2.0
 
 dev_dependencies:
   flutter_test:
