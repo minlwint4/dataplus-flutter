@@ -64,7 +64,6 @@ class MainNavigationScreen extends StatefulWidget {
 
   static final ValueNotifier<ForcedUpdateInfo?> forcedUpdateNotifier =
       ValueNotifier<ForcedUpdateInfo?>(null);
-  static bool sessionPromptDismissed = false;
 
   static const String _prefReqCode = 'forced_update_version_code';
   static const String _prefReqName = 'forced_update_version_name';
@@ -81,14 +80,24 @@ class MainNavigationScreen extends StatefulWidget {
     return 1;
   }
 
-  /// Clears any persisted version prompt once installed version matches server version.
-  /// Does not hard-lock the app offline so any version (upgrade or downgrade) can be used freely.
+  /// Restores any previously detected mandatory APK version so the user cannot
+  /// bypass it by restarting the app offline. Automatically unlocks ONLY once
+  /// the installed app's version code matches the server's required version code
+  /// (supports both upgrades and older-version rollbacks).
   static Future<void> restorePersistedForcedUpdate() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final savedCode = prefs.getInt(_prefReqCode) ?? 0;
       final currentCode = getCurrentVersionCode();
-      if (savedCode > 0 && savedCode == currentCode) {
+      if (savedCode > 0 && savedCode != currentCode) {
+        forcedUpdateNotifier.value = ForcedUpdateInfo(
+          versionCode: savedCode,
+          versionName: prefs.getString(_prefReqName) ?? '1.0.$savedCode',
+          apkUrl: prefs.getString(_prefReqUrl) ??
+              'http://10.10.10.10:1000/api/download/apk?app=dataplus',
+          changelog: prefs.getString(_prefReqLog) ?? 'လုပ်ဆောင်ချက်အသစ်များ ပါဝင်ပါသည်',
+        );
+      } else if (savedCode > 0) {
         await clearPersistedForcedUpdate();
       }
     } catch (_) {}
@@ -144,11 +153,7 @@ class MainNavigationScreen extends StatefulWidget {
 
           client.close();
 
-          if (isManual) {
-            sessionPromptDismissed = false;
-          }
-
-          if (serverVersionCode != currentVersionCode && serverVersionCode > 0) {
+          if (serverVersionCode > 0 && serverVersionCode != currentVersionCode) {
             final info = ForcedUpdateInfo(
               versionCode: serverVersionCode,
               versionName: serverVersionName,
@@ -156,9 +161,7 @@ class MainNavigationScreen extends StatefulWidget {
               changelog: changelog,
             );
             await _persistForcedUpdate(info);
-            if (!sessionPromptDismissed || isManual) {
-              forcedUpdateNotifier.value = info;
-            }
+            forcedUpdateNotifier.value = info;
             return true;
           } else {
             await clearPersistedForcedUpdate();
@@ -579,10 +582,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
 }
 
 // ============================================================================
-// 📦 FLEXIBLE VERSION INSTALLER / SWITCHER SCREEN
-//    Supports installing ANY APK version placed on the server (newer OR older
-//    rollback), never permanently locks the user out, and provides a 1-tap
-//    Uninstall helper when downgrading to an older versionCode on Android.
+// 🔒 MANDATORY FORCE-UPDATE LOCK SCREEN
+//    Blocks the entire app when a newer version is required. Even if download
+//    or APK installation fails or is canceled, the user remains locked here
+//    and cannot continue using the outdated version.
 // ============================================================================
 class _ForceUpdateLockScreen extends StatefulWidget {
   final ForcedUpdateInfo info;
@@ -623,11 +626,6 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
     super.dispose();
   }
 
-  void _dismissScreen() {
-    MainNavigationScreen.sessionPromptDismissed = true;
-    MainNavigationScreen.forcedUpdateNotifier.value = null;
-  }
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
@@ -635,15 +633,12 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
         setState(() {
           _isErrorStatus = true;
           _statusMessage = _isDowngrade
-              ? '⚠️ Android စနစ်သည် ဗားရှင်းအမြင့်ပေါ်သို့ ဗားရှင်းအနိမ့် တိုက်ရိုက်ထပ်သွင်းခွင့် မပြုပါ။
-'
-                '• အောက်ပါ "လက်ရှိ App အရင် Uninstall လုပ်မည်" ခလုတ်ကို နှိပ်၍ ဖျက်ပြီးမှ File Manager (Download/.Dataplus/dataplus_update.apk) မှ ပြန်သွင်းပါ။
-'
+              ? '⚠️ Android စနစ်သည် ဗားရှင်းအမြင့်ပေါ်သို့ ဗားရှင်းအနိမ့် တိုက်ရိုက်ထပ်သွင်းခွင့် မပြုပါ။\n'
+                '• အောက်ပါ "လက်ရှိ App အရင် Uninstall လုပ်မည်" ခလုတ်ကို နှိပ်၍ ဖျက်ပြီးမှ File Manager (Download/.Dataplus/dataplus_update.apk) မှ ပြန်သွင်းပါ။\n'
                 '• ဒေါင်းထားသည့် ဇာတ်ကားများနှင့် User အချက်အလက်များ လုံးဝမပျက်ပါ။'
-              : '⚠️ APK Install မပြီးသေးပါ (သို့) ပယ်ဖျက်ထားပါသည်။
-'
-                '• "Install unknown apps" ခွင့်ပြုထားကြောင်း စစ်ဆေးပါ။
-'
+              : '⚠️ ဗားရှင်းအသစ် Install မအောင်မြင်သေးပါ (သို့) ပယ်ဖျက်ထားပါသည်။\n'
+                'Server တွင် သတ်မှတ်ထားသည့် ဗားရှင်းကို သွင်းပြီးမှသာ ဆက်လက်အသုံးပြုနိုင်ပါမည်။\n'
+                '• "Install unknown apps" ခွင့်ပြုထားကြောင်း စစ်ဆေးပါ။\n'
                 '• "App not installed" ဖြစ်ပါက လက်ရှိ App ကို Uninstall လုပ်ပြီးမှ ပြန်သွင်းပေးပါ။';
         });
       }
@@ -718,7 +713,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
         _installAttempted = true;
         _isErrorStatus = false;
         _statusMessage =
-            '📦 Install မျက်နှာပြင် ဖွင့်ပေးနေပါသည်... (APK ဖိုင်ကို Download/.Dataplus/dataplus_update.apk တွင် သိမ်းဆည်းထားပြီး ဖြစ်ပါသည်)';
+            '📦 Install မျက်နှာပြင် ဖွင့်ပေးနေပါသည်... Server တွင် သတ်မှတ်ထားသည့် ဗားရှင်း Install ပြီးမှသာ App ကို ဆက်သုံးနိုင်ပါမည်။';
       });
     }
 
@@ -858,13 +853,15 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
       _statusMessage = '🔍 Server ဗားရှင်း ပြန်လည်စစ်ဆေးနေသည်...';
     });
 
-    final hasDiff = await MainNavigationScreen.checkLocalServerUpdate(context, isManual: true);
+    final stillLocked = await MainNavigationScreen.checkLocalServerUpdate(context, isManual: false);
 
     if (mounted) {
       setState(() {
         _isCheckingServer = false;
-        if (!hasDiff) {
-          _statusMessage = '✅ Server နှင့် ဗားရှင်းတူညီနေပါပြီ';
+        if (stillLocked) {
+          _isErrorStatus = true;
+          _statusMessage =
+              '🔒 Server တွင် သတ်မှတ်ထားသည့် ဗားရှင်း (${widget.info.versionName}) လိုအပ်နေဆဲ ဖြစ်ပါသည်။';
         }
       });
     }
@@ -874,15 +871,10 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
   Widget build(BuildContext context) {
     final info = widget.info;
     final bool isRollback = _isDowngrade;
-    final Color accentColor = isRollback ? const Color(0xFFF59E0B) : const Color(0xFF38BDF8);
+    final Color accentColor = isRollback ? const Color(0xFFF59E0B) : const Color(0xFFEF4444);
 
     return PopScope(
       canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && !_isDownloading) {
-          _dismissScreen();
-        }
-      },
       child: Scaffold(
         backgroundColor: const Color(0xFF0A0D12),
         body: SafeArea(
@@ -915,16 +907,18 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                           shape: BoxShape.circle,
                         ),
                         child: Icon(
-                          isRollback ? Icons.history_rounded : Icons.system_update_alt_rounded,
-                          color: accentColor,
-                          size: 38,
+                          isRollback
+                              ? Icons.history_rounded
+                              : Icons.system_security_update_warning_rounded,
+                          color: isRollback ? const Color(0xFFFBBF24) : const Color(0xFFF87171),
+                          size: 40,
                         ),
                       ),
                       const SizedBox(height: 14),
                       Text(
                         isRollback
-                            ? 'Server ပေါ်ရှိ ဗားရှင်းအဟောင်း ပြန်သွင်းနိုင်ပါသည်'
-                            : 'Server ပေါ်ရှိ APK ဗားရှင်း ပြောင်းလဲသွင်းနိုင်ပါသည်',
+                            ? 'ဗားရှင်းအဟောင်း မဖြစ်မနေ ပြန်သွင်းရန် လိုအပ်ပါသည်'
+                            : 'သတ်မှတ်ထားသည့် ဗားရှင်း မဖြစ်မနေ သွင်းရန် လိုအပ်ပါသည်',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: Colors.white,
@@ -946,7 +940,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                             Text(
                               kAppVersion,
                               style: const TextStyle(
-                                color: Color(0xFF94A3B8),
+                                color: Color(0xFFF87171),
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.bold,
                               ),
@@ -979,7 +973,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const Text(
-                              'မှတ်ချက်:',
+                              'အသစ်ပါဝင်ချက်များ / မှတ်ချက်:',
                               style: TextStyle(
                                 color: Color(0xFF58A6FF),
                                 fontSize: 12,
@@ -998,26 +992,19 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                           ],
                         ),
                       ),
-                      if (isRollback) ...[
-                        const SizedBox(height: 10),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF78350F).withOpacity(0.35),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: const Color(0xFFF59E0B).withOpacity(0.6)),
-                          ),
-                          child: const Text(
-                            'ℹ️ ဗားရှင်းအဟောင်း (Rollback) ပြန်သွင်းလိုပါက APK ကို အရင်ဒေါင်းပြီး လက်ရှိ App ကို Uninstall လုပ်ကာ ပြန်သွင်းပေးပါ (ဒေါင်းထားသည့် ဇာတ်ကားများ မပျက်ပါ)။',
-                            style: TextStyle(
-                              color: Color(0xFFFDE68A),
-                              fontSize: 11.5,
-                              height: 1.4,
-                            ),
-                          ),
+                      const SizedBox(height: 12),
+                      Text(
+                        isRollback
+                            ? 'Server တွင် သတ်မှတ်ထားသည့် ဗားရှင်း (${info.versionName}) ပြန်သွင်းမှသာ App ကို ဆက်လက်အသုံးပြုနိုင်ပါမည်။'
+                            : 'လက်ရှိဗားရှင်းဖြင့် ဆက်လက်အသုံးပြု၍ မရပါ။ Server တွင် တင်ထားသည့် ဗားရှင်း Install အောင်မြင်မှသာ App ကို ဆက်သုံးနိုင်ပါမည်။',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Color(0xFFFCA5A5),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          height: 1.4,
                         ),
-                      ],
+                      ),
                       if (_isDownloading) ...[
                         const SizedBox(height: 16),
                         ClipRRect(
@@ -1088,7 +1075,9 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                           label: Text(
                             _isDownloading
                                 ? 'ဒေါင်းလုဒ်ဆွဲနေသည်...'
-                                : 'Server APK (${info.versionName}) ဒေါင်းပြီး သွင်းမည်',
+                                : (_installAttempted
+                                    ? 'APK ပြန်ဒေါင်းပြီး Install လုပ်မည်'
+                                    : 'အခုပဲ APK (${info.versionName}) ဒေါင်းပြီး Install လုပ်မည်'),
                             style: const TextStyle(
                               color: Colors.white,
                               fontWeight: FontWeight.bold,
@@ -1147,27 +1136,14 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                           ),
                         ),
                       ],
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          TextButton.icon(
-                            onPressed: (_isDownloading || _isCheckingServer) ? null : _recheckServerVersion,
-                            icon: const Icon(Icons.sync_rounded, size: 15, color: Color(0xFF8B949E)),
-                            label: Text(
-                              _isCheckingServer ? 'စစ်ဆေးနေသည်...' : 'ပြန်စစ်မည်',
-                              style: const TextStyle(color: Color(0xFF8B949E), fontSize: 12),
-                            ),
-                          ),
-                          TextButton.icon(
-                            onPressed: _isDownloading ? null : _dismissScreen,
-                            icon: const Icon(Icons.close_rounded, size: 16, color: Color(0xFFC9D1D9)),
-                            label: const Text(
-                              'နောက်မှသွင်းမည် (ပိတ်မည်)',
-                              style: TextStyle(color: Color(0xFFC9D1D9), fontSize: 12, fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                        ],
+                      const SizedBox(height: 8),
+                      TextButton.icon(
+                        onPressed: (_isDownloading || _isCheckingServer) ? null : _recheckServerVersion,
+                        icon: const Icon(Icons.sync_rounded, size: 15, color: Color(0xFF8B949E)),
+                        label: Text(
+                          _isCheckingServer ? 'စစ်ဆေးနေသည်...' : 'Server ဗားရှင်း ပြန်စစ်မည်',
+                          style: const TextStyle(color: Color(0xFF8B949E), fontSize: 12),
+                        ),
                       ),
                     ],
                   ),
