@@ -611,7 +611,7 @@ class OfflineCacheService {
       final uri = Uri.parse(
           'http://$host:1000/api/cart/add_batch${devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : ''}');
 
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+      final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 900);
       final req = await client.postUrl(uri);
       req.headers.contentType = ContentType.json;
       req.add(utf8.encode(jsonEncode({'paths': items})));
@@ -811,7 +811,7 @@ class OfflineCacheService {
       await _flushOfflineCartToServer(host);
       HttpClient? client;
       try {
-        client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+        client = HttpClient()..connectionTimeout = const Duration(milliseconds: 900);
         final targetUri =
             Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
         final upReq = await client.getUrl(targetUri);
@@ -1303,7 +1303,7 @@ class OfflineCacheService {
       ifNoneMatch: (exists && !forceRefresh) ? meta['etag'] : null,
       existingFile: exists ? binFile : null,
       existingMeta: meta,
-      timeoutMs: 4000,
+      timeoutMs: 1800,
     );
   }
 
@@ -1487,7 +1487,7 @@ class OfflineCacheService {
       }
 
       // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို အမြန်ဆွဲသိမ်းခြင်း
-      const int batchSize = 12;
+      const int batchSize = 20;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
         if (!_isOnline) break;
         final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
@@ -1540,16 +1540,15 @@ class OfflineCacheService {
           ));
         }
 
-        if (i % 24 == 0) {
+        if (i % 40 == 0) {
           try {
             await manifestFile.writeAsString(jsonEncode(manifest));
           } catch (_) {}
         }
-        await Future.delayed(const Duration(milliseconds: 8));
       }
 
       // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း
-      const int checkBatchSize = 16;
+      const int checkBatchSize = 24;
       for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
         if (!_isOnline) break;
         final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
@@ -1591,14 +1590,13 @@ class OfflineCacheService {
           } catch (_) {}
         }));
 
-        await Future.delayed(const Duration(milliseconds: 5));
+        // Proceed immediately to next batch
       }
 
       await manifestFile.writeAsString(jsonEncode(manifest));
       await _saveThumbMap();
       await buildPosterIndex();
-      await _shrinkOversizedCachedPosters();
-      await _enforceCacheSizeLimit();
+      unawaited(_enforceCacheSizeLimit());
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
     } finally {
@@ -1721,11 +1719,11 @@ class OfflineCacheService {
     String? ifNoneMatch,
     File? existingFile,
     Map<String, String>? existingMeta,
-    int timeoutMs = 5000,
+    int timeoutMs = 2200,
   }) async {
     HttpClient? client;
     try {
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 900);
       final targetUri =
           Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
       final req = await client.getUrl(targetUri);
@@ -1763,15 +1761,7 @@ class OfflineCacheService {
           final isLogo = lowerPath.endsWith('/logo.png') || lowerPath.endsWith('logo.png');
           String mime = resp.headers.contentType?.toString() ?? 'image/jpeg';
 
-          if (!isLogo && rawBytes.length > _posterCompressThresholdBytes) {
-            try {
-              final compressed = await Isolate.run(() => _compressPosterBytesIsolate(rawBytes));
-              if (compressed.isNotEmpty && compressed.length < rawBytes.length) {
-                finalBytes = compressed;
-                mime = 'image/jpeg';
-              }
-            } catch (_) {}
-          }
+          // Server already compresses large posters; skip heavy Dart Isolate re-encode during sync for speed
 
           final metaObj = {
             'mime': mime,
