@@ -95,8 +95,12 @@ class MainNavigationScreen extends StatefulWidget {
               'http://10.10.10.10:1000/api/download/apk?app=dataplus',
           changelog: prefs.getString(_prefReqLog) ?? 'လုပ်ဆောင်ချက်အသစ်များ ပါဝင်ပါသည်',
         );
-      } else if (savedCode > 0) {
-        await clearPersistedForcedUpdate();
+      } else {
+        if (savedCode > 0) {
+          await clearPersistedForcedUpdate();
+        }
+        // Auto Clean APK: remove leftover dataplus_update.apk once installed version is up-to-date
+        await OfflineCacheService.instance.cleanUpdateApk();
       }
     } catch (_) {}
   }
@@ -125,6 +129,11 @@ class MainNavigationScreen extends StatefulWidget {
   static Future<bool> checkLocalServerUpdate(BuildContext? context, {bool isManual = false}) async {
     final possibleIps = ['10.10.10.10', '127.0.0.1', '192.168.1.50'];
     final int currentVersionCode = getCurrentVersionCode();
+    String devId = '';
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      devId = (prefs.getString('device_id') ?? '').trim();
+    } catch (_) {}
 
     for (var ip in possibleIps) {
       HttpClient? client;
@@ -132,7 +141,8 @@ class MainNavigationScreen extends StatefulWidget {
         client = HttpClient();
         client.connectionTimeout = const Duration(seconds: 2);
 
-        final req = await client.getUrl(Uri.parse('http://$ip:1000/api/app_version'));
+        final query = devId.isNotEmpty ? '?device_id=${Uri.encodeComponent(devId)}' : '';
+        final req = await client.getUrl(Uri.parse('http://$ip:1000/api/app_version$query'));
         final resp = await req.close().timeout(const Duration(seconds: 3));
 
         if (resp.statusCode == 200) {
@@ -163,6 +173,17 @@ class MainNavigationScreen extends StatefulWidget {
             return true;
           } else {
             await clearPersistedForcedUpdate();
+            // Auto Clean APK once app is up-to-date
+            await OfflineCacheService.instance.cleanUpdateApk();
+            // Apply any Admin Panel remote clear_cache / cache_epoch / clean_apk commands
+            if (data is Map) {
+              unawaited(OfflineCacheService.instance.applyRemoteMaintenanceCommands(
+                Map<String, dynamic>.from(data),
+                serverHost: ip,
+                deviceId: devId,
+                allowApkClean: true,
+              ));
+            }
             if (isManual && context != null && context.mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
@@ -251,6 +272,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   void _onConnectivityChanged() {
     if (OfflineCacheService.instance.onlineNotifier.value && mounted) {
       MainNavigationScreen.checkLocalServerUpdate(context, isManual: false);
+      _syncPersistentUser();
     }
   }
 
@@ -258,6 +280,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       MainNavigationScreen.checkLocalServerUpdate(context, isManual: false);
+      _syncPersistentUser();
     }
   }
 
@@ -338,20 +361,33 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
           client.connectionTimeout = const Duration(seconds: 1);
           final req = await client.postUrl(Uri.parse('http://$ip:1000/api/user/sync_device'));
           req.headers.set('Content-Type', 'application/json');
+          final cacheBytes = await OfflineCacheService.instance.getCacheSizeBytes();
+          final cacheMb = double.parse((cacheBytes / (1024 * 1024)).toStringAsFixed(1));
           req.add(utf8.encode(jsonEncode({
             'device_id': deviceId,
             'name': localName,
+            'app_version': kAppVersion,
+            'cache_mb': cacheMb,
           })));
           final resp = await req.close();
 
           if (resp.statusCode == 200) {
             final body = await resp.transform(utf8.decoder).join();
             final data = jsonDecode(body);
-            if (data['success'] == true && data['name'] != null) {
-              final String serverName = data['name'].toString().trim();
-              if (serverName.isNotEmpty && serverName.toUpperCase() != 'GUEST') {
-                await prefs.setString('customer_name', serverName);
+            if (data is Map) {
+              if (data['success'] == true && data['name'] != null) {
+                final String serverName = data['name'].toString().trim();
+                if (serverName.isNotEmpty && serverName.toUpperCase() != 'GUEST') {
+                  await prefs.setString('customer_name', serverName);
+                }
               }
+              // Process per-device / global Admin Panel remote maintenance commands
+              unawaited(OfflineCacheService.instance.applyRemoteMaintenanceCommands(
+                Map<String, dynamic>.from(data),
+                serverHost: ip,
+                deviceId: deviceId,
+                allowApkClean: MainNavigationScreen.forcedUpdateNotifier.value == null,
+              ));
             }
             client.close();
             break;
