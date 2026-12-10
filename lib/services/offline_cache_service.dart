@@ -38,7 +38,7 @@ class OfflineCacheService {
   static final OfflineCacheService instance = OfflineCacheService._();
 
   static const int localProxyPort = 18888;
-  static const int maxCacheBytes = 250 * 1024 * 1024; // 250 MB Max Limit (with 340px JPEG compression)
+  static const int maxCacheBytes = 1024 * 1024 * 1024; // 1 GB Max Limit (with 340px JPEG compression)
   static const int _posterTargetMaxWidth = 340;
   static const int _posterJpegQuality = 74;
   static const int _posterCompressThresholdBytes = 65 * 1024; // Compress any image > 65 KB
@@ -73,8 +73,6 @@ class OfflineCacheService {
   String? _activeUpstreamHost;
   bool _isOnline = false;
   bool _isSyncing = false;
-  bool _isClearingCache = false;
-  bool _cancelSyncRequested = false;
   DateTime _lastRemoteClearTime = DateTime.fromMillisecondsSinceEpoch(0);
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
@@ -720,7 +718,7 @@ class OfflineCacheService {
         if (onlineNotifier.value != true) {
           onlineNotifier.value = true;
         }
-        if (!wasOnline || forceSync) {
+        if (!_isSyncing) {
           unawaited(syncCatalogInBackground(liveHost));
         }
       } else {
@@ -1336,9 +1334,12 @@ class OfflineCacheService {
 
   // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host) async {
-    if (_isSyncing || _isClearingCache || _cacheRoot == null || _pagesDir == null || _postersDir == null) return;
+    if (_isSyncing) return;
+    if (_cacheRoot == null || _pagesDir == null || _postersDir == null) {
+      await _initDirectories();
+    }
+    if (_cacheRoot == null || _pagesDir == null || _postersDir == null) return;
     _isSyncing = true;
-    _cancelSyncRequested = false;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
     bool reportedCacheSync = false;
@@ -1363,7 +1364,7 @@ class OfflineCacheService {
 
       final Map cachedHtmlMap = {};
       for (final p in corePaths) {
-        if (!_isOnline || _cancelSyncRequested) break;
+        if (!_isOnline) break;
         final html = await _prefetchTextPath(host, p, devId);
         if (html != null) {
           cachedHtmlMap[p] = html;
@@ -1377,7 +1378,7 @@ class OfflineCacheService {
         '/static/folder.jpg',
       ];
       for (final staticPath in staticAssets) {
-        if (!_isOnline || _cancelSyncRequested) break;
+        if (!_isOnline) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
@@ -1386,7 +1387,7 @@ class OfflineCacheService {
         final pageHtml = (cachedHtmlMap[corePage] ?? '').toString();
         if (pageHtml.isEmpty) continue;
         for (final imgUri in _extractImageUrisFromHtml(host, pageHtml)) {
-          if (!_isOnline || _cancelSyncRequested) break;
+          if (!_isOnline) break;
           await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
       }
@@ -1488,7 +1489,7 @@ class OfflineCacheService {
       // 1. အသစ်တိုးလာသော / ပြောင်းလဲထားသော ဇာတ်ကားများ၏ Poster နှင့် စာမျက်နှာများကို ဆွဲသိမ်းခြင်း
       const int batchSize = 5;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
-        if (!_isOnline || _cancelSyncRequested) break;
+        if (!_isOnline) break;
         final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
         final batch = itemsToSync.sublist(i, end);
 
@@ -1522,7 +1523,7 @@ class OfflineCacheService {
             // Sync ALL /api/poster and /api/thumbnail images referenced inside the detail/synopsis page
             final detailImages = _extractImageUrisFromHtml(host, detailHtml);
             for (final imgUri in detailImages) {
-              if (!_isOnline || _cancelSyncRequested) break;
+              if (!_isOnline) break;
               await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
             }
           }
@@ -1550,7 +1551,7 @@ class OfflineCacheService {
       // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ စစ်ဆေးခြင်း
       const int checkBatchSize = 8;
       for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
-        if (!_isOnline || _cancelSyncRequested) break;
+        if (!_isOnline) break;
         final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
             ? i + checkBatchSize
             : existingItemsForPosterCheck.length;
@@ -1578,7 +1579,7 @@ class OfflineCacheService {
               final bodyHtml = (rawJson is Map ? rawJson['body'] : '')?.toString() ?? '';
               if (bodyHtml.isNotEmpty) {
                 for (final imgUri in _extractImageUrisFromHtml(host, bodyHtml)) {
-                  if (!_isOnline || _cancelSyncRequested) break;
+                  if (!_isOnline) break;
                   final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
                   final bin = File('${_postersDir!.path}/$k.bin');
                   if (!bin.existsSync() || bin.lengthSync() <= 0) {
@@ -1593,13 +1594,11 @@ class OfflineCacheService {
         await Future.delayed(const Duration(milliseconds: 25));
       }
 
-      if (!_cancelSyncRequested) {
-        await manifestFile.writeAsString(jsonEncode(manifest));
-        await _saveThumbMap();
-        await buildPosterIndex();
-        await _shrinkOversizedCachedPosters();
-        await _enforceCacheSizeLimit();
-      }
+      await manifestFile.writeAsString(jsonEncode(manifest));
+      await _saveThumbMap();
+      await buildPosterIndex();
+      await _shrinkOversizedCachedPosters();
+      await _enforceCacheSizeLimit();
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
     } finally {
@@ -1807,7 +1806,7 @@ class OfflineCacheService {
           .toList();
 
       for (final binFile in files) {
-        if (_cancelSyncRequested || _isClearingCache) break;
+        if (!_isOnline) break;
         try {
           final len = await binFile.length();
           if (len <= 75 * 1024) continue;
@@ -1919,12 +1918,7 @@ class OfflineCacheService {
   /// Safely wipes cached posters, cached HTML pages, manifest.json, and thumb_map.json
   /// while preserving user videos, watch_history.json, device_id.txt, user_name.txt, and offline_cart.json.
   Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
-    if (_isClearingCache) return false;
-    _isClearingCache = true;
-    _cancelSyncRequested = true;
-
     try {
-      // Wait briefly if a background sync batch is finishing its current write
       int waitSteps = 0;
       while (_isSyncing && waitSteps < 15) {
         await Future.delayed(const Duration(milliseconds: 100));
@@ -1983,12 +1977,10 @@ class OfflineCacheService {
       debugPrint('[OfflineCache] Clear cache error: $e');
       return false;
     } finally {
-      _cancelSyncRequested = false;
-      _isClearingCache = false;
       if (resyncAfter && _isOnline && _activeUpstreamHost != null) {
         final host = _activeUpstreamHost!;
         Future.delayed(const Duration(milliseconds: 500), () {
-          if (_isOnline && !_isClearingCache) {
+          if (_isOnline && !_isSyncing) {
             unawaited(syncCatalogInBackground(host));
           }
         });
