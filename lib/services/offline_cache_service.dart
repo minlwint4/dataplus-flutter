@@ -39,13 +39,16 @@ class OfflineCacheService {
   Directory? _pagesDir;
   Directory? _postersDir;
 
-  // 📦 DPK1 Single-Pack Index & RandomAccessFile reader
+  // 📦 DPK1 Single-Pack Index, Persistent RandomAccessFile & RAM Slice Cache
   RandomAccessFile? _dpkRaf;
   Future<void> _dpkReadQueue = Future<void>.value();
   final Map<String, _DpkEntry> _dpkBinaryIndex = {};
   final Map<String, _DpkEntry> _dpkPageIndex = {};
   final Map<String, String> _dpkPosterVersions = {};
   final Set<String> _dpkExtractingKeys = {};
+  final Map<String, Uint8List> _dpkRamSliceCache = {};
+  static const int _maxDpkRamSliceBytes = 24 * 1024 * 1024;
+  int _dpkRamSliceBytesUsed = 0;
 
   String? _activeUpstreamHost;
   bool _isOnline = false;
@@ -83,13 +86,39 @@ class OfflineCacheService {
     _dpkRaf = null;
   }
 
+  void _putDpkRamSlice(String cacheKey, Uint8List bytes) {
+    if (bytes.isEmpty || bytes.length > 2 * 1024 * 1024) return;
+    if (_dpkRamSliceCache.containsKey(cacheKey)) return;
+    while (_dpkRamSliceBytesUsed + bytes.length > _maxDpkRamSliceBytes &&
+        _dpkRamSliceCache.isNotEmpty) {
+      final oldestKey = _dpkRamSliceCache.keys.first;
+      final removed = _dpkRamSliceCache.remove(oldestKey);
+      if (removed != null) {
+        _dpkRamSliceBytesUsed -= removed.length;
+      }
+    }
+    _dpkRamSliceCache[cacheKey] = bytes;
+    _dpkRamSliceBytesUsed += bytes.length;
+  }
+
   Future<Uint8List?> _readDpkSlice(_DpkEntry entry) {
+    final ramKey = '${entry.kind}:${entry.key}';
+    final cached = _dpkRamSliceCache[ramKey];
+    if (cached != null && cached.length == entry.length) {
+      return Future<Uint8List?>.value(cached);
+    }
+
     final completer = Completer<Uint8List?>();
     _dpkReadQueue = _dpkReadQueue.then((_) async {
       try {
+        final again = _dpkRamSliceCache[ramKey];
+        if (again != null && again.length == entry.length) {
+          completer.complete(again);
+          return;
+        }
         if (_dpkRaf == null) {
           final f = _dpkFile;
-          if (!await f.exists()) {
+          if (!f.existsSync()) {
             completer.complete(null);
             return;
           }
@@ -98,6 +127,7 @@ class OfflineCacheService {
         await _dpkRaf!.setPosition(entry.offset);
         final bytes = await _dpkRaf!.read(entry.length);
         if (bytes.length == entry.length) {
+          _putDpkRamSlice(ramKey, bytes);
           completer.complete(bytes);
         } else {
           completer.complete(null);
@@ -118,6 +148,8 @@ class OfflineCacheService {
     _dpkBinaryIndex.clear();
     _dpkPageIndex.clear();
     _dpkPosterVersions.clear();
+    _dpkRamSliceCache.clear();
+    _dpkRamSliceBytesUsed = 0;
 
     try {
       final f = _dpkFile;
@@ -1401,9 +1433,9 @@ class OfflineCacheService {
       return;
     }
 
-    // 2. Online ဖြစ်နေသော်လည်း cache.dpk ထဲတွင် ဗားရှင်းတူ ပိုစတာရှိပြီးသားဆိုပါက Pack ထဲမှ ချက်ချင်းထုတ်ပေးမည်
+    // 2. Online ဖြစ်နေသော်လည်း cache.dpk ထဲတွင် ဗားရှင်းတူ ပိုစတာရှိပြီးသားဆိုပါက Pack ထဲမှ 0ms ချက်ချင်းထုတ်ပေးမည်
     final incomingV = (uri.queryParameters['v'] ?? '').trim();
-    if (!hasPrimaryCache && dpkEntry != null && (incomingV.isEmpty || incomingV == packedV)) {
+    if (dpkEntry != null && (incomingV.isEmpty || incomingV == packedV)) {
       final packBytes = await _readDpkSlice(dpkEntry);
       if (packBytes != null && packBytes.isNotEmpty) {
         request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
@@ -1465,28 +1497,101 @@ class OfflineCacheService {
     await request.response.close();
   }
 
+  Future<void> _refreshPageCacheInBackground(
+    String host,
+    Uri uri,
+    File cacheFile,
+    String? cookieHeader,
+  ) async {
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+      final targetUri =
+          Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
+      final upReq = await client.getUrl(targetUri);
+      if (cookieHeader != null) {
+        upReq.headers.set('Cookie', cookieHeader);
+      }
+      final upResp = await upReq.close().timeout(const Duration(milliseconds: 2200));
+      if (upResp.statusCode == 200) {
+        final bodyBytes = await _readAllBytes(upResp).timeout(const Duration(milliseconds: 2200));
+        final bodyStr = utf8.decode(bodyBytes, allowMalformed: true);
+        final contentType = upResp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
+        await _savePageCache(cacheFile, contentType, bodyStr);
+      } else {
+        await upResp.drain().timeout(const Duration(milliseconds: 600));
+      }
+      client.close();
+    } catch (_) {
+      try {
+        client?.close();
+      } catch (_) {}
+    }
+  }
+
   Future<void> _handleCachedTextOrHtml(HttpRequest request) async {
     final uri = request.uri;
-    final cacheKey = _hashKey(_normalizeRouteKey(uri));
+    final normRoute = _normalizeRouteKey(uri);
+    final cacheKey = _hashKey(normRoute);
     final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
-
     final host = _isOnline ? _activeUpstreamHost : null;
+    final cookieHeader = request.headers.value('cookie');
+
+    if (cacheFile.existsSync()) {
+      try {
+        final raw = jsonDecode(await cacheFile.readAsString());
+        final String contentType = raw['content_type'] ?? 'text/html; charset=utf-8';
+        String bodyStr = raw['body'] ?? '';
+        if (host == null && contentType.contains('text/html')) {
+          bodyStr = _injectOfflineBanner(bodyStr);
+        }
+        request.response.statusCode = 200;
+        request.response.headers.set('Content-Type', contentType);
+        request.response.write(bodyStr);
+        await request.response.close();
+        if (host != null && !uri.path.startsWith('/api/user/')) {
+          unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
+        }
+        return;
+      } catch (_) {}
+    }
+
+    final dpkPage = _dpkPageIndex[normRoute];
+    if (dpkPage != null) {
+      final pageBytes = await _readDpkSlice(dpkPage);
+      if (pageBytes != null && pageBytes.isNotEmpty) {
+        final String contentType =
+            dpkPage.mime.isNotEmpty ? dpkPage.mime : 'text/html; charset=utf-8';
+        String bodyStr = utf8.decode(pageBytes, allowMalformed: true);
+        if (host == null && contentType.contains('text/html')) {
+          bodyStr = _injectOfflineBanner(bodyStr);
+        }
+        request.response.statusCode = 200;
+        request.response.headers.set('Content-Type', contentType);
+        request.response.write(bodyStr);
+        await request.response.close();
+        if (host != null && !uri.path.startsWith('/api/user/')) {
+          unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
+        }
+        return;
+      }
+    }
+
     if (host != null) {
       HttpClient? client;
       try {
         client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 2);
+        client.connectionTimeout = const Duration(milliseconds: 1500);
         final targetUri =
             Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
         final upReq = await client.getUrl(targetUri);
-        final cookieHeader = request.headers.value('cookie');
         if (cookieHeader != null) {
           upReq.headers.set('Cookie', cookieHeader);
         }
 
-        final upResp = await upReq.close().timeout(const Duration(seconds: 5));
+        final upResp = await upReq.close().timeout(const Duration(seconds: 3));
         if (upResp.statusCode == 200) {
-          final bodyBytes = await _readAllBytes(upResp);
+          final bodyBytes = await _readAllBytes(upResp).timeout(const Duration(seconds: 3));
           final bodyStr = utf8.decode(bodyBytes, allowMalformed: true);
           final contentType = upResp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
 
