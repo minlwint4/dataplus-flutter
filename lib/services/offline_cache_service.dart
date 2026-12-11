@@ -1825,7 +1825,16 @@ class OfflineCacheService {
       activeDevId = devId;
       final userName = await _getSavedUserName();
 
-
+      final manifestFile = File('${_cacheRoot!.path}/manifest.json');
+      final Map manifest = {};
+      if (await manifestFile.exists()) {
+        try {
+          final parsedManifest = jsonDecode(await manifestFile.readAsString());
+          if (parsedManifest is Map) {
+            manifest.addAll(parsedManifest);
+          }
+        } catch (_) {}
+      }
 
       final int existingCatalogCount = manifest.length + _dpkPageIndex.length;
       final bool isFreshOrCleared = existingCatalogCount < 20 && !await _dpkFile.exists();
@@ -1967,16 +1976,7 @@ class OfflineCacheService {
         client.close();
       } catch (_) {}
 
-      final manifestFile = File('${_cacheRoot!.path}/manifest.json');
-      final Map manifest = {};
-      if (await manifestFile.exists()) {
-        try {
-          final parsedManifest = jsonDecode(await manifestFile.readAsString());
-          if (parsedManifest is Map) {
-            manifest.addAll(parsedManifest);
-          }
-        } catch (_) {}
-      }
+
 
       final List itemsToSync = [];
       final List existingItemsForPosterCheck = [];
