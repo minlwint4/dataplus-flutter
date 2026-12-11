@@ -47,8 +47,10 @@ class OfflineCacheService {
   final Map<String, String> _dpkPosterVersions = {};
   final Set<String> _dpkExtractingKeys = {};
   final Map<String, Uint8List> _dpkRamSliceCache = {};
-  static const int _maxDpkRamSliceBytes = 24 * 1024 * 1024;
+  final Map<String, DateTime> _lastRouteRefreshAt = {};
+  static const int _maxDpkRamSliceBytes = 48 * 1024 * 1024;
   int _dpkRamSliceBytesUsed = 0;
+  int _dpkBuiltAt = 0;
 
   String? _activeUpstreamHost;
   bool _isOnline = false;
@@ -150,6 +152,7 @@ class OfflineCacheService {
     _dpkPosterVersions.clear();
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
+    _dpkBuiltAt = 0;
 
     try {
       final f = _dpkFile;
@@ -171,6 +174,7 @@ class OfflineCacheService {
 
       final hdrBd = ByteData.sublistView(hdr);
       final int entryCount = hdrBd.getUint32(4, Endian.little);
+      _dpkBuiltAt = hdrBd.getUint64(8, Endian.little);
       if (entryCount == 0 || entryCount > 200000) {
         await raf.close();
         return false;
@@ -464,6 +468,16 @@ class OfflineCacheService {
     if (onlineNotifier.value != false) {
       onlineNotifier.value = false;
     }
+  }
+
+  String _normTs(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return '';
+    final asInt = int.tryParse(s);
+    if (asInt != null) return asInt.toString();
+    final asNum = double.tryParse(s);
+    if (asNum != null && asNum.isFinite) return asNum.round().toString();
+    return s;
   }
 
   String _hashKey(String input) {
@@ -1433,21 +1447,43 @@ class OfflineCacheService {
       return;
     }
 
-    // 2. Online ဖြစ်နေသော်လည်း cache.dpk ထဲတွင် ဗားရှင်းတူ ပိုစတာရှိပြီးသားဆိုပါက Pack ထဲမှ 0ms ချက်ချင်းထုတ်ပေးမည်
-    final incomingV = (uri.queryParameters['v'] ?? '').trim();
-    if (dpkEntry != null && (incomingV.isEmpty || incomingV == packedV)) {
+    // 2. Online ဖြစ်နေသော်လည်း Delta Disk Cache သို့မဟုတ် cache.dpk ထဲတွင် အသစ်ဆုံးပိုစတာ ရှိပြီးသားဆိုပါက
+    //    Network မထွက်ဘဲ / Disk ထပ်မရေးဘဲ 0ms ချက်ချင်းထုတ်ပေးမည်
+    final incomingV = _normTs(uri.queryParameters['v'] ?? '');
+    final int incomingTs = int.tryParse(incomingV) ?? 0;
+    final storedV = _normTs(meta['v'] ?? '');
+    final cleanPackedV = _normTs(packedV);
+
+    final bool localDiskFresh = hasPrimaryCache &&
+        (incomingV.isEmpty ||
+            incomingV == storedV ||
+            (incomingTs > 0 && _dpkBuiltAt > 0 && incomingTs <= _dpkBuiltAt + 60));
+
+    if (localDiskFresh) {
+      request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
+      request.response.headers.set('Cache-Control', 'public, max-age=86400');
+      await cachedFile.openRead().pipe(request.response);
+      return;
+    }
+
+    final bool dpkFresh = dpkEntry != null &&
+        (incomingV.isEmpty ||
+            (cleanPackedV.isNotEmpty && incomingV == cleanPackedV) ||
+            incomingTs == 0 ||
+            (_dpkBuiltAt > 0 && incomingTs <= _dpkBuiltAt + 60));
+
+    if (dpkFresh) {
       final packBytes = await _readDpkSlice(dpkEntry);
       if (packBytes != null && packBytes.isNotEmpty) {
         request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-        request.response.headers.set('Cache-Control', 'public, max-age=3600');
+        request.response.headers.set('Cache-Control', 'public, max-age=86400');
         request.response.add(packBytes);
         await request.response.close();
         return;
       }
     }
 
-    // 3. Delta Update / folder.jpg အသစ်ပြောင်းထားပါက Server ထံမှ ယူ၍ Disk Cache တွင် သိမ်းမည်
-    final storedV = (meta['v'] ?? '').trim();
+    // 3. Delta Update / cache.dpk ထုပ်ပြီးမှ အသစ်ပြောင်းထားသော folder.jpg ဖြစ်မှသာ Server ထံမှ ယူ၍ သိမ်းမည်
     final bool versionChanged = incomingV.isNotEmpty && incomingV != storedV;
 
     final bytes = await _fetchBytesFromUpstream(
@@ -1575,11 +1611,18 @@ class OfflineCacheService {
       return false;
     }
 
-    // Fast 0ms path for catalog & detail pages (/, /folder/*): serve from RAM/DPK/disk immediately, refresh in background
+    // Fast 0ms path for catalog & detail pages (/, /folder/*): serve from RAM/DPK/disk immediately with ZERO network lag
     if (isCatalogPage) {
       if (await serveFromLocalCache(injectOfflinePill: host == null)) {
-        if (host != null) {
-          unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
+        final bool isTopListing = normRoute == '/' ||
+            normRoute == '/folder/movies' ||
+            normRoute == '/folder/series';
+        if (host != null && isTopListing) {
+          final lastRef = _lastRouteRefreshAt[normRoute];
+          if (lastRef == null || DateTime.now().difference(lastRef) > const Duration(seconds: 60)) {
+            _lastRouteRefreshAt[normRoute] = DateTime.now();
+            unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
+          }
         }
         return;
       }
@@ -2069,14 +2112,16 @@ class OfflineCacheService {
       for (final staticPath in staticAssets) {
         if (!_isOnline || _syncGeneration != myGen) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
+        if (_dpkBinaryIndex.containsKey(_normalizeCanonicalBinaryKey(sUri))) continue;
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
-      // Only prefetch home ('/') featured images here; Phase 1A syncs all MOVIES/SERIES posters in smooth batches
+      // Only prefetch home ('/') featured images that are NOT already packed inside cache.dpk
       final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
       if (homeHtml.isNotEmpty) {
         for (final imgUri in _extractImageUrisFromHtml(host, homeHtml)) {
           if (!_isOnline || _syncGeneration != myGen) break;
+          if (_dpkBinaryIndex.containsKey(_normalizeCanonicalBinaryKey(imgUri))) continue;
           await _yieldIfUserBrowsing();
           await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
@@ -2558,6 +2603,8 @@ class OfflineCacheService {
     _dpkExtractingKeys.clear();
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
+    _dpkBuiltAt = 0;
+    _lastRouteRefreshAt.clear();
     _lastKnownCacheBytes = 0;
     _thumbMap.clear();
     _copiedPathPosterMap.clear();
