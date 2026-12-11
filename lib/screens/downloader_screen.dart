@@ -941,7 +941,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     );
   }
 
-  void _showStorageSettingDialog() {
+  Future<void> _showStorageSettingDialog() async {
+    int cacheBytes = await OfflineCacheService.instance.getCacheSizeBytes();
+    if (!mounted) return;
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -961,52 +963,42 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text("ဒေါင်းလုဒ် သိမ်းဆည်းမည့်နေရာ:", style: TextStyle(color: Color(0xFF8B949E), fontSize: 12, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 4),
-                  RadioListTile<String>(
-                    value: 'internal',
-                    groupValue: engine.storageTarget,
-                    activeColor: const Color(0xFF00E676),
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    title: const Text("📱 ဖုန်း Storage (Internal)", style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
-                    subtitle: Text("လက်ကျန်: ${_formatBytes(engine.freeStorageBytes)} / ${_formatBytes(engine.totalStorageBytes)}", style: const TextStyle(color: Color(0xFF8B949E), fontSize: 11)),
-                    onChanged: (val) {
-                      if (val != null) {
-                        engine.setStorageTarget(val);
-                        setModalState(() {});
-                        setState(() {});
-                      }
-                    },
-                  ),
-                  RadioListTile<String>(
-                    value: 'sdcard',
-                    groupValue: engine.storageTarget,
-                    activeColor: const Color(0xFF00E676),
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    title: Row(
-                      children: [
-                        const Text("💾 SD ကတ် (Memory Card)", style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
-                        if (!engine.isSdAvailable)
-                          const Text(" (မရှိပါ)", style: TextStyle(color: Color(0xFFF85149), fontSize: 11)),
-                      ],
-                    ),
-                    subtitle: Text(
-                      engine.isSdAvailable
-                          ? "လက်ကျန်: ${_formatBytes(engine.freeSdBytes)} / ${_formatBytes(engine.totalSdBytes)}"
-                          : "ဖုန်းထဲတွင် SD ကတ် ထည့်မထားပါ",
-                      style: TextStyle(color: engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFFF85149), fontSize: 11),
-                    ),
-                    onChanged: engine.isSdAvailable
-                        ? (val) {
-                            if (val != null) {
-                              engine.setStorageTarget(val);
-                              setModalState(() {});
-                              setState(() {});
-                            }
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text("Offline Cache", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                          Text(
+                            _formatBytes(cacheBytes),
+                            style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Color(0xFFF59E0B)),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          minimumSize: Size.zero,
+                        ),
+                        onPressed: () async {
+                          setModalState(() => cacheBytes = 0);
+                          await OfflineCacheService.instance.clearOfflineCache(resyncAfter: false);
+                          if (mounted) {
+                            ScaffoldMessenger.of(this.context).showSnackBar(
+                              const SnackBar(
+                                content: Text("✅ Offline Cache ရှင်းပြီးပါပြီ"),
+                                backgroundColor: Color(0xFF238636),
+                                duration: Duration(seconds: 2),
+                              ),
+                            );
                           }
-                        : null,
+                        },
+                        icon: const Icon(Icons.cleaning_services_rounded, size: 13, color: Color(0xFFFBBF24)),
+                        label: const Text("Cache ရှင်းမည်", style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.bold)),
+                      ),
+                    ],
                   ),
                   const Divider(color: Color(0xFF30363D), height: 18),
                   Row(
