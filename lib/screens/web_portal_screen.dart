@@ -58,7 +58,9 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
   void _onCatalogPackCompleted() {
     if (!mounted) return;
-    _controller.loadRequest(Uri.parse('${OfflineCacheService.instance.localBaseUrl}/'));
+    if (_isConnectionError) {
+      _loadPortal();
+    }
   }
 
   String _getRealServerUrl() {
