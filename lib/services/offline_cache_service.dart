@@ -53,6 +53,7 @@ class OfflineCacheService {
   int _syncGeneration = 0;
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
+  DateTime _lastCatalogSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastKnownCacheBytes = -1;
   DateTime _lastUserActivity = DateTime.fromMillisecondsSinceEpoch(0);
   HttpClient? _sharedSyncClient;
@@ -198,20 +199,33 @@ class OfflineCacheService {
           try {
             final parsed = jsonDecode(utf8.decode(mBytes, allowMalformed: true));
             if (parsed is Map) {
+              final Map<String, dynamic> syncedManifest = {};
               final foldersRaw = parsed['folders'];
               if (foldersRaw is Map) {
                 foldersRaw.forEach((relKey, val) {
                   if (val is Map) {
-                    final posterPath = (val['poster'] ?? '$relKey/folder.jpg').toString();
-                    final posterV = (val['poster_v'] ?? val['modified_time'] ?? '').toString();
+                    final relStr = relKey.toString();
+                    final posterPath = (val['poster'] ?? '$relStr/folder.jpg').toString();
+                    final modStr = (val['modified_time'] ?? val['poster_v'] ?? '').toString();
+                    final posterV = (val['poster_v'] ?? modStr).toString();
                     final cKey = _normalizeCanonicalBinaryKey(
                       Uri(path: '/api/poster', queryParameters: {'path': posterPath}),
                     );
                     if (posterV.isNotEmpty) {
                       _dpkPosterVersions[cKey] = posterV;
                     }
+                    syncedManifest[relStr] = {
+                      'modified_time': modStr,
+                      'poster': posterPath,
+                    };
                   }
                 });
+              }
+              if (syncedManifest.isNotEmpty && _cacheRoot != null) {
+                try {
+                  final mf = File('${_cacheRoot!.path}/manifest.json');
+                  await mf.writeAsString(jsonEncode(syncedManifest));
+                } catch (_) {}
               }
               final thumbsRaw = parsed['thumb_map'];
               if (thumbsRaw is Map) {
@@ -222,6 +236,7 @@ class OfflineCacheService {
                     _thumbMap[ks] = vs;
                   }
                 });
+                await _saveThumbMap();
               }
             }
           } catch (_) {}
@@ -1708,6 +1723,8 @@ class OfflineCacheService {
 
       final int totalBytes = resp.contentLength > 0 ? resp.contentLength : expectedBytes;
       sink = tmpFile.openWrite();
+      final writeBuf = BytesBuilder(copy: false);
+      const int flushThresholdBytes = 512 * 1024; // 512 KB buffered disk writes for smooth UI
       int received = 0;
       DateTime lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
       DateTime lastSpeedTick = DateTime.now();
@@ -1723,29 +1740,39 @@ class OfflineCacheService {
           } catch (_) {}
           return false;
         }
-        sink.add(chunk);
+        writeBuf.add(chunk);
+        if (writeBuf.length >= flushThresholdBytes) {
+          sink.add(writeBuf.takeBytes());
+        }
         received += chunk.length;
         bytesSinceSpeedTick += chunk.length;
 
+        // If user dismissed overlay to browse movies early, yield gently while touching/scrolling
+        if (!syncUiNotifier.value.isBlockingOverlay &&
+            DateTime.now().difference(_lastUserActivity) < const Duration(milliseconds: 900)) {
+          await Future.delayed(const Duration(milliseconds: 60));
+        }
+
         final now = DateTime.now();
         final dtSec = now.difference(lastSpeedTick).inMilliseconds / 1000.0;
-        if (dtSec >= 0.35) {
+        if (dtSec >= 0.4) {
           final instMbps = (bytesSinceSpeedTick / (1024 * 1024)) / dtSec;
           smoothedMbps = smoothedMbps <= 0 ? instMbps : (smoothedMbps * 0.4 + instMbps * 0.6);
           bytesSinceSpeedTick = 0;
           lastSpeedTick = now;
         }
 
-        if (now.difference(lastUiTick) >= const Duration(milliseconds: 120)) {
+        if (now.difference(lastUiTick) >= const Duration(milliseconds: 240)) {
           lastUiTick = now;
           final double rawRatio = totalBytes > 0 ? (received / totalBytes).clamp(0.0, 1.0) : 0.5;
           final double overallPct = (rawRatio * 0.85).clamp(0.02, 0.85);
           final double rxMb = received / (1024 * 1024);
           final double totMb = totalBytes > 0 ? totalBytes / (1024 * 1024) : rxMb;
           final String speedPart = smoothedMbps >= 0.1 ? ' • ${smoothedMbps.toStringAsFixed(1)} MB/s' : '';
+          final bool keepBlocking = syncUiNotifier.value.isBlockingOverlay;
 
           syncUiNotifier.value = CacheSyncUiState(
-            isBlockingOverlay: showBlockingOverlay,
+            isBlockingOverlay: keepBlocking,
             isActive: true,
             progress: overallPct,
             stageTitle: 'Offline Cache Pack ဒေါင်းလုဒ်ဆွဲနေသည်...',
@@ -1757,6 +1784,9 @@ class OfflineCacheService {
         }
       }
 
+      if (writeBuf.isNotEmpty) {
+        sink.add(writeBuf.takeBytes());
+      }
       await sink.flush();
       await sink.close();
       sink = null;
@@ -1807,6 +1837,10 @@ class OfflineCacheService {
   // ==================== HYBRID (SINGLE PACK + DELTA) CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host, {bool forceRestart = false}) async {
     if (_isSyncing && !forceRestart) return;
+    if (!forceRestart &&
+        DateTime.now().difference(_lastCatalogSyncAt) < const Duration(seconds: 60)) {
+      return;
+    }
     if (forceRestart && _isSyncing) {
       _syncGeneration++;
       _resetSyncHttpClient();
@@ -1877,14 +1911,24 @@ class OfflineCacheService {
           myGen: myGen,
           showBlockingOverlay: usedBlockingOverlay,
         );
-        if (packOk && syncUiNotifier.value.isBlockingOverlay) {
-          syncUiNotifier.value = CacheSyncUiState(
-            isBlockingOverlay: true,
-            isActive: true,
-            progress: 0.94,
-            stageTitle: 'နောက်ဆုံးတိုး ဇာတ်ကားများ စစ်ဆေးနေသည်...',
-            detailText: 'ခဏစောင့်ပါ...',
-          );
+        if (packOk) {
+          if (await manifestFile.exists()) {
+            try {
+              final parsedAfter = jsonDecode(await manifestFile.readAsString());
+              if (parsedAfter is Map) {
+                manifest.addAll(parsedAfter);
+              }
+            } catch (_) {}
+          }
+          if (syncUiNotifier.value.isBlockingOverlay) {
+            syncUiNotifier.value = CacheSyncUiState(
+              isBlockingOverlay: true,
+              isActive: true,
+              progress: 0.94,
+              stageTitle: 'နောက်ဆုံးတိုး ဇာတ်ကားများ စစ်ဆေးနေသည်...',
+              detailText: 'ခဏစောင့်ပါ...',
+            );
+          }
         }
       }
 
@@ -2127,51 +2171,8 @@ class OfflineCacheService {
         await Future.delayed(const Duration(milliseconds: 30));
       }
 
-      // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ Keep-Alive ဖြင့် စစ်ဆေးခြင်း
-      const int checkBatchSize = 10;
-      for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
-        if (!_isOnline || _syncGeneration != myGen) break;
-        await _yieldIfUserBrowsing();
-        final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
-            ? i + checkBatchSize
-            : existingItemsForPosterCheck.length;
-        final batch = existingItemsForPosterCheck.sublist(i, end);
-
-        await Future.wait(batch.map((item) async {
-          final rel = item['relative_path'].toString();
-          final mod = item['modified_time'];
-          final rawPoster = (item['poster'] ?? '').toString().trim();
-          final poster = rawPoster.isNotEmpty ? rawPoster : '$rel/folder.jpg';
-          if (poster.isNotEmpty) {
-            final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
-            final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
-            await _syncSingleBinaryAsset(host, posterUri, forceRefresh: false);
-          }
-
-          try {
-            final cleanRel = rel.replaceAll('\\', '/');
-            final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
-            final pageKey = _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
-            final pFile = File('${_pagesDir!.path}/$pageKey.json');
-            if (await pFile.exists()) {
-              final rawJson = jsonDecode(await pFile.readAsString());
-              final bodyHtml = (rawJson is Map ? rawJson['body'] : '')?.toString() ?? '';
-              if (bodyHtml.isNotEmpty) {
-                for (final imgUri in _extractImageUrisFromHtml(host, bodyHtml)) {
-                  if (!_isOnline || _syncGeneration != myGen) break;
-                  final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
-                  final bin = File('${_postersDir!.path}/$k.bin');
-                  if (!bin.existsSync() || bin.lengthSync() <= 0) {
-                    await _syncSingleBinaryAsset(host, imgUri, forceRefresh: true);
-                  }
-                }
-              }
-            }
-          } catch (_) {}
-        }));
-      }
-
       if (_syncGeneration == myGen) {
+        _lastCatalogSyncAt = DateTime.now();
         await manifestFile.writeAsString(jsonEncode(manifest));
         await _saveThumbMap();
         await buildPosterIndex();
@@ -2424,6 +2425,7 @@ class OfflineCacheService {
   Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
     _syncGeneration++;
     _isSyncing = false;
+    _lastCatalogSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
     _resetSyncHttpClient();
     await _closeDpkReader();
     _dpkBinaryIndex.clear();
