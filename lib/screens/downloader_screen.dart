@@ -984,11 +984,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         ),
                         onPressed: () async {
                           setModalState(() => cacheBytes = 0);
-                          await OfflineCacheService.instance.clearOfflineCache(resyncAfter: false);
+                          await OfflineCacheService.instance.clearOfflineCache(resyncAfter: true);
                           if (mounted) {
                             ScaffoldMessenger.of(this.context).showSnackBar(
                               const SnackBar(
-                                content: Text("✅ Offline Cache ရှင်းပြီးပါပြီ"),
+                                content: Text("✅ Cache ရှင်းပြီးပါပြီ — Offline Sync ပြန်စတင်နေပါသည်"),
                                 backgroundColor: Color(0xFF238636),
                                 duration: Duration(seconds: 2),
                               ),
