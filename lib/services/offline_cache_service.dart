@@ -711,6 +711,15 @@ class OfflineCacheService {
         if (onlineNotifier.value != true) {
           onlineNotifier.value = true;
         }
+        if (!wasOnline) {
+          unawaited(() async {
+            try {
+              final prefs = await SharedPreferences.getInstance();
+              final devId = prefs.getString('device_id') ?? '';
+              await _reportCacheProgress(liveHost, devId, done: 0, total: 0, syncing: false);
+            } catch (_) {}
+          }());
+        }
         if (!wasOnline || forceSync) {
           unawaited(syncCatalogInBackground(liveHost));
         }
@@ -1629,6 +1638,8 @@ class OfflineCacheService {
   }) async {
     HttpClient? client;
     try {
+      final int cacheBytes = syncing ? 0 : await getCacheSizeBytes();
+      final double cacheMb = double.parse((cacheBytes / (1024 * 1024)).toStringAsFixed(1));
       client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
       final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
       req.headers.contentType = ContentType.json;
@@ -1640,6 +1651,7 @@ class OfflineCacheService {
         'done': done,
         'total': total,
         'syncing': syncing,
+        if (!syncing) 'cache_mb': cacheMb,
       })));
       final resp = await req.close().timeout(const Duration(milliseconds: 1500));
       await resp.drain();
@@ -1799,6 +1811,126 @@ class OfflineCacheService {
         }
       }
     } catch (_) {}
+  }
+
+  // ==================== 🧹 FAST OFFLINE CACHE SIZE & INSTANT CLEAR ====================
+
+  Future<int> getCacheSizeBytes() async {
+    int total = 0;
+    try {
+      final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
+      if (!await root.exists()) return 0;
+      await for (final entity in root.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          final lowerName = entity.path.split('/').last.toLowerCase();
+          if (lowerName == 'offline_cart.json') continue;
+          try {
+            total += await entity.length();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  Future<void> _deleteDirectoryFast(Directory dir) async {
+    try {
+      if (!await dir.exists()) return;
+      final List<Future<void>> ops = [];
+      await for (final entity in dir.list(followLinks: false)) {
+        ops.add(entity.delete(recursive: true).catchError((_) => entity));
+        if (ops.length >= 64) {
+          await Future.wait(ops);
+          ops.clear();
+        }
+      }
+      if (ops.isNotEmpty) {
+        await Future.wait(ops);
+      }
+      await dir.delete(recursive: true).catchError((_) => dir);
+    } catch (_) {
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  /// Clears offline cache instantaneously (~10ms) by renaming posters/pages
+  /// folders aside, recreating empty directories immediately, and deleting the
+  /// renamed trash folders in background batches without blocking the UI.
+  Future<bool> clearOfflineCache({bool resyncAfter = false}) async {
+    _thumbMap.clear();
+    _copiedPathPosterMap.clear();
+    _manifestPosterEntries.clear();
+    _resolvedPosterCache.clear();
+    _posterIndexLoaded = false;
+    _syncDoneCount = 0;
+    _syncTotalCount = 0;
+    posterIndexVersion.value++;
+
+    try {
+      final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
+      final posters = _postersDir ?? Directory('${root.path}/posters');
+      final pages = _pagesDir ?? Directory('${root.path}/pages');
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+
+      final List<Directory> trashDirs = [];
+      for (final dir in [posters, pages]) {
+        try {
+          if (await dir.exists()) {
+            final trash = Directory('${dir.path}_trash_$stamp');
+            await dir.rename(trash.path);
+            trashDirs.add(trash);
+          }
+          await dir.create(recursive: true);
+        } catch (_) {
+          await _deleteDirectoryFast(dir);
+          await dir.create(recursive: true);
+        }
+      }
+
+      for (final metaName in ['manifest.json', 'thumb_map.json']) {
+        try {
+          final mf = File('${root.path}/$metaName');
+          if (await mf.exists()) {
+            await mf.delete();
+          }
+        } catch (_) {}
+      }
+
+      try {
+        final nomedia = File('${root.path}/.nomedia');
+        if (!await nomedia.exists()) {
+          await nomedia.writeAsString('');
+        }
+      } catch (_) {}
+
+      if (trashDirs.isNotEmpty) {
+        unawaited(Future.wait(trashDirs.map(_deleteDirectoryFast)));
+      }
+
+      if (_isOnline && _activeUpstreamHost != null) {
+        final host = _activeUpstreamHost!;
+        unawaited(() async {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            final devId = prefs.getString('device_id') ?? '';
+            await _reportCacheProgress(host, devId, done: 0, total: 0, syncing: false);
+          } catch (_) {}
+        }());
+      }
+
+      return true;
+    } catch (e) {
+      debugPrint('[OfflineCache] Clear cache error: $e');
+      return false;
+    } finally {
+      if (resyncAfter) {
+        Future.delayed(const Duration(milliseconds: 120), () {
+          unawaited(checkConnectivityAndSync(forceSync: true));
+        });
+      }
+    }
   }
 
   // ==================== 🖼️ FINISHED TAB POSTER THUMBNAIL LOOKUP ====================
