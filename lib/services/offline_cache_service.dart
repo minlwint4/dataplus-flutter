@@ -39,6 +39,7 @@ class OfflineCacheService {
   String? _activeUpstreamHost;
   bool _isOnline = false;
   bool _isSyncing = false;
+  int _syncGeneration = 0;
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
   DateTime _lastUserActivity = DateTime.fromMillisecondsSinceEpoch(0);
@@ -721,6 +722,13 @@ class OfflineCacheService {
           }());
         }
         if (!wasOnline || forceSync) {
+          if (forceSync && _isSyncing) {
+            int waitTries = 0;
+            while (_isSyncing && waitTries < 15) {
+              await Future.delayed(const Duration(milliseconds: 50));
+              waitTries++;
+            }
+          }
           unawaited(syncCatalogInBackground(liveHost));
         }
       } else {
@@ -1341,6 +1349,7 @@ class OfflineCacheService {
   Future<void> syncCatalogInBackground(String host) async {
     if (_isSyncing) return;
     _isSyncing = true;
+    final int myGen = ++_syncGeneration;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
     bool reportedCacheSync = false;
@@ -1365,7 +1374,7 @@ class OfflineCacheService {
 
       final Map cachedHtmlMap = {};
       for (final p in corePaths) {
-        if (!_isOnline) break;
+        if (!_isOnline || _syncGeneration != myGen) break;
         final html = await _prefetchTextPath(host, p, devId);
         if (html != null) {
           cachedHtmlMap[p] = html;
@@ -1379,7 +1388,7 @@ class OfflineCacheService {
         '/static/folder.jpg',
       ];
       for (final staticPath in staticAssets) {
-        if (!_isOnline) break;
+        if (!_isOnline || _syncGeneration != myGen) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
@@ -1388,7 +1397,7 @@ class OfflineCacheService {
         final pageHtml = (cachedHtmlMap[corePage] ?? '').toString();
         if (pageHtml.isEmpty) continue;
         for (final imgUri in _extractImageUrisFromHtml(host, pageHtml)) {
-          if (!_isOnline) break;
+          if (!_isOnline || _syncGeneration != myGen) break;
           await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
       }
@@ -1489,8 +1498,9 @@ class OfflineCacheService {
 
       // 1A. Poster-First Fast Pass: ဆွဲသိမ်းရန် ကျန်နေသည့် ဇာတ်ကား Poster (folder.jpg) များကို Keep-Alive ဖြင့် အမြန်ဆုံး အရင်ဆွဲမည်
       const int posterBatchSize = 18;
+      int postersFetched = 0;
       for (int i = 0; i < itemsToSync.length; i += posterBatchSize) {
-        if (!_isOnline) break;
+        if (!_isOnline || _syncGeneration != myGen) break;
         await _yieldIfUserBrowsing();
         final end = (i + posterBatchSize < itemsToSync.length) ? i + posterBatchSize : itemsToSync.length;
         final batch = itemsToSync.sublist(i, end);
@@ -1504,12 +1514,23 @@ class OfflineCacheService {
             await _syncSingleBinaryAsset(host, posterUri, forceRefresh: true);
           }
         }));
+
+        postersFetched = end;
+        if (_syncTotalCount > 0 && _isOnline && _syncGeneration == myGen) {
+          unawaited(_reportCacheProgress(
+            host,
+            devId,
+            done: (postersFetched ~/ 2),
+            total: _syncTotalCount,
+            syncing: true,
+          ));
+        }
       }
 
       // 1B. Detail Pages Pass: ဇာတ်ကားတစ်ခုချင်းစီ၏ Detail HTML နှင့် အတွင်းပုံများကို User Browsing ကို မထိခိုက်စေဘဲ ဆွဲသိမ်းမည်
       const int batchSize = 12;
       for (int i = 0; i < itemsToSync.length; i += batchSize) {
-        if (!_isOnline) break;
+        if (!_isOnline || _syncGeneration != myGen) break;
         await _yieldIfUserBrowsing();
         final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
         final batch = itemsToSync.sublist(i, end);
@@ -1537,7 +1558,7 @@ class OfflineCacheService {
 
             final detailImages = _extractImageUrisFromHtml(host, detailHtml);
             for (final imgUri in detailImages) {
-              if (!_isOnline) break;
+              if (!_isOnline || _syncGeneration != myGen) break;
               final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
               final bin = File('${_postersDir!.path}/$k.bin');
               if (!bin.existsSync() || bin.lengthSync() <= 0) {
@@ -1568,7 +1589,7 @@ class OfflineCacheService {
       // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ Keep-Alive ဖြင့် စစ်ဆေးခြင်း
       const int checkBatchSize = 20;
       for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
-        if (!_isOnline) break;
+        if (!_isOnline || _syncGeneration != myGen) break;
         await _yieldIfUserBrowsing();
         final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
             ? i + checkBatchSize
@@ -1596,7 +1617,7 @@ class OfflineCacheService {
               final bodyHtml = (rawJson is Map ? rawJson['body'] : '')?.toString() ?? '';
               if (bodyHtml.isNotEmpty) {
                 for (final imgUri in _extractImageUrisFromHtml(host, bodyHtml)) {
-                  if (!_isOnline) break;
+                  if (!_isOnline || _syncGeneration != myGen) break;
                   final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
                   final bin = File('${_postersDir!.path}/$k.bin');
                   if (!bin.existsSync() || bin.lengthSync() <= 0) {
@@ -1609,10 +1630,12 @@ class OfflineCacheService {
         }));
       }
 
-      await manifestFile.writeAsString(jsonEncode(manifest));
-      await _saveThumbMap();
-      await buildPosterIndex();
-      await _enforceCacheSizeLimit();
+      if (_syncGeneration == myGen) {
+        await manifestFile.writeAsString(jsonEncode(manifest));
+        await _saveThumbMap();
+        await buildPosterIndex();
+        await _enforceCacheSizeLimit();
+      }
     } catch (e) {
       debugPrint('[OfflineCache] Sync error: $e');
     } finally {
@@ -1822,6 +1845,7 @@ class OfflineCacheService {
       if (!await root.exists()) return 0;
       await for (final entity in root.list(recursive: true, followLinks: false)) {
         if (entity is File) {
+          if (entity.path.contains('_trash_')) continue;
           final lowerName = entity.path.split('/').last.toLowerCase();
           if (lowerName == 'offline_cart.json') continue;
           try {
@@ -1858,7 +1882,8 @@ class OfflineCacheService {
   /// Clears offline cache instantaneously (~10ms) by renaming posters/pages
   /// folders aside, recreating empty directories immediately, and deleting the
   /// renamed trash folders in background batches without blocking the UI.
-  Future<bool> clearOfflineCache({bool resyncAfter = false}) async {
+  Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
+    _syncGeneration++;
     _thumbMap.clear();
     _copiedPathPosterMap.clear();
     _manifestPosterEntries.clear();
