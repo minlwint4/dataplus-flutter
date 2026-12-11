@@ -42,18 +42,22 @@ class OfflineCacheService {
   int _syncGeneration = 0;
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
+  int _lastKnownCacheBytes = -1;
+  DateTime _lastUserActivity = DateTime.fromMillisecondsSinceEpoch(0);
   HttpClient? _sharedSyncClient;
   static const MethodChannel _networkChannel = MethodChannel('com.dataplus/storage');
   Timer? _monitorTimer;
   Timer? _wifiChangeDebounce;
   bool _isCheckingConnectivity = false;
 
+  int get cachedSizeBytes => _lastKnownCacheBytes;
+
   HttpClient _getSyncHttpClient() {
     if (_sharedSyncClient == null) {
       _sharedSyncClient = HttpClient()
-        ..connectionTimeout = const Duration(milliseconds: 1800)
-        ..idleTimeout = const Duration(seconds: 20)
-        ..maxConnectionsPerHost = 32;
+        ..connectionTimeout = const Duration(milliseconds: 1500)
+        ..idleTimeout = const Duration(seconds: 15)
+        ..maxConnectionsPerHost = 12;
     }
     return _sharedSyncClient!;
   }
@@ -63,6 +67,15 @@ class OfflineCacheService {
       _sharedSyncClient?.close(force: true);
     } catch (_) {}
     _sharedSyncClient = null;
+  }
+
+  /// Yields background cache sync whenever the user is actively tapping/browsing
+  /// in the WebView so movie selection and scrolling remain 100% smooth.
+  Future<void> _yieldIfUserBrowsing() async {
+    while (_isOnline &&
+        DateTime.now().difference(_lastUserActivity) < const Duration(milliseconds: 1100)) {
+      await Future.delayed(const Duration(milliseconds: 140));
+    }
   }
 
   bool get isOnline => _isOnline;
@@ -773,6 +786,9 @@ class OfflineCacheService {
       return;
     }
 
+    // Mark active user interaction so background sync yields bandwidth & CPU immediately
+    _lastUserActivity = DateTime.now();
+
     if (_isNeverCachedMedia(path)) {
       await _streamWithoutCaching(request);
       return;
@@ -1273,12 +1289,7 @@ class OfflineCacheService {
 ''';
   }
 
-  Future<void> _syncSingleBinaryAsset(
-    String host,
-    Uri assetUri, {
-    bool forceRefresh = false,
-    int timeoutMs = 3500,
-  }) async {
+  Future<void> _syncSingleBinaryAsset(String host, Uri assetUri, {bool forceRefresh = false}) async {
     final key = _hashKey(_normalizeCanonicalBinaryKey(assetUri));
     final binFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
@@ -1301,7 +1312,7 @@ class OfflineCacheService {
       ifNoneMatch: (exists && !forceRefresh) ? meta['etag'] : null,
       existingFile: exists ? binFile : null,
       existingMeta: meta,
-      timeoutMs: timeoutMs,
+      timeoutMs: 4000,
     );
   }
 
@@ -1330,41 +1341,19 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
-  // ==================== 🚀 TURBO PRIORITY FULL-CATALOG SYNC ENGINE ====================
+  // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host, {bool forceRestart = false}) async {
     if (_isSyncing && !forceRestart) return;
-
     if (forceRestart && _isSyncing) {
-      // Immediately cancel any previous sync generation & abort stale sockets
       _syncGeneration++;
       _resetSyncHttpClient();
     }
-
     _isSyncing = true;
     final int myGen = ++_syncGeneration;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
     bool reportedCacheSync = false;
     String activeDevId = '';
-    DateTime lastProgressReport = DateTime.fromMillisecondsSinceEpoch(0);
-
-    bool isAborted() => !_isOnline || _syncGeneration != myGen;
-
-    void maybeReportProgress(String devId, {bool force = false}) {
-      if (_syncTotalCount <= 0 || isAborted()) return;
-      final now = DateTime.now();
-      if (!force && now.difference(lastProgressReport) < const Duration(milliseconds: 350)) {
-        return;
-      }
-      lastProgressReport = now;
-      unawaited(_reportCacheProgress(
-        host,
-        devId,
-        done: _syncDoneCount,
-        total: _syncTotalCount,
-        syncing: true,
-      ));
-    }
 
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -1372,7 +1361,6 @@ class OfflineCacheService {
       activeDevId = devId;
       final userName = await _getSavedUserName();
 
-      // 1. Fetch core HTML/JSON pages + static assets in parallel (fast startup < 0.5s)
       final corePaths = [
         '/',
         '/folder/MOVIES',
@@ -1384,54 +1372,41 @@ class OfflineCacheService {
         if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
       ];
 
+      final Map cachedHtmlMap = {};
+      for (final p in corePaths) {
+        if (!_isOnline || _syncGeneration != myGen) break;
+        final html = await _prefetchTextPath(host, p, devId);
+        if (html != null) {
+          cachedHtmlMap[p] = html;
+        }
+      }
+
       final staticAssets = [
         '/static/logo.png',
         '/static/welcome.jpg',
         '/static/animation/folder.jpg',
         '/static/folder.jpg',
       ];
+      for (final staticPath in staticAssets) {
+        if (!_isOnline || _syncGeneration != myGen) break;
+        final sUri = Uri.parse('http://$host:1000$staticPath');
+        await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
+      }
 
-      final Map<String, String> cachedHtmlMap = {};
-      await Future.wait([
-        ...corePaths.map((p) async {
-          if (isAborted()) return;
-          final html = await _prefetchTextPath(host, p, devId, timeoutMs: 4500);
-          if (html != null && html.isNotEmpty) {
-            cachedHtmlMap[p] = html;
-          }
-        }),
-        ...staticAssets.map((staticPath) async {
-          if (isAborted()) return;
-          final sUri = Uri.parse('http://$host:1000$staticPath');
-          await _syncSingleBinaryAsset(host, sUri, forceRefresh: false, timeoutMs: 3000);
-        }),
-      ]);
-      if (isAborted()) return;
-
-      // Also sync only home page ('/') featured images in parallel (do NOT sequentially loop /folder/MOVIES or /folder/SERIES here)
-      final homeHtml = cachedHtmlMap['/'] ?? '';
+      // Only prefetch home ('/') featured images here; Phase 1A syncs all MOVIES/SERIES posters in smooth batches
+      final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
       if (homeHtml.isNotEmpty) {
-        final homeImgs = _extractImageUrisFromHtml(host, homeHtml);
-        if (homeImgs.isNotEmpty) {
-          int hIdx = 0;
-          final int hWorkers = homeImgs.length < 16 ? homeImgs.length : 16;
-          await Future.wait(List.generate(hWorkers, (_) async {
-            while (!isAborted()) {
-              final cur = hIdx++;
-              if (cur >= homeImgs.length) break;
-              await _syncSingleBinaryAsset(host, homeImgs[cur], forceRefresh: false, timeoutMs: 3000);
-            }
-          }));
+        for (final imgUri in _extractImageUrisFromHtml(host, homeHtml)) {
+          if (!_isOnline || _syncGeneration != myGen) break;
+          await _yieldIfUserBrowsing();
+          await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
       }
-      if (isAborted()) return;
 
-      // 2. Build full folder catalog from already-fetched /folder/MOVIES, /folder/SERIES & /api/folders/all
-      final Map<String, Map<String, dynamic>> uniqueFolders = {};
+      final Map uniqueFolders = {};
 
       for (final catPath in ['/folder/MOVIES', '/folder/SERIES']) {
-        final html = cachedHtmlMap[catPath] ?? '';
-        if (html.isEmpty) continue;
+        final html = (cachedHtmlMap[catPath] ?? '').toString();
         final cardMatches =
             RegExp(r'data-rel="([^"]+)"[^>]*data-mod="([^"]*)"').allMatches(html);
         for (final m in cardMatches) {
@@ -1447,13 +1422,14 @@ class OfflineCacheService {
         }
       }
 
-      String? foldersJsonStr = cachedHtmlMap['/api/folders/all'];
-      if (foldersJsonStr == null || foldersJsonStr.isEmpty) {
-        foldersJsonStr = await _prefetchTextPath(host, '/api/folders/all', devId, timeoutMs: 5000);
-      }
-      if (foldersJsonStr != null && foldersJsonStr.isNotEmpty) {
-        try {
-          final folders = jsonDecode(foldersJsonStr);
+      try {
+        final foldersUri = Uri.parse('http://$host:1000/api/folders/all');
+        final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+        final req = await client.getUrl(foldersUri);
+        final resp = await req.close().timeout(const Duration(seconds: 6));
+        if (resp.statusCode == 200) {
+          final body = await resp.transform(utf8.decoder).join();
+          final folders = jsonDecode(body);
           if (folders is List) {
             for (final rawItem in folders) {
               if (rawItem is! Map) continue;
@@ -1469,8 +1445,9 @@ class OfflineCacheService {
               };
             }
           }
-        } catch (_) {}
-      }
+        }
+        client.close();
+      } catch (_) {}
 
       final manifestFile = File('${_cacheRoot!.path}/manifest.json');
       final Map manifest = {};
@@ -1483,19 +1460,19 @@ class OfflineCacheService {
         } catch (_) {}
       }
 
-      final List<Map<String, dynamic>> itemsToSync = [];
-      final List<Map<String, dynamic>> existingItemsForPosterCheck = [];
+      final List itemsToSync = [];
+      final List existingItemsForPosterCheck = [];
 
       for (final entry in uniqueFolders.entries) {
-        final rel = entry.key;
-        final item = entry.value;
+        final rel = entry.key.toString();
+        final item = entry.value as Map;
         final modTime = item['modified_time'].toString();
 
         final cleanRel = rel.replaceAll('\\', '/');
         final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
         final pageKey =
             _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
-        final pageExists = File('${_pagesDir!.path}/$pageKey.json').existsSync();
+        final pageExists = await File('${_pagesDir!.path}/$pageKey.json').exists();
 
         final prev = manifest[rel];
         final isChanged =
@@ -1511,152 +1488,148 @@ class OfflineCacheService {
       _syncDoneCount = 0;
       if (_syncTotalCount > 0) {
         reportedCacheSync = true;
-        maybeReportProgress(devId, force: true);
-      }
-
-      // 3. MAX-SPEED CONTINUOUS WORKER POOL (28 concurrent workers, ZERO yield/sleep)
-      //    Each worker downloads Poster + Detail HTML in parallel for its item and immediately
-      //    moves to the next item without waiting for slower items in a fixed batch.
-      final List<Map<String, dynamic>> failedItems = [];
-      int consecutiveErrors = 0;
-
-      Future<bool> syncOneItem(Map<String, dynamic> item) async {
-        final rel = item['relative_path'].toString();
-        final mod = item['modified_time'];
-        final poster = (item['poster'] ?? '').toString();
-        final cleanRel = rel.replaceAll('\\', '/');
-        final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
-
-        Future<void>? posterFuture;
-        if (poster.isNotEmpty) {
-          final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
-          final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
-          posterFuture = _syncSingleBinaryAsset(host, posterUri, forceRefresh: true, timeoutMs: 3500);
-        }
-
-        final detailFuture = _prefetchTextPath(
+        unawaited(_reportCacheProgress(
           host,
-          '/folder/$encodedRel',
           devId,
-          cacheDone: _syncDoneCount,
-          cacheTotal: _syncTotalCount,
-          timeoutMs: 4500,
-        );
+          done: 0,
+          total: _syncTotalCount,
+          syncing: true,
+        ));
+      }
 
-        String? detailHtml;
-        if (posterFuture != null) {
-          final results = await Future.wait<dynamic>([posterFuture, detailFuture]);
-          detailHtml = results[1] as String?;
-        } else {
-          detailHtml = await detailFuture;
-        }
+      // 1A. Poster-First Smooth Pass: User ရွေးနေချိန် အလိုအလျောက် ဦးစားပေးရပ်ပြီး Keep-Alive ဖြင့် ပိုစတာများ အရင်ဆွဲမည်
+      const int posterBatchSize = 10;
+      int postersFetched = 0;
+      for (int i = 0; i < itemsToSync.length; i += posterBatchSize) {
+        if (!_isOnline || _syncGeneration != myGen) break;
+        await _yieldIfUserBrowsing();
+        final end = (i + posterBatchSize < itemsToSync.length) ? i + posterBatchSize : itemsToSync.length;
+        final batch = itemsToSync.sublist(i, end);
 
-        if (detailHtml != null && detailHtml.isNotEmpty) {
-          manifest[rel] = {'modified_time': mod.toString(), 'poster': poster};
+        await Future.wait(batch.map((item) async {
+          final mod = item['modified_time'];
+          final poster = (item['poster'] ?? '').toString();
           if (poster.isNotEmpty) {
-            _indexDetailHtmlFiles(detailHtml, poster);
+            final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
+            final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
+            await _syncSingleBinaryAsset(host, posterUri, forceRefresh: true);
           }
+        }));
 
-          final detailImages = _extractImageUrisFromHtml(host, detailHtml);
-          final missingImgs = <Uri>[];
-          for (final imgUri in detailImages) {
-            final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
-            final bin = File('${_postersDir!.path}/$k.bin');
-            if (!bin.existsSync() || bin.lengthSync() <= 0) {
-              missingImgs.add(imgUri);
-            }
-          }
-          if (missingImgs.isNotEmpty && !isAborted()) {
-            await Future.wait(missingImgs.map(
-              (u) => _syncSingleBinaryAsset(host, u, forceRefresh: false, timeoutMs: 3000),
-            ));
-          }
-          return true;
+        postersFetched = end;
+        if (_syncTotalCount > 0 && _isOnline && _syncGeneration == myGen) {
+          unawaited(_reportCacheProgress(
+            host,
+            devId,
+            done: (postersFetched ~/ 2),
+            total: _syncTotalCount,
+            syncing: true,
+          ));
         }
-        return false;
+        await Future.delayed(const Duration(milliseconds: 25));
       }
 
-      if (itemsToSync.isNotEmpty && !isAborted()) {
-        int cursor = 0;
-        const int maxWorkers = 28;
-        final int workerCount = itemsToSync.length < maxWorkers ? itemsToSync.length : maxWorkers;
+      // 1B. Detail Pages Pass: ဇာတ်ကားတစ်ခုချင်းစီ၏ Detail HTML နှင့် အတွင်းပုံများကို User Browsing ကို မထိခိုက်စေဘဲ ဆွဲသိမ်းမည်
+      const int batchSize = 6;
+      for (int i = 0; i < itemsToSync.length; i += batchSize) {
+        if (!_isOnline || _syncGeneration != myGen) break;
+        await _yieldIfUserBrowsing();
+        final end = (i + batchSize < itemsToSync.length) ? i + batchSize : itemsToSync.length;
+        final batch = itemsToSync.sublist(i, end);
 
-        await Future.wait(List.generate(workerCount, (_) async {
-          while (!isAborted()) {
-            final idx = cursor++;
-            if (idx >= itemsToSync.length) break;
+        await Future.wait(batch.map((item) async {
+          final rel = item['relative_path'].toString();
+          final mod = item['modified_time'];
+          final poster = (item['poster'] ?? '').toString();
 
-            final item = itemsToSync[idx];
-            bool ok = false;
-            try {
-              ok = await syncOneItem(item).timeout(const Duration(seconds: 7), onTimeout: () => false);
-            } catch (_) {
-              ok = false;
-            }
+          final cleanRel = rel.replaceAll('\\', '/');
+          final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
+          final detailHtml = await _prefetchTextPath(
+            host,
+            '/folder/$encodedRel',
+            devId,
+            cacheDone: _syncDoneCount,
+            cacheTotal: _syncTotalCount,
+          );
 
-            if (ok) {
-              consecutiveErrors = 0;
-              _syncDoneCount++;
-              maybeReportProgress(devId);
-            } else {
-              failedItems.add(item);
-              consecutiveErrors++;
-              if (consecutiveErrors >= 35) {
-                // Genuine network drop: reset socket pool and check health once
-                _resetSyncHttpClient();
-                final stillUp = await _pingHost(host, connectTimeoutMs: 1200, totalTimeoutMs: 1600);
-                if (!stillUp) {
-                  _markOfflineNow();
-                  break;
-                }
-                consecutiveErrors = 0;
-              }
-            }
-          }
-        }));
-      }
-
-      // 4. Quick automatic retry pass for any items that failed transiently
-      if (failedItems.isNotEmpty && !isAborted()) {
-        _resetSyncHttpClient();
-        int rCursor = 0;
-        final int rWorkers = failedItems.length < 16 ? failedItems.length : 16;
-        await Future.wait(List.generate(rWorkers, (_) async {
-          while (!isAborted()) {
-            final idx = rCursor++;
-            if (idx >= failedItems.length) break;
-            try {
-              final ok = await syncOneItem(failedItems[idx])
-                  .timeout(const Duration(seconds: 7), onTimeout: () => false);
-              if (ok) {
-                _syncDoneCount++;
-                maybeReportProgress(devId);
-              }
-            } catch (_) {}
-          }
-        }));
-      }
-
-      // 5. Fast check for missing/updated posters on existing cached items (24-worker pool)
-      if (existingItemsForPosterCheck.isNotEmpty && !isAborted()) {
-        int eCursor = 0;
-        final int eWorkers =
-            existingItemsForPosterCheck.length < 24 ? existingItemsForPosterCheck.length : 24;
-        await Future.wait(List.generate(eWorkers, (_) async {
-          while (!isAborted()) {
-            final idx = eCursor++;
-            if (idx >= existingItemsForPosterCheck.length) break;
-            final item = existingItemsForPosterCheck[idx];
-            final rel = item['relative_path'].toString();
-            final mod = item['modified_time'];
-            final rawPoster = (item['poster'] ?? '').toString().trim();
-            final poster = rawPoster.isNotEmpty ? rawPoster : '$rel/folder.jpg';
+          if (detailHtml != null && detailHtml.isNotEmpty) {
+            manifest[rel] = {'modified_time': mod.toString(), 'poster': poster};
             if (poster.isNotEmpty) {
-              final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
-              final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
-              await _syncSingleBinaryAsset(host, posterUri, forceRefresh: false, timeoutMs: 2500);
+              _indexDetailHtmlFiles(detailHtml, poster);
+            }
+
+            final detailImages = _extractImageUrisFromHtml(host, detailHtml);
+            for (final imgUri in detailImages) {
+              if (!_isOnline || _syncGeneration != myGen) break;
+              final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
+              final bin = File('${_postersDir!.path}/$k.bin');
+              if (!bin.existsSync() || bin.lengthSync() <= 0) {
+                await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
+              }
             }
           }
+          _syncDoneCount++;
+        }));
+
+        if (_syncTotalCount > 0 && _isOnline) {
+          unawaited(_reportCacheProgress(
+            host,
+            devId,
+            done: _syncDoneCount,
+            total: _syncTotalCount,
+            syncing: true,
+          ));
+        }
+
+        if (i % 48 == 0 && i > 0) {
+          try {
+            await manifestFile.writeAsString(jsonEncode(manifest));
+          } catch (_) {}
+        }
+        await Future.delayed(const Duration(milliseconds: 30));
+      }
+
+      // 2. ရှိပြီးသား ဇာတ်ကားအဟောင်းများတွင် folder.jpg ပိုစတာ အစားထိုးလဲထားခြင်း ရှိ/မရှိ Keep-Alive ဖြင့် စစ်ဆေးခြင်း
+      const int checkBatchSize = 10;
+      for (int i = 0; i < existingItemsForPosterCheck.length; i += checkBatchSize) {
+        if (!_isOnline || _syncGeneration != myGen) break;
+        await _yieldIfUserBrowsing();
+        final end = (i + checkBatchSize < existingItemsForPosterCheck.length)
+            ? i + checkBatchSize
+            : existingItemsForPosterCheck.length;
+        final batch = existingItemsForPosterCheck.sublist(i, end);
+
+        await Future.wait(batch.map((item) async {
+          final rel = item['relative_path'].toString();
+          final mod = item['modified_time'];
+          final rawPoster = (item['poster'] ?? '').toString().trim();
+          final poster = rawPoster.isNotEmpty ? rawPoster : '$rel/folder.jpg';
+          if (poster.isNotEmpty) {
+            final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
+            final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
+            await _syncSingleBinaryAsset(host, posterUri, forceRefresh: false);
+          }
+
+          try {
+            final cleanRel = rel.replaceAll('\\', '/');
+            final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
+            final pageKey = _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
+            final pFile = File('${_pagesDir!.path}/$pageKey.json');
+            if (await pFile.exists()) {
+              final rawJson = jsonDecode(await pFile.readAsString());
+              final bodyHtml = (rawJson is Map ? rawJson['body'] : '')?.toString() ?? '';
+              if (bodyHtml.isNotEmpty) {
+                for (final imgUri in _extractImageUrisFromHtml(host, bodyHtml)) {
+                  if (!_isOnline || _syncGeneration != myGen) break;
+                  final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
+                  final bin = File('${_postersDir!.path}/$k.bin');
+                  if (!bin.existsSync() || bin.lengthSync() <= 0) {
+                    await _syncSingleBinaryAsset(host, imgUri, forceRefresh: true);
+                  }
+                }
+              }
+            }
+          } catch (_) {}
         }));
       }
 
@@ -1691,14 +1664,12 @@ class OfflineCacheService {
     required int total,
     required bool syncing,
   }) async {
+    HttpClient? client;
     try {
       final int cacheBytes = syncing ? 0 : await getCacheSizeBytes();
       final double cacheMb = double.parse((cacheBytes / (1024 * 1024)).toStringAsFixed(1));
-      final client = _getSyncHttpClient();
-      final req = await client
-          .postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'))
-          .timeout(const Duration(milliseconds: 1200));
-      req.headers.set('Connection', 'keep-alive');
+      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+      final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
       req.headers.contentType = ContentType.json;
       if (devId.isNotEmpty) {
         req.headers.set('X-DP-Device-ID', devId);
@@ -1711,8 +1682,13 @@ class OfflineCacheService {
         if (!syncing) 'cache_mb': cacheMb,
       })));
       final resp = await req.close().timeout(const Duration(milliseconds: 1500));
-      await resp.drain().timeout(const Duration(milliseconds: 800));
-    } catch (_) {}
+      await resp.drain();
+      client.close();
+    } catch (_) {
+      try {
+        client?.close();
+      } catch (_) {}
+    }
   }
 
   Future<String?> _prefetchTextPath(
@@ -1721,7 +1697,6 @@ class OfflineCacheService {
     String devId, {
     int cacheDone = 0,
     int cacheTotal = 0,
-    int timeoutMs = 4500,
   }) async {
     try {
       final parsed = Uri.parse('http://$host:1000$pathWithQuery');
@@ -1733,7 +1708,7 @@ class OfflineCacheService {
       final fetchUri = parsed.replace(queryParameters: fetchQuery.isEmpty ? null : fetchQuery);
 
       final client = _getSyncHttpClient();
-      final req = await client.getUrl(fetchUri).timeout(Duration(milliseconds: timeoutMs));
+      final req = await client.getUrl(fetchUri);
       req.headers.set('Connection', 'keep-alive');
       req.headers.set('X-DP-Cache-Sync', '1');
       if (devId.isNotEmpty) {
@@ -1743,9 +1718,9 @@ class OfflineCacheService {
         req.headers.set('X-DP-Cache-Done', '$cacheDone');
         req.headers.set('X-DP-Cache-Total', '$cacheTotal');
       }
-      final resp = await req.close().timeout(Duration(milliseconds: timeoutMs));
+      final resp = await req.close().timeout(const Duration(seconds: 4));
       if (resp.statusCode == 200) {
-        final bytes = await _readAllBytes(resp).timeout(Duration(milliseconds: timeoutMs));
+        final bytes = await _readAllBytes(resp).timeout(const Duration(seconds: 4));
         final bodyStr = utf8.decode(bytes, allowMalformed: true);
         final ct = resp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
         await _savePageCache(cacheFile, ct, bodyStr);
@@ -1765,13 +1740,13 @@ class OfflineCacheService {
     String? ifNoneMatch,
     File? existingFile,
     Map<String, String>? existingMeta,
-    int timeoutMs = 3000,
+    int timeoutMs = 2500,
   }) async {
     try {
       final client = _getSyncHttpClient();
       final targetUri =
           Uri.parse('http://$host:1000${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}');
-      final req = await client.getUrl(targetUri).timeout(Duration(milliseconds: timeoutMs));
+      final req = await client.getUrl(targetUri);
       req.headers.set('Connection', 'keep-alive');
 
       if (ifModifiedSince != null && ifModifiedSince.isNotEmpty) {
@@ -1786,7 +1761,7 @@ class OfflineCacheService {
       if (resp.statusCode == HttpStatus.notModified &&
           existingFile != null &&
           await existingFile.exists()) {
-        await resp.drain().timeout(const Duration(milliseconds: 800));
+        await resp.drain();
 
         final incomingV = uri.queryParameters['v'] ?? '';
         if (incomingV.isNotEmpty && existingMeta != null && existingMeta['v'] != incomingV) {
@@ -1869,22 +1844,14 @@ class OfflineCacheService {
   // ==================== 🧹 FAST OFFLINE CACHE SIZE & INSTANT CLEAR ====================
 
   Future<int> getCacheSizeBytes() async {
-    int total = 0;
     try {
-      final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
-      if (!await root.exists()) return 0;
-      await for (final entity in root.list(recursive: true, followLinks: false)) {
-        if (entity is File) {
-          if (entity.path.contains('_trash_')) continue;
-          final lowerName = entity.path.split('/').last.toLowerCase();
-          if (lowerName == 'offline_cart.json') continue;
-          try {
-            total += await entity.length();
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-    return total;
+      final rootPath = (_cacheRoot ?? Directory('$_hiddenSystemDir/.cache')).path;
+      final total = await compute(_computeCacheSizeIsolate, rootPath);
+      _lastKnownCacheBytes = total;
+      return total;
+    } catch (_) {
+      return _lastKnownCacheBytes > 0 ? _lastKnownCacheBytes : 0;
+    }
   }
 
   Future<void> _deleteDirectoryFast(Directory dir) async {
@@ -1909,13 +1876,14 @@ class OfflineCacheService {
     }
   }
 
-  /// Clears offline cache instantaneously (~10ms) by aborting any running sync,
-  /// renaming posters/pages folders aside, recreating empty directories, and
-  /// IMMEDIATELY launching full-speed priority sync with zero delay.
+  /// Clears offline cache instantaneously (~10ms) by renaming posters/pages
+  /// folders aside, recreating empty directories immediately, and deleting the
+  /// renamed trash folders in background batches without blocking the UI.
   Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
     _syncGeneration++;
     _isSyncing = false;
     _resetSyncHttpClient();
+    _lastKnownCacheBytes = 0;
     _thumbMap.clear();
     _copiedPathPosterMap.clear();
     _manifestPosterEntries.clear();
@@ -1962,7 +1930,7 @@ class OfflineCacheService {
         }
       } catch (_) {}
 
-      // Start turbo re-sync IMMEDIATELY (0ms delay) before background trash cleanup
+      // Start re-sync IMMEDIATELY (0ms delay) right after cache clear
       if (resyncAfter) {
         if (_isOnline && _activeUpstreamHost != null) {
           unawaited(syncCatalogInBackground(_activeUpstreamHost!, forceRestart: true));
@@ -1980,7 +1948,6 @@ class OfflineCacheService {
         }());
       }
 
-      // Clean up renamed trash directories in background without starving initial sync I/O
       if (trashDirs.isNotEmpty) {
         unawaited(Future.delayed(const Duration(seconds: 2), () async {
           await Future.wait(trashDirs.map(_deleteDirectoryFast));
@@ -2352,4 +2319,24 @@ class _ManifestPosterEntry {
     required this.normFull,
     required this.normNoYear,
   });
+}
+
+
+int _computeCacheSizeIsolate(String rootPath) {
+  int total = 0;
+  try {
+    final root = Directory(rootPath);
+    if (!root.existsSync()) return 0;
+    for (final entity in root.listSync(recursive: true, followLinks: false)) {
+      if (entity is File) {
+        if (entity.path.contains('_trash_')) continue;
+        final lowerName = entity.path.split('/').last.toLowerCase();
+        if (lowerName == 'offline_cart.json') continue;
+        try {
+          total += entity.lengthSync();
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+  return total;
 }
