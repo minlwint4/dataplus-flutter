@@ -348,7 +348,9 @@ class OfflineCacheService {
   /// Yields background cache sync whenever the user is actively tapping/browsing
   /// in the WebView so movie selection and scrolling remain 100% smooth.
   Future<void> _yieldIfUserBrowsing() async {
+    if (syncUiNotifier.value.isBlockingOverlay) return;
     while (_isOnline &&
+        !syncUiNotifier.value.isBlockingOverlay &&
         DateTime.now().difference(_lastUserActivity) < const Duration(milliseconds: 1100)) {
       await Future.delayed(const Duration(milliseconds: 140));
     }
@@ -1884,8 +1886,31 @@ class OfflineCacheService {
         );
       }
 
-      // Check if Server has an up-to-date Single Pack (cache.dpk)
-      final packInfo = await _fetchPackInfo(host);
+      // Check if Server has an up-to-date Single Pack (cache.dpk); if Server is actively building it, wait briefly
+      var packInfo = await _fetchPackInfo(host);
+      if (packInfo != null &&
+          packInfo['exists'] != true &&
+          packInfo['building'] == true &&
+          _isOnline &&
+          _syncGeneration == myGen) {
+        for (int waitSec = 1; waitSec <= 20; waitSec++) {
+          if (!_isOnline || _syncGeneration != myGen) break;
+          if (syncUiNotifier.value.isBlockingOverlay) {
+            syncUiNotifier.value = CacheSyncUiState(
+              isBlockingOverlay: true,
+              isActive: true,
+              progress: 0.03,
+              stageTitle: 'Server မှ Cache Pack ပြင်ဆင်နေပါသည်...',
+              detailText: 'ခဏစောင့်ပါ (${waitSec}s)...',
+            );
+          }
+          await Future.delayed(const Duration(seconds: 1));
+          packInfo = await _fetchPackInfo(host);
+          if (packInfo == null || packInfo['exists'] == true || packInfo['building'] != true) {
+            break;
+          }
+        }
+      }
       final bool packExists = packInfo != null && packInfo['exists'] == true;
       final int packSizeBytes = (packInfo != null && packInfo['size_bytes'] is num)
           ? (packInfo['size_bytes'] as num).toInt()
@@ -2031,8 +2056,9 @@ class OfflineCacheService {
         final modTime = item['modified_time'].toString();
 
         final cleanRel = rel.replaceAll('\\', '/');
-        final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
-        final routeNorm = _normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel'));
+        final routeNorm = _normalizeRouteKey(
+          Uri(scheme: 'http', host: host, port: 1000, path: '/folder/$cleanRel'),
+        );
         final pageKey = _hashKey(routeNorm);
         final pageExistsOnDisk = File('${_pagesDir!.path}/$pageKey.json').existsSync();
         final inPack = _dpkPageIndex.containsKey(routeNorm);
@@ -2096,7 +2122,9 @@ class OfflineCacheService {
             syncing: true,
           ));
         }
-        await Future.delayed(const Duration(milliseconds: 25));
+        if (!syncUiNotifier.value.isBlockingOverlay) {
+          await Future.delayed(const Duration(milliseconds: 25));
+        }
       }
 
       // 1B. Detail Pages Pass: ဇာတ်ကားတစ်ခုချင်းစီ၏ Detail HTML နှင့် အတွင်းပုံများကို User Browsing ကို မထိခိုက်စေဘဲ ဆွဲသိမ်းမည်
@@ -2168,7 +2196,9 @@ class OfflineCacheService {
             await manifestFile.writeAsString(jsonEncode(manifest));
           } catch (_) {}
         }
-        await Future.delayed(const Duration(milliseconds: 30));
+        if (!syncUiNotifier.value.isBlockingOverlay) {
+          await Future.delayed(const Duration(milliseconds: 30));
+        }
       }
 
       if (_syncGeneration == myGen) {
