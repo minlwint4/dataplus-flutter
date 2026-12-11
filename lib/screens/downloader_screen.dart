@@ -941,13 +941,27 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     );
   }
 
-  Future<void> _showStorageSettingDialog() async {
-    int cacheBytes = await OfflineCacheService.instance.getCacheSizeBytes();
-    if (!mounted) return;
+  void _showStorageSettingDialog() {
+    int cacheBytes = OfflineCacheService.instance.cachedSizeBytes;
+    bool isLoadingCacheSize = cacheBytes < 0;
+    bool sizeFetchStarted = false;
+    bool dialogOpen = true;
+
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (context, setModalState) {
+          if (!sizeFetchStarted) {
+            sizeFetchStarted = true;
+            OfflineCacheService.instance.getCacheSizeBytes().then((bytes) {
+              if (dialogOpen && ctx.mounted) {
+                setModalState(() {
+                  cacheBytes = bytes;
+                  isLoadingCacheSize = false;
+                });
+              }
+            });
+          }
           return AlertDialog(
             backgroundColor: const Color(0xFF1E232B),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
@@ -971,7 +985,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         children: [
                           const Text("Offline Cache", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
                           Text(
-                            _formatBytes(cacheBytes),
+                            isLoadingCacheSize ? "စစ်နေသည်..." : _formatBytes(cacheBytes),
                             style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.w600),
                           ),
                         ],
@@ -983,7 +997,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                           minimumSize: Size.zero,
                         ),
                         onPressed: () async {
-                          setModalState(() => cacheBytes = 0);
+                          setModalState(() {
+                            cacheBytes = 0;
+                            isLoadingCacheSize = false;
+                          });
                           await OfflineCacheService.instance.clearOfflineCache(resyncAfter: true);
                           if (mounted) {
                             ScaffoldMessenger.of(this.context).showSnackBar(
@@ -1168,7 +1185,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           );
         },
       ),
-    );
+    ).then((_) => dialogOpen = false);
   }
 
   Future<void> _confirmDelete({
