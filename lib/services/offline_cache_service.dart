@@ -1536,47 +1536,56 @@ class OfflineCacheService {
     final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
     final host = _isOnline ? _activeUpstreamHost : null;
     final cookieHeader = request.headers.value('cookie');
+    final bool isCatalogPage = uri.path == '/' || uri.path.startsWith('/folder/');
 
-    if (cacheFile.existsSync()) {
-      try {
-        final raw = jsonDecode(await cacheFile.readAsString());
-        final String contentType = raw['content_type'] ?? 'text/html; charset=utf-8';
-        String bodyStr = raw['body'] ?? '';
-        if (host == null && contentType.contains('text/html')) {
-          bodyStr = _injectOfflineBanner(bodyStr);
+    Future<bool> serveFromLocalCache({required bool injectOfflinePill}) async {
+      if (cacheFile.existsSync()) {
+        try {
+          final raw = jsonDecode(await cacheFile.readAsString());
+          final String contentType = raw['content_type'] ?? 'text/html; charset=utf-8';
+          String bodyStr = raw['body'] ?? '';
+          if (injectOfflinePill && contentType.contains('text/html')) {
+            bodyStr = _injectOfflineBanner(bodyStr);
+          }
+          request.response.statusCode = 200;
+          request.response.headers.set('Content-Type', contentType);
+          request.response.write(bodyStr);
+          await request.response.close();
+          return true;
+        } catch (_) {}
+      }
+
+      final dpkPage = _dpkPageIndex[normRoute];
+      if (dpkPage != null) {
+        final pageBytes = await _readDpkSlice(dpkPage);
+        if (pageBytes != null && pageBytes.isNotEmpty) {
+          final String contentType =
+              dpkPage.mime.isNotEmpty ? dpkPage.mime : 'text/html; charset=utf-8';
+          String bodyStr = utf8.decode(pageBytes, allowMalformed: true);
+          if (injectOfflinePill && contentType.contains('text/html')) {
+            bodyStr = _injectOfflineBanner(bodyStr);
+          }
+          request.response.statusCode = 200;
+          request.response.headers.set('Content-Type', contentType);
+          request.response.write(bodyStr);
+          await request.response.close();
+          return true;
         }
-        request.response.statusCode = 200;
-        request.response.headers.set('Content-Type', contentType);
-        request.response.write(bodyStr);
-        await request.response.close();
-        if (host != null && !uri.path.startsWith('/api/user/')) {
-          unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
-        }
-        return;
-      } catch (_) {}
+      }
+      return false;
     }
 
-    final dpkPage = _dpkPageIndex[normRoute];
-    if (dpkPage != null) {
-      final pageBytes = await _readDpkSlice(dpkPage);
-      if (pageBytes != null && pageBytes.isNotEmpty) {
-        final String contentType =
-            dpkPage.mime.isNotEmpty ? dpkPage.mime : 'text/html; charset=utf-8';
-        String bodyStr = utf8.decode(pageBytes, allowMalformed: true);
-        if (host == null && contentType.contains('text/html')) {
-          bodyStr = _injectOfflineBanner(bodyStr);
-        }
-        request.response.statusCode = 200;
-        request.response.headers.set('Content-Type', contentType);
-        request.response.write(bodyStr);
-        await request.response.close();
-        if (host != null && !uri.path.startsWith('/api/user/')) {
+    // Fast 0ms path for catalog & detail pages (/, /folder/*): serve from RAM/DPK/disk immediately, refresh in background
+    if (isCatalogPage) {
+      if (await serveFromLocalCache(injectOfflinePill: host == null)) {
+        if (host != null) {
           unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
         }
         return;
       }
     }
 
+    // Live server path for dynamic routes (/cart, /profile, /api/*) or uncached pages
     if (host != null) {
       HttpClient? client;
       try {
@@ -1613,40 +1622,9 @@ class OfflineCacheService {
       }
     }
 
-    if (await cacheFile.exists()) {
-      try {
-        final raw = jsonDecode(await cacheFile.readAsString());
-        final String contentType = raw['content_type'] ?? 'text/html; charset=utf-8';
-        String bodyStr = raw['body'] ?? '';
-
-        if (contentType.contains('text/html')) {
-          bodyStr = _injectOfflineBanner(bodyStr);
-        }
-
-        request.response.statusCode = 200;
-        request.response.headers.set('Content-Type', contentType);
-        request.response.write(bodyStr);
-        await request.response.close();
-        return;
-      } catch (_) {}
-    }
-
-    final dpkPage = _dpkPageIndex[_normalizeRouteKey(uri)];
-    if (dpkPage != null) {
-      final pageBytes = await _readDpkSlice(dpkPage);
-      if (pageBytes != null && pageBytes.isNotEmpty) {
-        final String contentType =
-            dpkPage.mime.isNotEmpty ? dpkPage.mime : 'text/html; charset=utf-8';
-        String bodyStr = utf8.decode(pageBytes, allowMalformed: true);
-        if (contentType.contains('text/html')) {
-          bodyStr = _injectOfflineBanner(bodyStr);
-        }
-        request.response.statusCode = 200;
-        request.response.headers.set('Content-Type', contentType);
-        request.response.write(bodyStr);
-        await request.response.close();
-        return;
-      }
+    // Offline / fallback cache lookup
+    if (await serveFromLocalCache(injectOfflinePill: true)) {
+      return;
     }
 
     if (uri.path.startsWith('/api/')) {
@@ -2578,6 +2556,8 @@ class OfflineCacheService {
     _dpkPageIndex.clear();
     _dpkPosterVersions.clear();
     _dpkExtractingKeys.clear();
+    _dpkRamSliceCache.clear();
+    _dpkRamSliceBytesUsed = 0;
     _lastKnownCacheBytes = 0;
     _thumbMap.clear();
     _copiedPathPosterMap.clear();
