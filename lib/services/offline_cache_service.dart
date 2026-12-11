@@ -2063,15 +2063,26 @@ class OfflineCacheService {
         final pageExistsOnDisk = File('${_pagesDir!.path}/$pageKey.json').existsSync();
         final inPack = _dpkPageIndex.containsKey(routeNorm);
 
+        String normTs(String raw) {
+          final s = raw.trim();
+          if (s.isEmpty) return '';
+          final asInt = int.tryParse(s);
+          if (asInt != null) return asInt.toString();
+          final asNum = double.tryParse(s);
+          if (asNum != null && asNum.isFinite) return asNum.round().toString();
+          return s;
+        }
+
+        final cleanModTime = normTs(modTime);
         final prev = manifest[rel];
-        final prevMod = prev != null ? prev['modified_time'].toString() : '';
+        final prevMod = prev != null ? normTs(prev['modified_time'].toString()) : '';
         final posterNorm = _normalizeCanonicalBinaryKey(
           Uri(path: '/api/poster', queryParameters: {'path': item['poster'].toString()}),
         );
-        final packMod = _dpkPosterVersions[posterNorm] ?? '';
+        final packMod = normTs(_dpkPosterVersions[posterNorm] ?? '');
 
-        final bool matchedManifest = prev != null && prevMod == modTime && pageExistsOnDisk;
-        final bool matchedPack = inPack && (packMod.isEmpty || packMod == modTime);
+        final bool matchedManifest = prev != null && prevMod == cleanModTime && pageExistsOnDisk;
+        final bool matchedPack = inPack && (packMod.isEmpty || packMod == cleanModTime);
         final isChanged = !(matchedManifest || matchedPack);
         if (isChanged) {
           itemsToSync.add(item);
