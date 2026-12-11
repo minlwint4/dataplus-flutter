@@ -45,13 +45,20 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     super.initState();
     _initController();
     OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
+    OfflineCacheService.instance.catalogSyncCompletedVersion.addListener(_onCatalogPackCompleted);
     _loadPortal();
   }
 
   @override
   void dispose() {
+    OfflineCacheService.instance.catalogSyncCompletedVersion.removeListener(_onCatalogPackCompleted);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
     super.dispose();
+  }
+
+  void _onCatalogPackCompleted() {
+    if (!mounted) return;
+    _controller.loadRequest(Uri.parse('${OfflineCacheService.instance.localBaseUrl}/'));
   }
 
   String _getRealServerUrl() {
