@@ -24,6 +24,9 @@ class OfflineCacheService {
 
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<int> posterIndexVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> catalogSyncCompletedVersion = ValueNotifier<int>(0);
+  final ValueNotifier<CacheSyncUiState> syncUiNotifier =
+      ValueNotifier<CacheSyncUiState>(const CacheSyncUiState.idle());
 
   HttpServer? _server;
   bool _posterIndexLoaded = false;
@@ -35,6 +38,14 @@ class OfflineCacheService {
   Directory? _cacheRoot;
   Directory? _pagesDir;
   Directory? _postersDir;
+
+  // 📦 DPK1 Single-Pack Index & RandomAccessFile reader
+  RandomAccessFile? _dpkRaf;
+  Future<void> _dpkReadQueue = Future<void>.value();
+  final Map<String, _DpkEntry> _dpkBinaryIndex = {};
+  final Map<String, _DpkEntry> _dpkPageIndex = {};
+  final Map<String, String> _dpkPosterVersions = {};
+  final Set<String> _dpkExtractingKeys = {};
 
   String? _activeUpstreamHost;
   bool _isOnline = false;
@@ -51,6 +62,256 @@ class OfflineCacheService {
   bool _isCheckingConnectivity = false;
 
   int get cachedSizeBytes => _lastKnownCacheBytes;
+
+  void dismissBlockingOverlay() {
+    final cur = syncUiNotifier.value;
+    if (cur.isBlockingOverlay) {
+      syncUiNotifier.value = cur.copyWith(isBlockingOverlay: false);
+    }
+  }
+
+  File get _dpkFile => File('${(_cacheRoot ?? Directory('$_hiddenSystemDir/.cache')).path}/cache.dpk');
+
+  Future<void> _closeDpkReader() async {
+    try {
+      await _dpkReadQueue;
+    } catch (_) {}
+    try {
+      await _dpkRaf?.close();
+    } catch (_) {}
+    _dpkRaf = null;
+  }
+
+  Future<Uint8List?> _readDpkSlice(_DpkEntry entry) {
+    final completer = Completer<Uint8List?>();
+    _dpkReadQueue = _dpkReadQueue.then((_) async {
+      try {
+        if (_dpkRaf == null) {
+          final f = _dpkFile;
+          if (!await f.exists()) {
+            completer.complete(null);
+            return;
+          }
+          _dpkRaf = await f.open(mode: FileMode.read);
+        }
+        await _dpkRaf!.setPosition(entry.offset);
+        final bytes = await _dpkRaf!.read(entry.length);
+        if (bytes.length == entry.length) {
+          completer.complete(bytes);
+        } else {
+          completer.complete(null);
+        }
+      } catch (_) {
+        try {
+          await _dpkRaf?.close();
+        } catch (_) {}
+        _dpkRaf = null;
+        completer.complete(null);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<bool> _loadDpkIndex() async {
+    await _closeDpkReader();
+    _dpkBinaryIndex.clear();
+    _dpkPageIndex.clear();
+    _dpkPosterVersions.clear();
+
+    try {
+      final f = _dpkFile;
+      if (!await f.exists()) return false;
+      final fileLen = await f.length();
+      if (fileLen < 16) return false;
+
+      final raf = await f.open(mode: FileMode.read);
+      final hdr = await raf.read(16);
+      if (hdr.length < 16 ||
+          hdr[0] != 0x44 || // D
+          hdr[1] != 0x50 || // P
+          hdr[2] != 0x4B || // K
+          hdr[3] != 0x31) {
+        // 1
+        await raf.close();
+        return false;
+      }
+
+      final hdrBd = ByteData.sublistView(hdr);
+      final int entryCount = hdrBd.getUint32(4, Endian.little);
+      if (entryCount == 0 || entryCount > 200000) {
+        await raf.close();
+        return false;
+      }
+
+      final int maxIndexRead = (fileLen - 16) < (16 * 1024 * 1024)
+          ? (fileLen - 16)
+          : (16 * 1024 * 1024);
+      final idxBytes = await raf.read(maxIndexRead);
+      final idxBd = ByteData.sublistView(idxBytes);
+
+      int pos = 0;
+      _DpkEntry? manifestEntry;
+
+      for (int i = 0; i < entryCount; i++) {
+        if (pos + 3 > idxBytes.length) break;
+        final int kind = idxBytes[pos];
+        final int keyLen = idxBd.getUint16(pos + 1, Endian.little);
+        pos += 3;
+        if (pos + keyLen + 2 > idxBytes.length) break;
+        final String key = utf8.decode(idxBytes.sublist(pos, pos + keyLen), allowMalformed: true);
+        pos += keyLen;
+
+        final int mimeLen = idxBd.getUint16(pos, Endian.little);
+        pos += 2;
+        if (pos + mimeLen + 12 > idxBytes.length) break;
+        final String mime = utf8.decode(idxBytes.sublist(pos, pos + mimeLen), allowMalformed: true);
+        pos += mimeLen;
+
+        final int dataOffset = idxBd.getUint64(pos, Endian.little);
+        final int dataLength = idxBd.getUint32(pos + 8, Endian.little);
+        pos += 12;
+
+        if (dataOffset + dataLength > fileLen) continue;
+
+        final entry = _DpkEntry(
+          kind: kind,
+          key: key,
+          mime: mime,
+          offset: dataOffset,
+          length: dataLength,
+        );
+
+        if (kind == 1) {
+          _dpkBinaryIndex[key] = entry;
+        } else if (kind == 2) {
+          _dpkPageIndex[key] = entry;
+        } else if (kind == 3 && key == '__manifest__') {
+          manifestEntry = entry;
+        }
+      }
+
+      _dpkRaf = raf;
+
+      if (manifestEntry != null) {
+        final mBytes = await _readDpkSlice(manifestEntry);
+        if (mBytes != null && mBytes.isNotEmpty) {
+          try {
+            final parsed = jsonDecode(utf8.decode(mBytes, allowMalformed: true));
+            if (parsed is Map) {
+              final foldersRaw = parsed['folders'];
+              if (foldersRaw is Map) {
+                foldersRaw.forEach((relKey, val) {
+                  if (val is Map) {
+                    final posterPath = (val['poster'] ?? '$relKey/folder.jpg').toString();
+                    final posterV = (val['poster_v'] ?? val['modified_time'] ?? '').toString();
+                    final cKey = _normalizeCanonicalBinaryKey(
+                      Uri(path: '/api/poster', queryParameters: {'path': posterPath}),
+                    );
+                    if (posterV.isNotEmpty) {
+                      _dpkPosterVersions[cKey] = posterV;
+                    }
+                  }
+                });
+              }
+              final thumbsRaw = parsed['thumb_map'];
+              if (thumbsRaw is Map) {
+                thumbsRaw.forEach((k, v) {
+                  final ks = k.toString().trim().toLowerCase();
+                  final vs = v.toString().trim();
+                  if (ks.isNotEmpty && vs.isNotEmpty) {
+                    _thumbMap[ks] = vs;
+                  }
+                });
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      return _dpkBinaryIndex.isNotEmpty || _dpkPageIndex.isNotEmpty;
+    } catch (e) {
+      debugPrint('[OfflineCache] _loadDpkIndex error: $e');
+      return false;
+    }
+  }
+
+  _DpkEntry? _findDpkBinaryEntry(Uri uri, {String? referer}) {
+    if (_dpkBinaryIndex.isEmpty) return null;
+
+    final canonKey = _normalizeCanonicalBinaryKey(uri);
+    final direct = _dpkBinaryIndex[canonKey];
+    if (direct != null) return direct;
+
+    final exactKey = _normalizeBinaryKey(uri);
+    if (exactKey != canonKey && _dpkBinaryIndex.containsKey(exactKey)) {
+      return _dpkBinaryIndex[exactKey];
+    }
+
+    final rawP = uri.queryParameters['path'] ?? '';
+    if (rawP.isNotEmpty) {
+      final canonP = _normalizeMediaRelPath(rawP);
+      if (canonP.isNotEmpty) {
+        final lowerEp = uri.path.toLowerCase();
+        if (lowerEp.startsWith('/api/thumbnail')) {
+          final hit = _dpkBinaryIndex['/api/poster?path=$canonP'];
+          if (hit != null) return hit;
+        } else if (lowerEp.startsWith('/api/poster')) {
+          final hit = _dpkBinaryIndex['/api/thumbnail?path=$canonP'];
+          if (hit != null) return hit;
+        }
+
+        String dir = canonP;
+        if (!dir.endsWith('/folder.jpg')) {
+          final lastSlash = dir.lastIndexOf('/');
+          if (lastSlash > 0) {
+            dir = dir.substring(0, lastSlash);
+            if (dir.contains('/')) {
+              final hit = _dpkBinaryIndex['/api/poster?path=$dir/folder.jpg'];
+              if (hit != null) return hit;
+            }
+          }
+        } else {
+          dir = dir.substring(0, dir.length - '/folder.jpg'.length);
+        }
+
+        while (dir.contains('/')) {
+          final idx = dir.lastIndexOf('/');
+          if (idx <= 0) break;
+          dir = dir.substring(0, idx);
+          if (!dir.contains('/')) break;
+          final hit = _dpkBinaryIndex['/api/poster?path=$dir/folder.jpg'];
+          if (hit != null) return hit;
+        }
+      }
+    }
+
+    if (referer != null && referer.isNotEmpty) {
+      final refUri = Uri.tryParse(referer);
+      if (refUri != null) {
+        String refPath = refUri.path;
+        try {
+          refPath = Uri.decodeComponent(refPath);
+        } catch (_) {}
+        refPath = refPath.replaceAll('\\', '/').trim();
+        if (refPath.toLowerCase().startsWith('/folder/')) {
+          String relDir = refPath.substring('/folder/'.length);
+          while (relDir.startsWith('/')) {
+            relDir = relDir.substring(1);
+          }
+          while (relDir.endsWith('/')) {
+            relDir = relDir.substring(0, relDir.length - 1);
+          }
+          final canonDir = _normalizeMediaRelPath(relDir);
+          if (canonDir.contains('/')) {
+            final hit = _dpkBinaryIndex['/api/poster?path=$canonDir/folder.jpg'];
+            if (hit != null) return hit;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
 
   HttpClient _getSyncHttpClient() {
     if (_sharedSyncClient == null) {
@@ -87,6 +348,7 @@ class OfflineCacheService {
     if (_server != null) return;
 
     await _initDirectories();
+    await _loadDpkIndex();
     await buildPosterIndex();
     await _startLocalProxyServer();
     _listenNativeWifiChanges();
@@ -1084,6 +1346,9 @@ class OfflineCacheService {
         ? Map<String, String>.from(localHit['meta'] as Map)
         : {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
 
+    final _DpkEntry? dpkEntry = _findDpkBinaryEntry(uri, referer: referer);
+    final String packedV = (_dpkPosterVersions[canonNorm] ?? '').trim();
+
     final bool hasPrimaryCache = await cachedFile.exists() && await cachedFile.length() > 0;
     Map<String, String> meta = {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
     if (await metaFile.exists()) {
@@ -1096,7 +1361,7 @@ class OfflineCacheService {
 
     final host = _isOnline ? _activeUpstreamHost : null;
 
-    // 1. Offline ဖြစ်နေပါက Disk Cache ထဲမှ ချက်ချင်း ထုတ်ပေးမည် (Absolute/Relative/Folder Fallback အားလုံး ပါဝင်သည်)
+    // 1. Offline ဖြစ်နေပါက Disk Cache သို့မဟုတ် cache.dpk Pack ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
     if (host == null) {
       if (localFile != null) {
         request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
@@ -1104,13 +1369,35 @@ class OfflineCacheService {
         await localFile.openRead().pipe(request.response);
         return;
       }
+      if (dpkEntry != null) {
+        final packBytes = await _readDpkSlice(dpkEntry);
+        if (packBytes != null && packBytes.isNotEmpty) {
+          request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
+          request.response.headers.set('Cache-Control', 'public, max-age=604800');
+          request.response.add(packBytes);
+          await request.response.close();
+          return;
+        }
+      }
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
       return;
     }
 
-    // 2. Online ဖြစ်နေပါက folder.jpg အသစ်ပြောင်း/မပြောင်း စစ်ဆေးပြီး Update လုပ်ပေးမည်
+    // 2. Online ဖြစ်နေသော်လည်း cache.dpk ထဲတွင် ဗားရှင်းတူ ပိုစတာရှိပြီးသားဆိုပါက Pack ထဲမှ ချက်ချင်းထုတ်ပေးမည်
     final incomingV = (uri.queryParameters['v'] ?? '').trim();
+    if (!hasPrimaryCache && dpkEntry != null && (incomingV.isEmpty || incomingV == packedV)) {
+      final packBytes = await _readDpkSlice(dpkEntry);
+      if (packBytes != null && packBytes.isNotEmpty) {
+        request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
+        request.response.headers.set('Cache-Control', 'public, max-age=3600');
+        request.response.add(packBytes);
+        await request.response.close();
+        return;
+      }
+    }
+
+    // 3. Delta Update / folder.jpg အသစ်ပြောင်းထားပါက Server ထံမှ ယူ၍ Disk Cache တွင် သိမ်းမည်
     final storedV = (meta['v'] ?? '').trim();
     final bool versionChanged = incomingV.isNotEmpty && incomingV != storedV;
 
@@ -1123,7 +1410,7 @@ class OfflineCacheService {
       ifNoneMatch: (hasPrimaryCache && !versionChanged) ? meta['etag'] : null,
       existingFile: hasPrimaryCache ? cachedFile : null,
       existingMeta: meta,
-      timeoutMs: (hasPrimaryCache || localFile != null) ? 1800 : 5000,
+      timeoutMs: (hasPrimaryCache || localFile != null || dpkEntry != null) ? 1800 : 5000,
     );
 
     if (bytes != null && bytes.isNotEmpty) {
@@ -1145,6 +1432,16 @@ class OfflineCacheService {
       request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
       await localFile.openRead().pipe(request.response);
       return;
+    }
+
+    if (dpkEntry != null) {
+      final packBytes = await _readDpkSlice(dpkEntry);
+      if (packBytes != null && packBytes.isNotEmpty) {
+        request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
+        request.response.add(packBytes);
+        await request.response.close();
+        return;
+      }
     }
 
     request.response.statusCode = HttpStatus.notFound;
@@ -1210,6 +1507,24 @@ class OfflineCacheService {
         await request.response.close();
         return;
       } catch (_) {}
+    }
+
+    final dpkPage = _dpkPageIndex[_normalizeRouteKey(uri)];
+    if (dpkPage != null) {
+      final pageBytes = await _readDpkSlice(dpkPage);
+      if (pageBytes != null && pageBytes.isNotEmpty) {
+        final String contentType =
+            dpkPage.mime.isNotEmpty ? dpkPage.mime : 'text/html; charset=utf-8';
+        String bodyStr = utf8.decode(pageBytes, allowMalformed: true);
+        if (contentType.contains('text/html')) {
+          bodyStr = _injectOfflineBanner(bodyStr);
+        }
+        request.response.statusCode = 200;
+        request.response.headers.set('Content-Type', contentType);
+        request.response.write(bodyStr);
+        await request.response.close();
+        return;
+      }
     }
 
     if (uri.path.startsWith('/api/')) {
@@ -1341,7 +1656,155 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
-  // ==================== BACKGROUND FULL-CATALOG SYNC ENGINE ====================
+  Future<Map<String, dynamic>?> _fetchPackInfo(String host) async {
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1400);
+      final req = await client.getUrl(Uri.parse('http://$host:1000/api/cache/pack/info'));
+      final resp = await req.close().timeout(const Duration(milliseconds: 1800));
+      if (resp.statusCode == 200) {
+        final body = await resp.transform(utf8.decoder).join();
+        client.close();
+        final decoded = jsonDecode(body);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      }
+      client.close();
+    } catch (_) {
+      try {
+        client?.close();
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<bool> _downloadAndInstallCachePack(
+    String host,
+    String devId, {
+    required int expectedBytes,
+    required int myGen,
+    required bool showBlockingOverlay,
+  }) async {
+    HttpClient? client;
+    IOSink? sink;
+    final tmpFile = File('${_dpkFile.path}.download');
+    try {
+      if (await tmpFile.exists()) {
+        await tmpFile.delete();
+      }
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      final req = await client.getUrl(Uri.parse('http://$host:1000/api/cache/pack'));
+      req.headers.set('X-DP-Cache-Sync', '1');
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) {
+        await resp.drain();
+        client.close();
+        return false;
+      }
+
+      final int totalBytes = resp.contentLength > 0 ? resp.contentLength : expectedBytes;
+      sink = tmpFile.openWrite();
+      int received = 0;
+      DateTime lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
+      DateTime lastSpeedTick = DateTime.now();
+      int bytesSinceSpeedTick = 0;
+      double smoothedMbps = 0.0;
+
+      await for (final chunk in resp) {
+        if (!_isOnline || _syncGeneration != myGen) {
+          await sink.close();
+          client.close();
+          try {
+            if (await tmpFile.exists()) await tmpFile.delete();
+          } catch (_) {}
+          return false;
+        }
+        sink.add(chunk);
+        received += chunk.length;
+        bytesSinceSpeedTick += chunk.length;
+
+        final now = DateTime.now();
+        final dtSec = now.difference(lastSpeedTick).inMilliseconds / 1000.0;
+        if (dtSec >= 0.35) {
+          final instMbps = (bytesSinceSpeedTick / (1024 * 1024)) / dtSec;
+          smoothedMbps = smoothedMbps <= 0 ? instMbps : (smoothedMbps * 0.4 + instMbps * 0.6);
+          bytesSinceSpeedTick = 0;
+          lastSpeedTick = now;
+        }
+
+        if (now.difference(lastUiTick) >= const Duration(milliseconds: 120)) {
+          lastUiTick = now;
+          final double rawRatio = totalBytes > 0 ? (received / totalBytes).clamp(0.0, 1.0) : 0.5;
+          final double overallPct = (rawRatio * 0.85).clamp(0.02, 0.85);
+          final double rxMb = received / (1024 * 1024);
+          final double totMb = totalBytes > 0 ? totalBytes / (1024 * 1024) : rxMb;
+          final String speedPart = smoothedMbps >= 0.1 ? ' • ${smoothedMbps.toStringAsFixed(1)} MB/s' : '';
+
+          syncUiNotifier.value = CacheSyncUiState(
+            isBlockingOverlay: showBlockingOverlay,
+            isActive: true,
+            progress: overallPct,
+            stageTitle: 'Offline Cache Pack ဒေါင်းလုဒ်ဆွဲနေသည်...',
+            detailText: '${rxMb.toStringAsFixed(1)} MB / ${totMb.toStringAsFixed(1)} MB$speedPart',
+          );
+
+          final int fakeDone = (rawRatio * 85).round();
+          unawaited(_reportCacheProgress(host, devId, done: fakeDone, total: 100, syncing: true));
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      client.close();
+      client = null;
+
+      if (received < 1024 || (resp.contentLength > 0 && received != resp.contentLength)) {
+        try {
+          if (await tmpFile.exists()) await tmpFile.delete();
+        } catch (_) {}
+        return false;
+      }
+
+      if (showBlockingOverlay || syncUiNotifier.value.isBlockingOverlay) {
+        syncUiNotifier.value = CacheSyncUiState(
+          isBlockingOverlay: syncUiNotifier.value.isBlockingOverlay,
+          isActive: true,
+          progress: 0.90,
+          stageTitle: 'Offline Index ပြင်ဆင်နေသည်...',
+          detailText: 'ခဏစောင့်ပါ...',
+        );
+      }
+
+      await _closeDpkReader();
+      if (await _dpkFile.exists()) {
+        try {
+          await _dpkFile.delete();
+        } catch (_) {}
+      }
+      await tmpFile.rename(_dpkFile.path);
+
+      final loaded = await _loadDpkIndex();
+      return loaded;
+    } catch (_) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        client?.close();
+      } catch (_) {}
+      try {
+        if (await tmpFile.exists()) await tmpFile.delete();
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  // ==================== HYBRID (SINGLE PACK + DELTA) CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host, {bool forceRestart = false}) async {
     if (_isSyncing && !forceRestart) return;
     if (forceRestart && _isSyncing) {
@@ -1354,12 +1817,67 @@ class OfflineCacheService {
     _syncTotalCount = 0;
     bool reportedCacheSync = false;
     String activeDevId = '';
+    bool usedBlockingOverlay = false;
 
     try {
       final prefs = await SharedPreferences.getInstance();
       final devId = prefs.getString('device_id') ?? '';
       activeDevId = devId;
       final userName = await _getSavedUserName();
+
+
+
+      final int existingCatalogCount = manifest.length + _dpkPageIndex.length;
+      final bool isFreshOrCleared = existingCatalogCount < 20 && !await _dpkFile.exists();
+
+      if (isFreshOrCleared) {
+        usedBlockingOverlay = true;
+        syncUiNotifier.value = const CacheSyncUiState(
+          isBlockingOverlay: true,
+          isActive: true,
+          progress: 0.02,
+          stageTitle: 'Server နှင့် ချိတ်ဆက်စစ်ဆေးနေသည်...',
+          detailText: 'Offline Cache ပြင်ဆင်နေပါသည်',
+        );
+      }
+
+      // Check if Server has an up-to-date Single Pack (cache.dpk)
+      final packInfo = await _fetchPackInfo(host);
+      final bool packExists = packInfo != null && packInfo['exists'] == true;
+      final int packSizeBytes = (packInfo != null && packInfo['size_bytes'] is num)
+          ? (packInfo['size_bytes'] as num).toInt()
+          : 0;
+      final int packItemCount = (packInfo != null && packInfo['item_count'] is num)
+          ? (packInfo['item_count'] as num).toInt()
+          : 0;
+
+      // Use Single Pack when:
+      // 1. Fresh phone or right after "Cache ရှင်းမည်" (isFreshOrCleared), OR
+      // 2. Phone is behind by >= 150 items
+      final bool needsSinglePack = packExists &&
+          packSizeBytes > 10240 &&
+          (isFreshOrCleared ||
+              (packItemCount > 0 && (packItemCount - existingCatalogCount) >= 150));
+
+      if (needsSinglePack && _isOnline && _syncGeneration == myGen) {
+        reportedCacheSync = true;
+        final packOk = await _downloadAndInstallCachePack(
+          host,
+          devId,
+          expectedBytes: packSizeBytes,
+          myGen: myGen,
+          showBlockingOverlay: usedBlockingOverlay,
+        );
+        if (packOk && syncUiNotifier.value.isBlockingOverlay) {
+          syncUiNotifier.value = CacheSyncUiState(
+            isBlockingOverlay: true,
+            isActive: true,
+            progress: 0.94,
+            stageTitle: 'နောက်ဆုံးတိုး ဇာတ်ကားများ စစ်ဆေးနေသည်...',
+            detailText: 'ခဏစောင့်ပါ...',
+          );
+        }
+      }
 
       final corePaths = [
         '/',
@@ -1470,13 +1988,21 @@ class OfflineCacheService {
 
         final cleanRel = rel.replaceAll('\\', '/');
         final encodedRel = cleanRel.split('/').map(Uri.encodeComponent).join('/');
-        final pageKey =
-            _hashKey(_normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel')));
-        final pageExists = await File('${_pagesDir!.path}/$pageKey.json').exists();
+        final routeNorm = _normalizeRouteKey(Uri.parse('http://$host:1000/folder/$encodedRel'));
+        final pageKey = _hashKey(routeNorm);
+        final pageExistsOnDisk = File('${_pagesDir!.path}/$pageKey.json').existsSync();
+        final inPack = _dpkPageIndex.containsKey(routeNorm);
 
         final prev = manifest[rel];
-        final isChanged =
-            prev == null || prev['modified_time'].toString() != modTime || !pageExists;
+        final prevMod = prev != null ? prev['modified_time'].toString() : '';
+        final posterNorm = _normalizeCanonicalBinaryKey(
+          Uri(path: '/api/poster', queryParameters: {'path': item['poster'].toString()}),
+        );
+        final packMod = _dpkPosterVersions[posterNorm] ?? '';
+
+        final bool matchedManifest = prev != null && prevMod == modTime && pageExistsOnDisk;
+        final bool matchedPack = inPack && (packMod.isEmpty || packMod == modTime);
+        final isChanged = !(matchedManifest || matchedPack);
         if (isChanged) {
           itemsToSync.add(item);
         } else {
@@ -1572,6 +2098,18 @@ class OfflineCacheService {
         }));
 
         if (_syncTotalCount > 0 && _isOnline) {
+          if (syncUiNotifier.value.isBlockingOverlay) {
+            final ratio = (_syncDoneCount / _syncTotalCount).clamp(0.0, 1.0);
+            syncUiNotifier.value = CacheSyncUiState(
+              isBlockingOverlay: true,
+              isActive: true,
+              progress: usedBlockingOverlay && _dpkPageIndex.isNotEmpty
+                  ? (0.94 + ratio * 0.06)
+                  : ratio,
+              stageTitle: 'Offline Cache ဆွဲသိမ်းနေသည်...',
+              detailText: '$_syncDoneCount / $_syncTotalCount',
+            );
+          }
           unawaited(_reportCacheProgress(
             host,
             devId,
@@ -1644,6 +2182,10 @@ class OfflineCacheService {
     } finally {
       if (_syncGeneration == myGen) {
         _isSyncing = false;
+        if (usedBlockingOverlay || syncUiNotifier.value.isBlockingOverlay) {
+          syncUiNotifier.value = const CacheSyncUiState.idle();
+          catalogSyncCompletedVersion.value++;
+        }
         if (reportedCacheSync) {
           unawaited(_reportCacheProgress(
             host,
@@ -1883,6 +2425,11 @@ class OfflineCacheService {
     _syncGeneration++;
     _isSyncing = false;
     _resetSyncHttpClient();
+    await _closeDpkReader();
+    _dpkBinaryIndex.clear();
+    _dpkPageIndex.clear();
+    _dpkPosterVersions.clear();
+    _dpkExtractingKeys.clear();
     _lastKnownCacheBytes = 0;
     _thumbMap.clear();
     _copiedPathPosterMap.clear();
@@ -1898,6 +2445,17 @@ class OfflineCacheService {
       final posters = _postersDir ?? Directory('${root.path}/posters');
       final pages = _pagesDir ?? Directory('${root.path}/pages');
       final stamp = DateTime.now().microsecondsSinceEpoch;
+
+      for (final packFile in [
+        File('${root.path}/cache.dpk'),
+        File('${root.path}/cache.dpk.download'),
+      ]) {
+        try {
+          if (await packFile.exists()) {
+            await packFile.delete();
+          }
+        } catch (_) {}
+      }
 
       final List<Directory> trashDirs = [];
       for (final dir in [posters, pages]) {
@@ -2108,12 +2666,30 @@ class OfflineCacheService {
 
     File? checkPath(String p) {
       final uri = Uri(path: '/api/poster', queryParameters: {'path': p});
-      final key = _hashKey(_normalizeCanonicalBinaryKey(uri));
+      final canonKey = _normalizeCanonicalBinaryKey(uri);
+      final key = _hashKey(canonKey);
       final f = File('${_postersDir!.path}/$key.bin');
       if (f.existsSync()) {
         try {
           if (f.lengthSync() > 0) return f;
         } catch (_) {}
+      }
+      final dpkEntry = _dpkBinaryIndex[canonKey];
+      if (dpkEntry != null && !_dpkExtractingKeys.contains(key)) {
+        _dpkExtractingKeys.add(key);
+        unawaited(() async {
+          try {
+            final bytes = await _readDpkSlice(dpkEntry);
+            if (bytes != null && bytes.isNotEmpty) {
+              await f.writeAsBytes(bytes);
+              _resolvedPosterCache.clear();
+              posterIndexVersion.value++;
+            }
+          } catch (_) {
+          } finally {
+            _dpkExtractingKeys.remove(key);
+          }
+        }());
       }
       return null;
     }
@@ -2339,4 +2915,60 @@ int _computeCacheSizeIsolate(String rootPath) {
     }
   } catch (_) {}
   return total;
+}
+
+
+class CacheSyncUiState {
+  final bool isBlockingOverlay;
+  final bool isActive;
+  final double progress;
+  final String stageTitle;
+  final String detailText;
+
+  const CacheSyncUiState({
+    required this.isBlockingOverlay,
+    required this.isActive,
+    required this.progress,
+    required this.stageTitle,
+    required this.detailText,
+  });
+
+  const CacheSyncUiState.idle()
+      : isBlockingOverlay = false,
+        isActive = false,
+        progress = 0.0,
+        stageTitle = '',
+        detailText = '';
+
+  CacheSyncUiState copyWith({
+    bool? isBlockingOverlay,
+    bool? isActive,
+    double? progress,
+    String? stageTitle,
+    String? detailText,
+  }) {
+    return CacheSyncUiState(
+      isBlockingOverlay: isBlockingOverlay ?? this.isBlockingOverlay,
+      isActive: isActive ?? this.isActive,
+      progress: progress ?? this.progress,
+      stageTitle: stageTitle ?? this.stageTitle,
+      detailText: detailText ?? this.detailText,
+    );
+  }
+}
+
+class _DpkEntry {
+  final int kind;
+  final String key;
+  final String mime;
+  final int offset;
+  final int length;
+
+  const _DpkEntry({
+    required this.kind,
+    required this.key,
+    required this.mime,
+    required this.offset,
+    required this.length,
+  });
 }
