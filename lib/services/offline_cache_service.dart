@@ -61,6 +61,8 @@ class OfflineCacheService {
   DateTime _lastCatalogSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastKnownCacheBytes = -1;
   DateTime _lastUserActivity = DateTime.fromMillisecondsSinceEpoch(0);
+  String _lastReportedActivitySig = '';
+  DateTime _lastReportedActivityAt = DateTime.fromMillisecondsSinceEpoch(0);
   HttpClient? _sharedSyncClient;
   static const MethodChannel _networkChannel = MethodChannel('com.dataplus/storage');
   Timer? _monitorTimer;
@@ -1094,6 +1096,79 @@ class OfflineCacheService {
         lower.endsWith('.webp');
   }
 
+  /// Ultra-lightweight (~100 byte) non-blocking activity ping so Admin Panel
+  /// immediately displays which movie/page/trailer the user is viewing even when
+  /// the page was served at 0ms from local cache.dpk without hitting the server.
+  Future<void> reportUserActivity(
+    String path, {
+    String query = '',
+    String? referer,
+    String? trailerMovie,
+    bool force = false,
+  }) async {
+    final host = _isOnline ? _activeUpstreamHost : null;
+    if (host == null || host.isEmpty) return;
+
+    final sig = '$path|$query|${trailerMovie ?? ''}|${referer ?? ''}';
+    final now = DateTime.now();
+    if (!force &&
+        sig == _lastReportedActivitySig &&
+        now.difference(_lastReportedActivityAt) < const Duration(seconds: 3)) {
+      return;
+    }
+    _lastReportedActivitySig = sig;
+    _lastReportedActivityAt = now;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final devId = prefs.getString('device_id') ?? '';
+      final userName = await _getSavedUserName();
+
+      final client = _getSyncHttpClient();
+      final req = await client
+          .postUrl(Uri.parse('http://$host:1000/api/user/activity'))
+          .timeout(const Duration(milliseconds: 1200));
+      req.headers.set('Connection', 'keep-alive');
+      req.headers.contentType = ContentType.json;
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      req.add(utf8.encode(jsonEncode({
+        'device_id': devId,
+        'name': userName,
+        'path': path,
+        'query': query,
+        if (referer != null && referer.isNotEmpty) 'referer': referer,
+        if (trailerMovie != null && trailerMovie.isNotEmpty) 'trailer_movie': trailerMovie,
+      })));
+      final resp = await req.close().timeout(const Duration(milliseconds: 1200));
+      await resp.drain().timeout(const Duration(milliseconds: 500));
+    } catch (_) {}
+  }
+
+  Future<void> reportPageUrl(String fullUrl, {String? trailerSrc}) async {
+    final uri = Uri.tryParse(fullUrl);
+    if (uri == null) return;
+    if (trailerSrc != null && trailerSrc.isNotEmpty) {
+      final tUri = Uri.tryParse(trailerSrc);
+      if (tUri != null) {
+        await reportUserActivity(
+          tUri.path,
+          query: tUri.query,
+          referer: fullUrl,
+          force: true,
+        );
+        return;
+      }
+    }
+    if (uri.path == '/' ||
+        uri.path.startsWith('/folder/') ||
+        uri.path == '/cart' ||
+        uri.path == '/profile') {
+      await reportUserActivity(uri.path, query: uri.query);
+    }
+  }
+
   Future<void> _handleIncomingRequest(HttpRequest request) async {
     final uri = request.uri;
     final path = uri.path;
@@ -1200,6 +1275,33 @@ class OfflineCacheService {
       final rangeHeader = request.headers.value('range');
       if (rangeHeader != null) {
         upReq.headers.set('Range', rangeHeader);
+      }
+      final cookieHeader = request.headers.value('cookie');
+      if (cookieHeader != null) {
+        upReq.headers.set('Cookie', cookieHeader);
+      }
+      final refererHeader = request.headers.value('referer');
+      if (refererHeader != null) {
+        upReq.headers.set('Referer', refererHeader);
+      }
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final devId = prefs.getString('device_id') ?? '';
+        if (devId.isNotEmpty) {
+          upReq.headers.set('X-DP-Device-ID', devId);
+        }
+      } catch (_) {}
+
+      final lowReqPath = request.uri.path.toLowerCase();
+      if (lowReqPath.startsWith('/api/video') ||
+          (!lowReqPath.startsWith('/api/download') &&
+              !lowReqPath.startsWith('/download') &&
+              !lowReqPath.endsWith('.apk'))) {
+        unawaited(reportUserActivity(
+          request.uri.path,
+          query: request.uri.query,
+          referer: refererHeader,
+        ));
       }
 
       final upResp = await upReq.close();
@@ -1614,14 +1716,17 @@ class OfflineCacheService {
     // Fast 0ms path for catalog & detail pages (/, /folder/*): serve from RAM/DPK/disk immediately with ZERO network lag
     if (isCatalogPage) {
       if (await serveFromLocalCache(injectOfflinePill: host == null)) {
-        final bool isTopListing = normRoute == '/' ||
-            normRoute == '/folder/movies' ||
-            normRoute == '/folder/series';
-        if (host != null && isTopListing) {
-          final lastRef = _lastRouteRefreshAt[normRoute];
-          if (lastRef == null || DateTime.now().difference(lastRef) > const Duration(seconds: 60)) {
-            _lastRouteRefreshAt[normRoute] = DateTime.now();
-            unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
+        if (host != null) {
+          unawaited(reportUserActivity(uri.path, query: uri.query));
+          final bool isTopListing = normRoute == '/' ||
+              normRoute == '/folder/movies' ||
+              normRoute == '/folder/series';
+          if (isTopListing) {
+            final lastRef = _lastRouteRefreshAt[normRoute];
+            if (lastRef == null || DateTime.now().difference(lastRef) > const Duration(seconds: 60)) {
+              _lastRouteRefreshAt[normRoute] = DateTime.now();
+              unawaited(_refreshPageCacheInBackground(host, uri, cacheFile, cookieHeader));
+            }
           }
         }
         return;
