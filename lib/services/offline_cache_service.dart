@@ -608,6 +608,14 @@ class OfflineCacheService {
     return decodedPath;
   }
 
+  bool _isCategoryBannerKey(String canonNorm) {
+    final qIdx = canonNorm.indexOf('?path=');
+    if (qIdx == -1) return false;
+    final relP = canonNorm.substring(qIdx + 6);
+    if (relP.isEmpty) return false;
+    return '/'.allMatches(relP).length <= 1;
+  }
+
   String _normalizeCanonicalBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -1580,7 +1588,9 @@ class OfflineCacheService {
       return;
     }
 
-    final bool dpkFresh = dpkEntry != null &&
+    final bool isCategoryBanner = _isCategoryBannerKey(canonNorm);
+    final bool dpkFresh = !isCategoryBanner &&
+        dpkEntry != null &&
         (incomingV.isEmpty ||
             (cleanPackedV.isNotEmpty && incomingV == cleanPackedV) ||
             incomingTs == 0 ||
@@ -2233,12 +2243,13 @@ class OfflineCacheService {
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
-      // Only prefetch home ('/') featured images that are NOT already packed inside cache.dpk
+      // Prefetch home ('/') featured images not in cache.dpk, plus always keep HD category banners (MOVIES/SERIES) updated
       final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
       if (homeHtml.isNotEmpty) {
         for (final imgUri in _extractImageUrisFromHtml(host, homeHtml)) {
           if (!_isOnline || _syncGeneration != myGen) break;
-          if (_dpkBinaryIndex.containsKey(_normalizeCanonicalBinaryKey(imgUri))) continue;
+          final cKey = _normalizeCanonicalBinaryKey(imgUri);
+          if (!_isCategoryBannerKey(cKey) && _dpkBinaryIndex.containsKey(cKey)) continue;
           await _yieldIfUserBrowsing();
           await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
