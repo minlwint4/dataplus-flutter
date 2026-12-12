@@ -1400,8 +1400,19 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final qCount = queueList.length;
     final selectedItems = queueList.where((d) => d.isSelected).toList();
     final totalQueueBytes = queueList.fold(0, (sum, item) => sum + item.sizeBytes);
+    final remainingQueueBytes = queueList.fold<int>(0, (sum, item) {
+      final rem = (item.sizeBytes * (1.0 - item.progress.clamp(0.0, 1.0))).round();
+      return sum + (rem > 0 ? rem : 0);
+    });
     final isInternalActive = engine.storageTarget == 'internal';
-    final isSdActive = engine.storageTarget == 'sdcard';
+    final isSdActive = engine.storageTarget == 'sdcard' && engine.isSdAvailable;
+    final isInternalLow = remainingQueueBytes > 0 && remainingQueueBytes > engine.freeStorageBytes;
+    final isSdLow = engine.isSdAvailable && remainingQueueBytes > 0 && remainingQueueBytes > engine.freeSdBytes;
+    final isActiveStorageLow = isSdActive ? isSdLow : isInternalLow;
+    final activeFreeBytes = isSdActive ? engine.freeSdBytes : engine.freeStorageBytes;
+    final shortageBytes = (remainingQueueBytes - activeFreeBytes).clamp(0, remainingQueueBytes);
+    final canSwitchToSd = isInternalActive && isInternalLow && engine.isSdAvailable && !isSdLow;
+    final canSwitchToInternal = isSdActive && isSdLow && !isInternalLow;
     final bool isAnyDownloading =
         engine.downloads.any((d) => d.status == 'downloading' || engine.isDownloading);
 
@@ -1528,7 +1539,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
               ),
             ),
 
-            // Compact 1-Line Storage Chips
+            // Compact 1-Line Storage Chips (Phone & SD with clear low-space warning state)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
               child: Row(
@@ -1540,22 +1551,26 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                         decoration: BoxDecoration(
-                          color: isInternalActive ? const Color(0xFF162722) : const Color(0xFF161B22),
+                          color: isInternalActive
+                              ? (isInternalLow ? const Color(0xFF2B1418) : const Color(0xFF162722))
+                              : const Color(0xFF161B22),
                           borderRadius: BorderRadius.circular(20),
                           border: Border.all(
                             color: isInternalActive
-                                ? (engine.isStorageLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
-                                : const Color(0xFF2B3A4F),
-                            width: 1,
+                                ? (isInternalLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
+                                : (isInternalLow ? const Color(0xFFF85149).withOpacity(0.45) : const Color(0xFF2B3A4F)),
+                            width: isInternalActive && isInternalLow ? 1.3 : 1,
                           ),
                         ),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             Icon(
-                              Icons.phone_android_rounded,
+                              isInternalLow ? Icons.warning_amber_rounded : Icons.phone_android_rounded,
                               size: 14,
-                              color: isInternalActive ? const Color(0xFF00E676) : const Color(0xFF8B949E),
+                              color: isInternalActive
+                                  ? (isInternalLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
+                                  : (isInternalLow ? const Color(0xFFF85149) : const Color(0xFF8B949E)),
                             ),
                             const SizedBox(width: 5),
                             Flexible(
@@ -1564,7 +1579,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  color: isInternalActive ? Colors.white : const Color(0xFF8B949E),
+                                  color: isInternalActive
+                                      ? (isInternalLow ? const Color(0xFFFECACA) : Colors.white)
+                                      : const Color(0xFF8B949E),
                                   fontSize: 11.5,
                                   fontWeight: isInternalActive ? FontWeight.bold : FontWeight.normal,
                                 ),
@@ -1583,22 +1600,28 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                         decoration: BoxDecoration(
-                          color: isSdActive ? const Color(0xFF162722) : const Color(0xFF161B22),
+                          color: isSdActive
+                              ? (isSdLow ? const Color(0xFF2B1418) : const Color(0xFF162722))
+                              : const Color(0xFF161B22),
                           borderRadius: BorderRadius.circular(20),
                           border: Border.all(
-                            color: isSdActive ? const Color(0xFF00E676) : const Color(0xFF2B3A4F),
-                            width: 1,
+                            color: isSdActive
+                                ? (isSdLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
+                                : (isSdLow ? const Color(0xFFF85149).withOpacity(0.45) : const Color(0xFF2B3A4F)),
+                            width: isSdActive && isSdLow ? 1.3 : 1,
                           ),
                         ),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             Icon(
-                              Icons.sd_card_rounded,
+                              isSdLow ? Icons.warning_amber_rounded : Icons.sd_card_rounded,
                               size: 14,
                               color: isSdActive
-                                  ? const Color(0xFF00E676)
-                                  : (engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFF484F58)),
+                                  ? (isSdLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
+                                  : (isSdLow
+                                      ? const Color(0xFFF85149)
+                                      : (engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFF484F58))),
                             ),
                             const SizedBox(width: 5),
                             Flexible(
@@ -1610,7 +1633,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   color: isSdActive
-                                      ? Colors.white
+                                      ? (isSdLow ? const Color(0xFFFECACA) : Colors.white)
                                       : (engine.isSdAvailable ? const Color(0xFF8B949E) : const Color(0xFF484F58)),
                                   fontSize: 11.5,
                                   fontWeight: isSdActive ? FontWeight.bold : FontWeight.normal,
@@ -1625,6 +1648,89 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 ],
               ),
             ),
+
+            // Prominent Storage Warning Bar for Phone & SD Card
+            if (isActiveStorageLow)
+              Container(
+                margin: const EdgeInsets.fromLTRB(12, 7, 12, 2),
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2D1216),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: const Color(0xFFF85149), width: 1.2),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.warning_amber_rounded, color: Color(0xFFF85149), size: 22),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            isSdActive ? "SD ကတ် နေရာမလောက်ပါ!" : "ဖုန်း Storage နေရာမလောက်ပါ!",
+                            style: const TextStyle(
+                              color: Color(0xFFFCA5A5),
+                              fontSize: 12.2,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            "လိုအပ်: ${_formatBytes(remainingQueueBytes)} • လွတ်: ${_formatBytes(activeFreeBytes)} (လိုနေသေး: ${_formatBytes(shortageBytes)})",
+                            style: const TextStyle(
+                              color: Color(0xFFFEE2E2),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (!canSwitchToSd && !canSwitchToInternal) ...[
+                            const SizedBox(height: 2),
+                            const Text(
+                              "ကြည့်ပြီးသား ဇာတ်ကားအချို့ ဖျက်ပါ သို့မဟုတ် ဒေါင်းမည့်စာရင်း လျှော့ချပါ",
+                              style: TextStyle(color: Color(0xFFFBBF24), fontSize: 10.5),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    if (canSwitchToSd) ...[
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF238636),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          elevation: 0,
+                        ),
+                        onPressed: () => engine.setStorageTarget('sdcard'),
+                        child: const Text(
+                          "SD ပြောင်းမည်",
+                          style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ] else if (canSwitchToInternal) ...[
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF238636),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                          elevation: 0,
+                        ),
+                        onPressed: () => engine.setStorageTarget('internal'),
+                        child: const Text(
+                          "ဖုန်း ပြောင်းမည်",
+                          style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
 
             // Slim Action Row (Start All / Pause All + Total Size + Bulk Delete if selected)
             Padding(
