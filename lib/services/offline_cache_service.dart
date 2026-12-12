@@ -108,7 +108,7 @@ class OfflineCacheService {
   Future<Uint8List?> _readDpkSlice(_DpkEntry entry) {
     final ramKey = '${entry.kind}:${entry.key}';
     final cached = _dpkRamSliceCache[ramKey];
-    if (cached != null && cached.length == entry.length) {
+    if (cached != null && cached.isNotEmpty) {
       return Future<Uint8List?>.value(cached);
     }
 
@@ -116,7 +116,7 @@ class OfflineCacheService {
     _dpkReadQueue = _dpkReadQueue.then((_) async {
       try {
         final again = _dpkRamSliceCache[ramKey];
-        if (again != null && again.length == entry.length) {
+        if (again != null && again.isNotEmpty) {
           completer.complete(again);
           return;
         }
@@ -131,8 +131,20 @@ class OfflineCacheService {
         await _dpkRaf!.setPosition(entry.offset);
         final bytes = await _dpkRaf!.read(entry.length);
         if (bytes.length == entry.length) {
-          _putDpkRamSlice(ramKey, bytes);
-          completer.complete(bytes);
+          Uint8List finalBytes = bytes;
+          if ((entry.kind == 2 || entry.kind == 3) &&
+              bytes.length >= 2 &&
+              bytes[0] == 0x1F &&
+              bytes[1] == 0x8B) {
+            try {
+              finalBytes = Uint8List.fromList(gzip.decode(bytes));
+            } catch (_) {
+              completer.complete(null);
+              return;
+            }
+          }
+          _putDpkRamSlice(ramKey, finalBytes);
+          completer.complete(finalBytes);
         } else {
           completer.complete(null);
         }
