@@ -947,10 +947,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     bool sizeFetchStarted = false;
     bool dialogOpen = true;
 
+    final parentContext = context;
     showDialog(
-      context: context,
+      context: parentContext,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setModalState) {
+        builder: (modalCtx, setModalState) {
           if (!sizeFetchStarted) {
             sizeFetchStarted = true;
             OfflineCacheService.instance.getCacheSizeBytes().then((bytes) {
@@ -1036,7 +1037,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         ),
                         onPressed: () {
                           Navigator.pop(ctx);
-                          MainNavigationScreen.checkLocalServerUpdate(context, isManual: true);
+                          MainNavigationScreen.checkLocalServerUpdate(parentContext, isManual: true);
                         },
                         icon: const Icon(Icons.refresh, size: 14, color: Colors.white),
                         label: const Text("Update စစ်မည်", style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold)),
