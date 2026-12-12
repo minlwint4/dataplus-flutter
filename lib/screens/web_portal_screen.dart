@@ -350,6 +350,24 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           _sendStorageToWeb();
         },
       )
+      ..addJavaScriptChannel(
+        'DataPlusActivityBridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          final raw = message.message.trim();
+          if (raw.startsWith('trailer:')) {
+            final payload = raw.substring(8);
+            final sepIdx = payload.indexOf('|||');
+            if (sepIdx != -1) {
+              final srcUrl = payload.substring(0, sepIdx).trim();
+              final pageUrl = payload.substring(sepIdx + 3).trim();
+              OfflineCacheService.instance.reportPageUrl(pageUrl, trailerSrc: srcUrl);
+            }
+          } else if (raw.startsWith('page:')) {
+            final pageUrl = raw.substring(5).trim();
+            OfflineCacheService.instance.reportPageUrl(pageUrl);
+          }
+        },
+      )
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (NavigationRequest request) {
@@ -390,6 +408,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
               setState(() => _isLoading = false);
             }
 
+            unawaited(OfflineCacheService.instance.reportPageUrl(url));
             await _sendStorageToWeb();
 
             final deviceId = await _getPersistentDeviceId();
@@ -449,6 +468,27 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                     localStorage.setItem('dp_user_name', sName);
                     localStorage.setItem('customer_name', sName);
                   }
+                }
+
+                if (!window.__dpTrailerWatcherInstalled) {
+                  window.__dpTrailerWatcherInstalled = true;
+                  document.addEventListener('play', function(e) {
+                    var el = e.target;
+                    if (el && el.tagName === 'VIDEO' && window.DataPlusActivityBridge) {
+                      var vSrc = el.currentSrc || el.getAttribute('src') || '';
+                      if (!vSrc) {
+                        var srcEl = el.querySelector('source');
+                        if (srcEl) vSrc = srcEl.getAttribute('src') || '';
+                      }
+                      window.DataPlusActivityBridge.postMessage('trailer:' + vSrc + '|||' + window.location.href);
+                    }
+                  }, true);
+                  document.addEventListener('ended', function(e) {
+                    var el = e.target;
+                    if (el && el.tagName === 'VIDEO' && window.DataPlusActivityBridge) {
+                      window.DataPlusActivityBridge.postMessage('page:' + window.location.href);
+                    }
+                  }, true);
                 }
 
                 document.addEventListener('error', function(e) {
