@@ -123,17 +123,34 @@ class MainNavigationScreen extends StatefulWidget {
   }
 
   static Future<bool> checkLocalServerUpdate(BuildContext? context, {bool isManual = false}) async {
-    final possibleIps = ['10.10.10.10', '127.0.0.1', '192.168.1.50'];
+    final activeHost = OfflineCacheService.instance.activeUpstreamHost;
+    final possibleIps = <String>[
+      if (activeHost != null && activeHost.isNotEmpty) activeHost,
+      '10.10.10.10',
+      '127.0.0.1',
+      '192.168.1.50',
+    ].toSet().toList();
     final int currentVersionCode = getCurrentVersionCode();
+
+    if (isManual && context != null && context.mounted) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('🔍 Update အသစ် ရှိ/မရှိ စစ်ဆေးနေပါသည်...'),
+          backgroundColor: Color(0xFF1F6FEB),
+          duration: Duration(seconds: 6),
+        ),
+      );
+    }
 
     for (var ip in possibleIps) {
       HttpClient? client;
       try {
         client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 2);
+        client.connectionTimeout = const Duration(milliseconds: 1500);
 
         final req = await client.getUrl(Uri.parse('http://$ip:1000/api/app_version'));
-        final resp = await req.close().timeout(const Duration(seconds: 3));
+        final resp = await req.close().timeout(const Duration(milliseconds: 2500));
 
         if (resp.statusCode == 200) {
           final body = await resp.transform(utf8.decoder).join();
@@ -152,6 +169,9 @@ class MainNavigationScreen extends StatefulWidget {
           client.close();
 
           if (serverVersionCode > currentVersionCode) {
+            if (isManual && context != null && context.mounted) {
+              ScaffoldMessenger.of(context).hideCurrentSnackBar();
+            }
             final info = ForcedUpdateInfo(
               versionCode: serverVersionCode,
               versionName: serverVersionName,
@@ -164,16 +184,19 @@ class MainNavigationScreen extends StatefulWidget {
           } else {
             await clearPersistedForcedUpdate();
             if (isManual && context != null && context.mounted) {
+              ScaffoldMessenger.of(context).hideCurrentSnackBar();
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   content: Text('✅ နောက်ဆုံးထွက် ဗားရှင်း ($kAppVersion) ကို အသုံးပြုနေပါသည် ($ip)'),
                   backgroundColor: const Color(0xFF238636),
+                  duration: const Duration(seconds: 3),
                 ),
               );
             }
             return false;
           }
         }
+        await resp.drain();
         client.close();
       } catch (_) {
         try {
@@ -183,9 +206,12 @@ class MainNavigationScreen extends StatefulWidget {
     }
 
     if (isManual && context != null && context.mounted) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('⚠️ Server သို့ ချိတ်ဆက်၍မရပါ (10.10.10.10 နှင့် 192.168.1.50 ကို စစ်ဆေးပါ)'),
+          backgroundColor: Color(0xFFB91C1C),
+          duration: Duration(seconds: 4),
         ),
       );
     }
@@ -490,7 +516,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
           return _ForceUpdateLockScreen(info: forcedUpdate);
         }
 
-        return Scaffold(
+        return ValueListenableBuilder<CacheSyncUiState>(
+          valueListenable: OfflineCacheService.instance.syncUiNotifier,
+          builder: (context, syncUi, _) {
+            return Stack(
+              children: [
+                Scaffold(
           body: IndexedStack(
             index: _currentIndex,
             children: [
@@ -573,8 +604,154 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
               },
             ),
           ),
+        ),
+                if (syncUi.isBlockingOverlay)
+                  _CacheSyncLoadingOverlay(state: syncUi),
+              ],
+            );
+          },
         );
       },
+    );
+  }
+}
+
+class _CacheSyncLoadingOverlay extends StatelessWidget {
+  final CacheSyncUiState state;
+
+  const _CacheSyncLoadingOverlay({required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    final pctInt = (state.progress * 100).clamp(0, 100).round();
+    return Positioned.fill(
+      child: Material(
+        color: const Color(0xEB090D14),
+        child: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Container(
+                  padding: const EdgeInsets.all(22),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF151C28), Color(0xFF0F1520)],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: const Color(0xFF00E676).withOpacity(0.55),
+                      width: 1.3,
+                    ),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Colors.black87,
+                        blurRadius: 24,
+                        offset: Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF00E676).withOpacity(0.14),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.cloud_download_rounded,
+                          color: Color(0xFF00E676),
+                          size: 34,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'DATA PLUS',
+                        style: TextStyle(
+                          color: Color(0xFF00E676),
+                          fontSize: 16,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 2,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        state.stageTitle.isNotEmpty
+                            ? state.stageTitle
+                            : 'Offline Cache ပြင်ဆင်နေပါသည်...',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        '$pctInt%',
+                        style: const TextStyle(
+                          color: Color(0xFF00E676),
+                          fontSize: 28,
+                          fontWeight: FontWeight.w900,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: LinearProgressIndicator(
+                          value: state.progress > 0 ? state.progress : null,
+                          minHeight: 8,
+                          backgroundColor: const Color(0xFF1E293B),
+                          color: const Color(0xFF00E676),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        state.detailText.isNotEmpty
+                            ? state.detailText
+                            : 'ခဏစောင့်ပါ...',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Color(0xFF94A3B8),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      TextButton(
+                        onPressed: () {
+                          OfflineCacheService.instance.dismissBlockingOverlay();
+                        },
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          backgroundColor: const Color(0xFF1E293B),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                        ),
+                        child: const Text(
+                          'နောက်ကွယ်မှ ဆက်လုပ်ပြီး အခုဝင်ရွေးမည်',
+                          style: TextStyle(
+                            color: Color(0xFFBAE6FD),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
