@@ -86,8 +86,7 @@ class DownloadEngine extends ChangeNotifier {
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
     '.wmv', '.m4v', '.3gp', '.mpg', '.mpeg', '.mp3', '.m4a', '.apk',
   };
-  static const int minThreads24G = 3; // ဖုန်း ၁ လုံးထက်ပို၍ ပြိုင်တူဒေါင်းချိန် Thread 3 ခု
-  static const int maxThreads5G = 8;  // ဖုန်း ၁ လုံးတည်း ဒေါင်းချိန် Thread 8 ခု
+  static const int fixedDownloadThreads = 8; // 8T အသေဖြင့် တစ်ဖြောင့်တည်း ဒေါင်းမည်
 
   // 🔒 4KB Header XOR Scrambling bound to the phone's device_id
   static const int _scrambleHeaderSize = 4096;
@@ -691,47 +690,48 @@ class DownloadEngine extends ChangeNotifier {
 
   Future<void> _downloadSmartEngine(DownloadItem item) async {
     await _ensureDeviceKeyReady();
-    final client = HttpClient();
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     int totalBytes = item.sizeBytes;
-    bool canMultiThread = false;
-    int initialThreads = maxThreads5G;
+    final bool isApk = item.name.toLowerCase().endsWith('.apk');
+    bool canMultiThread = !isApk && totalBytes >= 5 * 1024 * 1024;
 
-    try {
-      final probeReq = await client.headUrl(Uri.parse(item.url));
-      if (_activeDeviceId.isNotEmpty) {
-        probeReq.headers.add('X-DP-Device-ID', _activeDeviceId);
-      }
-      final probeResp = await probeReq.close();
-      if (probeResp.headers.value('accept-ranges') == 'bytes') {
-        canMultiThread = true;
-      }
-      if (totalBytes <= 0) {
+    if (totalBytes <= 0) {
+      try {
+        final probeReq = await client.headUrl(Uri.parse(item.url));
+        if (_activeDeviceId.isNotEmpty) {
+          probeReq.headers.add('X-DP-Device-ID', _activeDeviceId);
+        }
+        final probeResp = await probeReq.close().timeout(const Duration(seconds: 5));
+        if (probeResp.headers.value('accept-ranges') == 'bytes') {
+          canMultiThread = !isApk;
+        }
         totalBytes = probeResp.contentLength > 0 ? probeResp.contentLength : 0;
-      }
-      final recHeader = probeResp.headers.value('x-recommended-threads');
-      final parsedRec = int.tryParse((recHeader ?? '').trim());
-      if (parsedRec != null) {
-        initialThreads = parsedRec.clamp(minThreads24G, maxThreads5G);
-      }
-    } catch (_) {}
+        await probeResp.drain();
+      } catch (_) {}
+    }
 
-    if (totalBytes > 5 * 1024 * 1024 && !item.name.toLowerCase().endsWith('.apk')) {
+    if (totalBytes >= 5 * 1024 * 1024 && !isApk) {
       canMultiThread = true;
     }
 
-    if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || item.name.toLowerCase().endsWith('.apk')) {
+    if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || isApk) {
       await _downloadSingleStream(item, client, totalBytes);
     } else {
-      await _downloadMultiPartAdaptive(item, totalBytes, initialThreads: initialThreads);
+      await _downloadMultiPartFixed8T(item, totalBytes);
     }
     client.close();
   }
 
-  Future<void> _downloadMultiPartAdaptive(
+  /// Downloads the file straight through using 8 continuous parallel Range streams
+  /// (fixed 8T, no adaptive 4T downscaling, no per-4MB chunk stop/start gaps).
+  Future<void> _downloadMultiPartFixed8T(
     DownloadItem item,
-    int totalBytes, {
-    int initialThreads = maxThreads5G,
-  }) async {
+    int totalBytes,
+  ) async {
+    const int threads = fixedDownloadThreads;
+    const int writeBufLimit = 512 * 1024; // 512KB write buffer for smooth continuous disk writes
+    const int maxRetriesPerPart = 3;
+
     item.sizeBytes = totalBytes;
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
@@ -749,17 +749,17 @@ class DownloadEngine extends ChangeNotifier {
       raf.truncateSync(totalBytes);
     } catch (_) {}
 
-    final int chunkSize = (totalBytes < 64 * 1024 * 1024) ? (2 * 1024 * 1024) : (4 * 1024 * 1024);
-    final List chunkQueue = [];
-    for (int offset = 0; offset < totalBytes; offset += chunkSize) {
-      final int end = (offset + chunkSize - 1 < totalBytes) ? (offset + chunkSize - 1) : (totalBytes - 1);
-      chunkQueue.add({'start': offset, 'end': end});
+    final int partSize = (totalBytes + threads - 1) ~/ threads;
+    final List<Map<String, int>> parts = [];
+    for (int i = 0; i < threads; i++) {
+      final int start = i * partSize;
+      if (start >= totalBytes) break;
+      final int end = ((i + 1) * partSize - 1 < totalBytes)
+          ? ((i + 1) * partSize - 1)
+          : (totalBytes - 1);
+      parts.add({'start': start, 'end': end});
     }
 
-    int nextChunkIdx = 0;
-    int targetThreads = initialThreads.clamp(minThreads24G, maxThreads5G);
-    int activeWorkers = 0;
-    int scaleUpVotes = 0;
     int totalDownloaded = 0;
     int lastDownloaded = 0;
     double smoothSpeedBps = 0.0;
@@ -767,81 +767,58 @@ class DownloadEngine extends ChangeNotifier {
 
     Object? workerError;
     bool aborted = false;
-    final allDoneCompleter = Completer<void>();
 
     final pClient = HttpClient()
-      ..maxConnectionsPerHost = maxThreads5G + 2
-      ..idleTimeout = const Duration(seconds: 15);
+      ..maxConnectionsPerHost = threads + 4
+      ..connectionTimeout = const Duration(seconds: 6)
+      ..idleTimeout = const Duration(seconds: 20);
 
-    late void Function() ensureWorkers;
+    Future<void> runPart(int partStart, int partEnd) async {
+      int bufStartPos = partStart;
+      int attempt = 0;
 
-    void applyServerRecommendedThreads(HttpClientResponse resp) {
-      final raw = resp.headers.value('x-recommended-threads');
-      final parsed = int.tryParse((raw ?? '').trim());
-      if (parsed == null) return;
-      final recommended = parsed.clamp(minThreads24G, maxThreads5G);
-
-      if (recommended < targetThreads) {
-        // နောက်ထပ်ဖုန်း ဝင်ဒေါင်းလာပါက 3T သို့ ချက်ချင်း ငြိမ်ငြိမ်လေး လျှော့ချပေးမည်
-        targetThreads = recommended;
-        scaleUpVotes = 0;
-      } else if (recommended > targetThreads) {
-        // တခြားဖုန်းများ ပြီးသွားပြီး ၁ လုံးတည်း ကျန်တော့မှ 8T သို့ ပြန်တင်မည်
-        scaleUpVotes++;
-        if (scaleUpVotes >= 2) {
-          targetThreads = recommended;
-          scaleUpVotes = 0;
-          ensureWorkers();
+      while (!item.isPaused && !item.isCanceled && !aborted && bufStartPos <= partEnd) {
+        final writeBuf = BytesBuilder(copy: false);
+        void flushWriteBuf() {
+          if (writeBuf.isEmpty) return;
+          final bytes = writeBuf.takeBytes();
+          final toWrite = _scrambleChunkIfNeeded(bytes, bufStartPos, useScramble);
+          raf.setPositionSync(bufStartPos);
+          raf.writeFromSync(toWrite);
+          bufStartPos += bytes.length;
         }
-      } else {
-        scaleUpVotes = 0;
-      }
-    }
 
-    Future<void> runWorker() async {
-      const int writeBufLimit = 256 * 1024; // 256KB write buffer to eliminate Flash/SD I/O stalls
-      try {
-        while (!item.isPaused && !item.isCanceled && !aborted) {
-          if (activeWorkers > targetThreads) {
-            break;
-          }
-          if (nextChunkIdx >= chunkQueue.length) {
-            break;
-          }
-
-          final chunkInfo = chunkQueue[nextChunkIdx++] as Map;
-          final int start = chunkInfo['start'] as int;
-          final int end = chunkInfo['end'] as int;
-          int bufStartPos = start;
-
+        try {
           final req = await pClient.getUrl(Uri.parse(item.url));
-          req.headers.add(HttpHeaders.rangeHeader, 'bytes=$start-$end');
-          req.headers.add('X-Threads', '$targetThreads');
+          req.headers.add(HttpHeaders.rangeHeader, 'bytes=$bufStartPos-$partEnd');
+          req.headers.add('X-Threads', '$threads');
+          req.headers.add('Connection', 'keep-alive');
           if (_activeDeviceId.isNotEmpty) {
             req.headers.add('X-DP-Device-ID', _activeDeviceId);
           }
-          final resp = await req.close();
+          final resp = await req.close().timeout(const Duration(seconds: 10));
 
-          if (resp.statusCode != HttpStatus.partialContent && resp.statusCode != HttpStatus.ok) {
-            throw HttpException('Chunk $start-$end failed: ${resp.statusCode}');
+          final bool okStatus = resp.statusCode == HttpStatus.partialContent ||
+              (bufStartPos == 0 && resp.statusCode == HttpStatus.ok);
+          if (!okStatus) {
+            await resp.drain();
+            throw HttpException('Part $bufStartPos-$partEnd failed: ${resp.statusCode}');
           }
 
-          applyServerRecommendedThreads(resp);
-
-          final writeBuf = BytesBuilder(copy: false);
-          void flushWriteBuf() {
-            if (writeBuf.isEmpty) return;
-            final bytes = writeBuf.takeBytes();
-            final toWrite = _scrambleChunkIfNeeded(bytes, bufStartPos, useScramble);
-            raf.setPositionSync(bufStartPos);
-            raf.writeFromSync(toWrite);
-            bufStartPos += bytes.length;
-          }
+          final int expectedRemaining = partEnd - bufStartPos + 1;
+          int receivedInAttempt = 0;
 
           await for (var data in resp) {
             if (item.isPaused || item.isCanceled || aborted) break;
-            writeBuf.add(data);
-            totalDownloaded += data.length;
+            List<int> slice = data;
+            final int left = expectedRemaining - receivedInAttempt;
+            if (left <= 0) break;
+            if (slice.length > left) {
+              slice = slice.sublist(0, left);
+            }
+            writeBuf.add(slice);
+            receivedInAttempt += slice.length;
+            totalDownloaded += slice.length;
             if (writeBuf.length >= writeBufLimit) {
               flushWriteBuf();
             }
@@ -850,32 +827,35 @@ class DownloadEngine extends ChangeNotifier {
           if (!item.isPaused && !item.isCanceled && !aborted) {
             flushWriteBuf();
           }
-        }
-      } catch (e) {
-        workerError ??= e;
-        aborted = true;
-      } finally {
-        activeWorkers--;
-        if (activeWorkers <= 0) {
-          if (!allDoneCompleter.isCompleted) {
-            allDoneCompleter.complete();
+
+          if (bufStartPos > partEnd) {
+            return;
           }
-        } else if (!item.isPaused && !item.isCanceled && !aborted && nextChunkIdx < chunkQueue.length) {
-          ensureWorkers();
+          if (item.isPaused || item.isCanceled || aborted) {
+            return;
+          }
+
+          // Stream closed early before reaching partEnd: retry from exact bufStartPos
+          attempt++;
+          if (attempt > maxRetriesPerPart) {
+            throw HttpException('Part $partStart-$partEnd incomplete at $bufStartPos');
+          }
+          await Future.delayed(Duration(milliseconds: 250 * attempt));
+        } catch (e) {
+          try {
+            flushWriteBuf();
+          } catch (_) {}
+          if (item.isPaused || item.isCanceled || aborted) return;
+          attempt++;
+          if (attempt > maxRetriesPerPart) {
+            workerError ??= e;
+            aborted = true;
+            return;
+          }
+          await Future.delayed(Duration(milliseconds: 300 * attempt));
         }
       }
     }
-
-    ensureWorkers = () {
-      while (activeWorkers < targetThreads &&
-          nextChunkIdx < chunkQueue.length &&
-          !item.isPaused &&
-          !item.isCanceled &&
-          !aborted) {
-        activeWorkers++;
-        unawaited(runWorker());
-      }
-    };
 
     final timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -889,7 +869,7 @@ class DownloadEngine extends ChangeNotifier {
         }
         final speedMb = smoothSpeedBps / (1024 * 1024);
 
-        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${targetThreads}T)";
+        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${threads}T)";
         item.progress = (totalDownloaded / totalBytes).clamp(0.0, 0.99);
 
         if (smoothSpeedBps > 0) {
@@ -903,8 +883,9 @@ class DownloadEngine extends ChangeNotifier {
     });
 
     try {
-      ensureWorkers();
-      await allDoneCompleter.future;
+      await Future.wait(
+        parts.map((p) => runPart(p['start']!, p['end']!)),
+      );
       if (workerError != null && !item.isPaused && !item.isCanceled) {
         throw workerError!;
       }
