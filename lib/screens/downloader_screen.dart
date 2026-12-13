@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
@@ -17,11 +18,13 @@ enum DownloaderTabMode { queue, watch }
 class DownloaderScreen extends StatefulWidget {
   final DownloaderTabMode mode;
   final bool isActiveTab;
+  final ValueListenable<int>? resetToHomeNotifier;
 
   const DownloaderScreen({
     super.key,
     this.mode = DownloaderTabMode.queue,
     this.isActiveTab = true,
+    this.resetToHomeNotifier,
   });
 
   static String? pendingCustomerName;
@@ -76,6 +79,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     engine.addListener(_handleEngineStateChange);
     watchHistory.addListener(_handleWatchHistoryChanged);
     watchHistory.init();
+    widget.resetToHomeNotifier?.addListener(_resetWatchToHome);
     OfflineCacheService.instance.posterIndexVersion.addListener(_handlePosterIndexChanged);
     OfflineCacheService.instance.ensurePosterIndexReady();
     if (widget.isActiveTab) {
@@ -92,6 +96,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   @override
   void didUpdateWidget(covariant DownloaderScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.resetToHomeNotifier != widget.resetToHomeNotifier) {
+      oldWidget.resetToHomeNotifier?.removeListener(_resetWatchToHome);
+      widget.resetToHomeNotifier?.addListener(_resetWatchToHome);
+    }
     if (widget.isActiveTab && !oldWidget.isActiveTab) {
       _updateOrientations();
       if (!_isWatchMode && engine.hasDuplicates && !_isDuplicateDialogShowing) {
@@ -183,7 +191,25 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     });
   }
 
-  void _openWatchFolderDetail(String folderRel) {
+  void _resetWatchToHome() {
+    if (!mounted || !_isWatchMode) return;
+    setState(() {
+      _selectedWatchCategory = null;
+      _selectedWatchFolderRel = null;
+      _isWatchSelectionMode = false;
+      _isFolderSelectionMode = false;
+      _selectedFolderRels.clear();
+      _isWatchSearching = false;
+      _watchSearchQuery = '';
+      _watchSearchController.clear();
+      for (final d in engine.downloads) {
+        if (d.status == 'finished') d.isSelected = false;
+      }
+    });
+  }
+
+  void _openWatchFolderDetail(_WatchFolderGroup group) {
+    final folderRel = group.info.relativePath;
     setState(() {
       _selectedWatchFolderRel = folderRel;
       _isWatchSelectionMode = false;
@@ -193,14 +219,20 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         if (d.status == 'finished') d.isSelected = false;
       }
     });
-    _ensureDetailReviewLoaded(folderRel);
+    _ensureDetailReviewLoaded(group, forceReload: true);
   }
 
-  Future<void> _ensureDetailReviewLoaded(String folderRel) async {
-    if (_loadedReviewFolderRel == folderRel) return;
+  Future<void> _ensureDetailReviewLoaded(_WatchFolderGroup group, {bool forceReload = false}) async {
+    final folderRel = group.info.relativePath;
+    if (!forceReload && _loadedReviewFolderRel == folderRel && _activeDetailReview != null) return;
     _loadedReviewFolderRel = folderRel;
     _activeDetailReview = null;
-    final rev = await OfflineCacheService.instance.getCachedFolderReview(folderRel);
+    final rev = await OfflineCacheService.instance.getCachedFolderReview(
+      folderRel,
+      extraRelPaths: group.extraRelPaths.toList(),
+      displayNameHint: group.info.displayName,
+      categoryHint: group.info.category,
+    );
     if (mounted && _selectedWatchFolderRel == folderRel) {
       setState(() {
         _activeDetailReview = rev;
@@ -733,6 +765,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
   @override
   void dispose() {
+    widget.resetToHomeNotifier?.removeListener(_resetWatchToHome);
     _watchSearchController.dispose();
     _stopVoicePlayback();
     OfflineCacheService.instance.posterIndexVersion.removeListener(_handlePosterIndexChanged);
@@ -2062,10 +2095,18 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       final existing = folderGroupsMap[info.relativePath];
       if (existing != null) {
         existing.files.add(item);
+        if (info.rawSubfolderPath != null && info.rawSubfolderPath!.isNotEmpty) {
+          existing.extraRelPaths.add(info.rawSubfolderPath!);
+        }
       } else {
+        final extras = <String>{};
+        if (info.rawSubfolderPath != null && info.rawSubfolderPath!.isNotEmpty) {
+          extras.add(info.rawSubfolderPath!);
+        }
         folderGroupsMap[info.relativePath] = _WatchFolderGroup(
           info: info,
           files: [item],
+          extraRelPaths: extras,
         );
       }
     }
@@ -2098,9 +2139,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         });
         activeDetailGroup = null;
       } else if (_loadedReviewFolderRel != activeDetailGroup.info.relativePath) {
-        final targetRel = activeDetailGroup.info.relativePath;
+        final targetGroup = activeDetailGroup;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _ensureDetailReviewLoaded(targetRel);
+          if (mounted) _ensureDetailReviewLoaded(targetGroup);
         });
       }
     }
@@ -2366,49 +2407,50 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                           ),
                         ),
 
-                        // 3. Side-by-Side MOVIES & SERIES Large Category Cards
-                        Row(
-                          children: [
-                            Expanded(
-                              child: _buildCategoryHeroCard(
-                                title: "MOVIES",
-                                subtitle: "${movieGroups.length} ကား",
-                                posterRel: "MOVIES/folder.jpg",
-                                fallbackIcon: Icons.movie_creation_rounded,
-                                accentColor: const Color(0xFF38BDF8),
-                                onTap: () {
-                                  setState(() {
-                                    _selectedWatchCategory = 'MOVIES';
-                                    _selectedWatchFolderRel = null;
-                                    _isWatchSearching = false;
-                                    _watchSearchQuery = '';
-                                    _watchSearchController.clear();
-                                  });
-                                },
-                              ),
+                        // 3. Stacked Vertical (Top / Bottom) MOVIES & SERIES Banner Cards
+                        Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 520),
+                            child: Column(
+                              children: [
+                                _buildCategoryHeroCard(
+                                  title: "MOVIES",
+                                  subtitle: "${movieGroups.length} ကား",
+                                  posterRel: "MOVIES/folder.jpg",
+                                  fallbackIcon: Icons.movie_creation_rounded,
+                                  accentColor: const Color(0xFF38BDF8),
+                                  onTap: () {
+                                    setState(() {
+                                      _selectedWatchCategory = 'MOVIES';
+                                      _selectedWatchFolderRel = null;
+                                      _isWatchSearching = false;
+                                      _watchSearchQuery = '';
+                                      _watchSearchController.clear();
+                                    });
+                                  },
+                                ),
+                                const SizedBox(height: 14),
+                                _buildCategoryHeroCard(
+                                  title: "SERIES",
+                                  subtitle: totalSeriesEpisodes > 0
+                                      ? "${seriesGroups.length} စီးရီး • $totalSeriesEpisodes ပိုင်း"
+                                      : "0 စီးရီး",
+                                  posterRel: "SERIES/folder.jpg",
+                                  fallbackIcon: Icons.live_tv_rounded,
+                                  accentColor: const Color(0xFF00E676),
+                                  onTap: () {
+                                    setState(() {
+                                      _selectedWatchCategory = 'SERIES';
+                                      _selectedWatchFolderRel = null;
+                                      _isWatchSearching = false;
+                                      _watchSearchQuery = '';
+                                      _watchSearchController.clear();
+                                    });
+                                  },
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: _buildCategoryHeroCard(
-                                title: "SERIES",
-                                subtitle: totalSeriesEpisodes > 0
-                                    ? "${seriesGroups.length} စီးရီး • $totalSeriesEpisodes ပိုင်း"
-                                    : "0 စီးရီး",
-                                posterRel: "SERIES/folder.jpg",
-                                fallbackIcon: Icons.live_tv_rounded,
-                                accentColor: const Color(0xFF00E676),
-                                onTap: () {
-                                  setState(() {
-                                    _selectedWatchCategory = 'SERIES';
-                                    _selectedWatchFolderRel = null;
-                                    _isWatchSearching = false;
-                                    _watchSearchQuery = '';
-                                    _watchSearchController.clear();
-                                  });
-                                },
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
 
                         // 4. Optional APK Installers section if any .apk files exist
@@ -2633,90 +2675,86 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   }) {
     final File? bannerFile = OfflineCacheService.instance.getCachedPosterFileByRelSync(posterRel);
 
-    return AspectRatio(
-      aspectRatio: 0.86,
-      child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xFF141824),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white.withOpacity(0.85), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(0.55),
-              blurRadius: 12,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(14.5),
-          child: InkWell(
-            onTap: onTap,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (bannerFile != null)
-                  Image.file(
-                    bannerFile,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => _buildCategoryBannerFallback(fallbackIcon, accentColor),
-                  )
-                else
-                  _buildCategoryBannerFallback(fallbackIcon, accentColor),
-
-                // Bottom dark gradient + title + count badge
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(10, 26, 10, 10),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          Colors.transparent,
-                          Colors.black.withOpacity(0.82),
-                          const Color(0xFF0B0E17).withOpacity(0.97),
-                        ],
-                      ),
-                    ),
-                    child: Column(
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: const Color(0xFF14141E),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withOpacity(0.88), width: 1.5),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.65),
+            blurRadius: 14,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12.5),
+        child: InkWell(
+          onTap: onTap,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(
+                height: 154,
+                child: bannerFile != null
+                    ? Image.file(
+                        bannerFile,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) =>
+                            _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                      )
+                    : _buildCategoryBannerFallback(fallbackIcon, accentColor),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Color(0xFF1C1C2B), Color(0xFF12121C)],
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        Icon(fallbackIcon, color: accentColor, size: 19),
+                        const SizedBox(width: 8),
                         Text(
                           title,
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 15.5,
                             fontWeight: FontWeight.w900,
-                            letterSpacing: 1.3,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2.5),
-                          decoration: BoxDecoration(
-                            color: accentColor.withOpacity(0.18),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: accentColor.withOpacity(0.55), width: 0.9),
-                          ),
-                          child: Text(
-                            subtitle,
-                            style: TextStyle(
-                              color: accentColor,
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.bold,
-                            ),
+                            letterSpacing: 1.4,
                           ),
                         ),
                       ],
                     ),
-                  ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: accentColor.withOpacity(0.16),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: accentColor.withOpacity(0.55), width: 0.9),
+                      ),
+                      child: Text(
+                        subtitle,
+                        style: TextStyle(
+                          color: accentColor,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -3035,7 +3073,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     }
                   });
                 } else {
-                  _openWatchFolderDetail(group.info.relativePath);
+                  _openWatchFolderDetail(group);
                 }
               },
               onLongPress: () {
@@ -3699,11 +3737,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 class _WatchFolderGroup {
   final CachedFolderInfo info;
   final List<DownloadItem> files;
+  final Set<String> extraRelPaths;
 
   _WatchFolderGroup({
     required this.info,
     required this.files,
-  });
+    Set<String>? extraRelPaths,
+  }) : extraRelPaths = extraRelPaths ?? <String>{};
 
   int get totalBytes => files.fold<int>(0, (sum, f) => sum + f.sizeBytes);
 }
