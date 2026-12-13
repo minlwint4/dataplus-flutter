@@ -3213,7 +3213,7 @@ class OfflineCacheService {
   }
 
   CachedFolderInfo _buildFolderInfoFromPosterRel(String posterRel, String fallbackFileName) {
-    String cleanPoster = posterRel.replaceAll('\', '/').trim();
+    String cleanPoster = posterRel.replaceAll('\\', '/').trim();
     while (cleanPoster.startsWith('/')) {
       cleanPoster = cleanPoster.substring(1);
     }
@@ -3339,8 +3339,7 @@ class OfflineCacheService {
 
   String _decodeHtmlEntities(String input) {
     var out = input
-        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '
-')
+        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
         .replaceAll(RegExp(r'<[^>]+>'), '')
         .replaceAll('&amp;', '&')
         .replaceAll('&lt;', '<')
@@ -3363,7 +3362,7 @@ class OfflineCacheService {
   /// Extracts the cached synopsis / review text from `/folder/<relativePath>`
   /// stored in `pages/*.json` or `cache.dpk`. Returns `null` if unavailable.
   Future<String?> getCachedFolderReview(String relativePath) async {
-    final cleanRel = relativePath.replaceAll('\', '/').trim();
+    final cleanRel = relativePath.replaceAll('\\', '/').trim();
     if (cleanRel.isEmpty) return null;
 
     if (_resolvedReviewCache.containsKey(cleanRel)) {
@@ -3399,7 +3398,7 @@ class OfflineCacheService {
 
       if (htmlStr != null && htmlStr.isNotEmpty) {
         final match = RegExp(
-          r'<div[^>]*class="[^"]*review-text[^"]*"[^>]*>([\s\S]*?)</div>',
+          r'<div[^>]*class="[^"]*\breview-text\b[^"]*"[^>]*>([\s\S]*?)</div>',
           caseSensitive: false,
         ).firstMatch(htmlStr);
         if (match != null) {
