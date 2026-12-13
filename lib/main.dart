@@ -225,6 +225,7 @@ class MainNavigationScreen extends StatefulWidget {
 class _MainNavigationScreenState extends State<MainNavigationScreen>
     with WidgetsBindingObserver {
   final DownloadEngine _engine = DownloadEngine();
+  final ValueNotifier<int> _watchHomeResetTrigger = ValueNotifier<int>(0);
   int _currentIndex = 0;
 
   @override
@@ -246,6 +247,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   void dispose() {
     _engine.activeTab.removeListener(_onEngineTabChanged);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
+    _watchHomeResetTrigger.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -260,10 +262,13 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     }
   }
 
-  void _selectTab(int index, {bool syncEngine = true}) {
+  void _selectTab(int index, {bool syncEngine = true, bool resetWatchHome = false}) {
     final clamped = index.clamp(0, 2);
     if (_currentIndex != clamped) {
       setState(() => _currentIndex = clamped);
+    }
+    if (clamped == 2 && resetWatchHome) {
+      _watchHomeResetTrigger.value++;
     }
     if (syncEngine) {
       if (clamped == 1 && _engine.activeTab.value != 'Queue') {
@@ -405,7 +410,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => _selectTab(index),
+        onTap: () => _selectTab(index, resetWatchHome: index == 2),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOutCubic,
@@ -535,6 +540,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
               DownloaderScreen(
                 mode: DownloaderTabMode.watch,
                 isActiveTab: _currentIndex == 2,
+                resetToHomeNotifier: _watchHomeResetTrigger,
               ),
             ],
           ),
