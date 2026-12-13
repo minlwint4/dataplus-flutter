@@ -1062,45 +1062,80 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Column(
+                  ValueListenableBuilder<bool>(
+                    valueListenable: OfflineCacheService.instance.onlineNotifier,
+                    builder: (_, isOnline, __) {
+                      final canClearCache = isOnline && OfflineCacheService.instance.isOnline;
+                      return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text("Offline Cache", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
-                          Text(
-                            isLoadingCacheSize ? "စစ်နေသည်..." : _formatBytes(cacheBytes),
-                            style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.w600),
-                          ),
-                        ],
-                      ),
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          side: const BorderSide(color: Color(0xFFF59E0B)),
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                          minimumSize: Size.zero,
-                        ),
-                        onPressed: () async {
-                          setModalState(() {
-                            cacheBytes = 0;
-                            isLoadingCacheSize = false;
-                          });
-                          await OfflineCacheService.instance.clearOfflineCache(resyncAfter: true);
-                          if (mounted) {
-                            ScaffoldMessenger.of(this.context).showSnackBar(
-                              const SnackBar(
-                                content: Text("✅ Cache ရှင်းပြီးပါပြီ — Offline Sync ပြန်စတင်နေပါသည်"),
-                                backgroundColor: Color(0xFF238636),
-                                duration: Duration(seconds: 2),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text("Offline Cache", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                                  Text(
+                                    isLoadingCacheSize ? "စစ်နေသည်..." : _formatBytes(cacheBytes),
+                                    style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.w600),
+                                  ),
+                                ],
                               ),
-                            );
-                          }
-                        },
-                        icon: const Icon(Icons.cleaning_services_rounded, size: 13, color: Color(0xFFFBBF24)),
-                        label: const Text("Cache ရှင်းမည်", style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.bold)),
-                      ),
-                    ],
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  side: BorderSide(
+                                    color: canClearCache ? const Color(0xFFF59E0B) : const Color(0xFF484F58),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                  minimumSize: Size.zero,
+                                ),
+                                onPressed: canClearCache
+                                    ? () async {
+                                        if (!OfflineCacheService.instance.isOnline) return;
+                                        setModalState(() {
+                                          cacheBytes = 0;
+                                          isLoadingCacheSize = false;
+                                        });
+                                        await OfflineCacheService.instance.clearOfflineCache(resyncAfter: true);
+                                        if (mounted) {
+                                          ScaffoldMessenger.of(this.context).showSnackBar(
+                                            const SnackBar(
+                                              content: Text("✅ Cache ရှင်းပြီးပါပြီ — Offline Sync ပြန်စတင်နေပါသည်"),
+                                              backgroundColor: Color(0xFF238636),
+                                              duration: Duration(seconds: 2),
+                                            ),
+                                          );
+                                        }
+                                      }
+                                    : null,
+                                icon: Icon(
+                                  canClearCache ? Icons.cleaning_services_rounded : Icons.lock_outline_rounded,
+                                  size: 13,
+                                  color: canClearCache ? const Color(0xFFFBBF24) : const Color(0xFF6E7681),
+                                ),
+                                label: Text(
+                                  "Cache ရှင်းမည်",
+                                  style: TextStyle(
+                                    color: canClearCache ? const Color(0xFFFBBF24) : const Color(0xFF6E7681),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (!canClearCache)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 5),
+                              child: Text(
+                                "🔒 Offline ဖြစ်နေပါသည် — ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Cache ရှင်းနိုင်ပါမည်",
+                                style: TextStyle(color: Color(0xFF8B949E), fontSize: 10.5),
+                              ),
+                            ),
+                        ],
+                      );
+                    },
                   ),
                   const Divider(color: Color(0xFF30363D), height: 18),
                   Row(
