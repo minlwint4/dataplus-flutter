@@ -35,6 +35,8 @@ class OfflineCacheService {
   final Map<String, String> _copiedPathPosterMap = {};
   final List<_ManifestPosterEntry> _manifestPosterEntries = [];
   final Map<String, File?> _resolvedPosterCache = {};
+  final Map<String, CachedFolderInfo> _resolvedFolderCache = {};
+  final Map<String, String?> _resolvedReviewCache = {};
   Directory? _cacheRoot;
   Directory? _pagesDir;
   Directory? _postersDir;
@@ -2738,6 +2740,8 @@ class OfflineCacheService {
     _copiedPathPosterMap.clear();
     _manifestPosterEntries.clear();
     _resolvedPosterCache.clear();
+    _resolvedFolderCache.clear();
+    _resolvedReviewCache.clear();
     _posterIndexLoaded = false;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
@@ -3102,6 +3106,7 @@ class OfflineCacheService {
       _manifestPosterEntries.sort((a, b) => b.normFull.length.compareTo(a.normFull.length));
 
       _resolvedPosterCache.clear();
+      _resolvedFolderCache.clear();
       _posterIndexLoaded = true;
       posterIndexVersion.value = posterIndexVersion.value + 1;
     } catch (_) {
@@ -3186,6 +3191,246 @@ class OfflineCacheService {
     _resolvedPosterCache[lowerKey] = found;
     return found;
   }
+
+  /// Public wrapper to retrieve any cached poster/banner file by relative path
+  /// (e.g. "MOVIES/folder.jpg", "SERIES/folder.jpg", or "MOVIES/Movie/folder.jpg").
+  File? getCachedPosterFileByRelSync(String posterRel) {
+    return _getCachedPosterFileByRel(posterRel);
+  }
+
+  String _cleanFolderDisplayTitle(String raw) {
+    return raw.replaceAll('##', ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  bool _looksLikeSeriesEpisodeName(String fileName) {
+    final lower = fileName.toLowerCase();
+    if (RegExp(
+      r'(?:^|[\s._\-\(\[])(s\d{1,2}\s*e\d{1,3}|ep(?:isode)?[\s._-]*\d{1,3}|e\d{1,3}|part[\s._-]*\d{1,2})(?=$|[\s._\-\)\]])',
+    ).hasMatch(lower)) {
+      return true;
+    }
+    return RegExp(r'[\s._-]+\d{1,3}\.(mp4|mkv|avi|mov|m4v|webm|ts)$').hasMatch(lower);
+  }
+
+  CachedFolderInfo _buildFolderInfoFromPosterRel(String posterRel, String fallbackFileName) {
+    String cleanPoster = posterRel.replaceAll('\', '/').trim();
+    while (cleanPoster.startsWith('/')) {
+      cleanPoster = cleanPoster.substring(1);
+    }
+
+    String relDir = cleanPoster;
+    if (relDir.toLowerCase().endsWith('/folder.jpg')) {
+      relDir = relDir.substring(0, relDir.length - '/folder.jpg'.length);
+    } else if (relDir.contains('/')) {
+      relDir = relDir.substring(0, relDir.lastIndexOf('/'));
+    }
+
+    final parts = relDir.split('/').where((s) => s.trim().isNotEmpty).toList();
+    String category = 'MOVIES';
+    if (parts.isNotEmpty) {
+      final top = parts.first.toUpperCase();
+      if (top == 'SERIES') {
+        category = 'SERIES';
+      } else if (top == 'MOVIES') {
+        category = 'MOVIES';
+      } else if (_looksLikeSeriesEpisodeName(fallbackFileName)) {
+        category = 'SERIES';
+      }
+    }
+
+    // If nested season folder (e.g. SERIES/Show/Season 1), keep show-level folder for grouping
+    String groupRel = relDir;
+    if (parts.length >= 3 &&
+        RegExp(r'^(season[\s._-]*\d+|s\d{1,2}|part[\s._-]*\d+)$', caseSensitive: false)
+            .hasMatch(parts.last.trim())) {
+      groupRel = parts.sublist(0, parts.length - 1).join('/');
+    }
+
+    final rawTitle = groupRel.contains('/') ? groupRel.split('/').last : groupRel;
+    final displayTitle = _cleanFolderDisplayTitle(
+      rawTitle.isNotEmpty ? rawTitle : _deriveTitleFromFileName(fallbackFileName),
+    );
+    final effectivePoster = cleanPoster.isNotEmpty ? cleanPoster : '$groupRel/folder.jpg';
+
+    return CachedFolderInfo(
+      relativePath: groupRel.isNotEmpty ? groupRel : '$category/$displayTitle',
+      category: category,
+      displayName: displayTitle,
+      posterRel: effectivePoster,
+    );
+  }
+
+  String _deriveTitleFromFileName(String fileName) {
+    String s = fileName.replaceAll(RegExp(r'\.(mp4|mkv|avi|mov|webm|flv|ts|wmv|m4v|3gp|mpg|mpeg)$', caseSensitive: false), '');
+    s = s.replaceAll('##', ' ');
+    s = s.replaceAll(
+      RegExp(
+        r'(?:^|[\s._\-\(\[])(s\d{1,2}\s*e\d{1,3}|ep(?:isode)?[\s._-]*\d{1,3}|e\d{1,3}|part[\s._-]*\d{1,2}|1080p|720p|480p|360p|2160p|4k|web-?dl|bluray|hdrip|mmsub|mm\s*sub)(?=$|[\s._\-\)\]]).*$',
+        caseSensitive: false,
+      ),
+      '',
+    );
+    s = s.replaceAll(RegExp(r'[\s._-]+\d{1,3}\s*$'), '');
+    s = s.replaceAll(RegExp(r'[_\.]+'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+    return s.isNotEmpty ? s : fileName;
+  }
+
+  /// Resolves the Movie or Series folder info (category, relativePath, title, poster)
+  /// for a downloaded video file using offline cache maps & manifest.
+  CachedFolderInfo resolveFolderInfoForFileSync(String fileName) {
+    final lowerKey = fileName.trim().toLowerCase();
+    final cached = _resolvedFolderCache[lowerKey];
+    if (cached != null) return cached;
+
+    String? matchedPosterRel = _thumbMap[lowerKey] ?? _copiedPathPosterMap[lowerKey];
+
+    if (matchedPosterRel == null && _manifestPosterEntries.isNotEmpty) {
+      final fFull = _normalizeNameForMatch(fileName);
+      final fNoEp = _normalizeNameForMatch(fileName, stripEpisode: true);
+      final fNoEpYear = _normalizeNameForMatch(fileName, stripEpisode: true, stripYear: true);
+
+      for (final e in _manifestPosterEntries) {
+        if ((e.normFull.isNotEmpty && (fFull == e.normFull || fNoEp == e.normFull)) ||
+            (e.normNoYear.isNotEmpty && (fNoEp == e.normNoYear || fNoEpYear == e.normNoYear))) {
+          matchedPosterRel = e.posterRel;
+          break;
+        }
+      }
+
+      if (matchedPosterRel == null) {
+        bool boundaryMatch(String haystack, String needle) {
+          if (needle.length < 4 || haystack.length < needle.length) return false;
+          if (haystack == needle) return true;
+          if (haystack.startsWith('$needle ')) return true;
+          return haystack.contains(' $needle ') || haystack.endsWith(' $needle');
+        }
+
+        for (final e in _manifestPosterEntries) {
+          if (boundaryMatch(fFull, e.normFull) ||
+              boundaryMatch(fNoEp, e.normFull) ||
+              boundaryMatch(fNoEp, e.normNoYear) ||
+              boundaryMatch(fNoEpYear, e.normNoYear) ||
+              (fNoEpYear.length >= 4 && boundaryMatch(e.normNoYear, fNoEpYear))) {
+            matchedPosterRel = e.posterRel;
+            break;
+          }
+        }
+      }
+    }
+
+    late final CachedFolderInfo info;
+    if (matchedPosterRel != null && matchedPosterRel.isNotEmpty) {
+      info = _buildFolderInfoFromPosterRel(matchedPosterRel, fileName);
+    } else {
+      final isSeries = _looksLikeSeriesEpisodeName(fileName);
+      final category = isSeries ? 'SERIES' : 'MOVIES';
+      final title = _deriveTitleFromFileName(fileName);
+      info = CachedFolderInfo(
+        relativePath: '$category/$title',
+        category: category,
+        displayName: title,
+        posterRel: '$category/$title/folder.jpg',
+      );
+    }
+
+    _resolvedFolderCache[lowerKey] = info;
+    return info;
+  }
+
+  String _decodeHtmlEntities(String input) {
+    var out = input
+        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '
+')
+        .replaceAll(RegExp(r'<[^>]+>'), '')
+        .replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&apos;', "'")
+        .replaceAll('&nbsp;', ' ');
+    out = out.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '');
+      return code != null ? String.fromCharCode(code) : m.group(0)!;
+    });
+    out = out.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final code = int.tryParse(m.group(1) ?? '', radix: 16);
+      return code != null ? String.fromCharCode(code) : m.group(0)!;
+    });
+    return out.trim();
+  }
+
+  /// Extracts the cached synopsis / review text from `/folder/<relativePath>`
+  /// stored in `pages/*.json` or `cache.dpk`. Returns `null` if unavailable.
+  Future<String?> getCachedFolderReview(String relativePath) async {
+    final cleanRel = relativePath.replaceAll('\', '/').trim();
+    if (cleanRel.isEmpty) return null;
+
+    if (_resolvedReviewCache.containsKey(cleanRel)) {
+      return _resolvedReviewCache[cleanRel];
+    }
+
+    try {
+      if (_cacheRoot == null || _pagesDir == null) {
+        await _initDirectories();
+      }
+      final routeUri = Uri(path: '/folder/$cleanRel');
+      final normRoute = _normalizeRouteKey(routeUri);
+      final cacheKey = _hashKey(normRoute);
+      String? htmlStr;
+
+      final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
+      if (await cacheFile.exists()) {
+        try {
+          final raw = jsonDecode(await cacheFile.readAsString());
+          if (raw is Map && raw['body'] != null) {
+            htmlStr = raw['body'].toString();
+          }
+        } catch (_) {}
+      }
+
+      if ((htmlStr == null || htmlStr.isEmpty) && _dpkPageIndex.containsKey(normRoute)) {
+        final entry = _dpkPageIndex[normRoute]!;
+        final bytes = await _readDpkSlice(entry);
+        if (bytes != null && bytes.isNotEmpty) {
+          htmlStr = utf8.decode(bytes, allowMalformed: true);
+        }
+      }
+
+      if (htmlStr != null && htmlStr.isNotEmpty) {
+        final match = RegExp(
+          r'<div[^>]*class="[^"]*review-text[^"]*"[^>]*>([\s\S]*?)</div>',
+          caseSensitive: false,
+        ).firstMatch(htmlStr);
+        if (match != null) {
+          final cleaned = _decodeHtmlEntities(match.group(1) ?? '');
+          if (cleaned.isNotEmpty &&
+              cleaned.toLowerCase() != 'no review available.' &&
+              cleaned.toLowerCase() != 'no review available') {
+            _resolvedReviewCache[cleanRel] = cleaned;
+            return cleaned;
+          }
+        }
+      }
+    } catch (_) {}
+
+    _resolvedReviewCache[cleanRel] = null;
+    return null;
+  }
+}
+
+class CachedFolderInfo {
+  final String relativePath;
+  final String category; // 'MOVIES' or 'SERIES'
+  final String displayName;
+  final String posterRel;
+
+  const CachedFolderInfo({
+    required this.relativePath,
+    required this.category,
+    required this.displayName,
+    required this.posterRel,
+  });
 }
 
 class _ManifestPosterEntry {
