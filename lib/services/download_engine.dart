@@ -56,7 +56,7 @@ class DownloadEngine extends ChangeNotifier {
     updateStorageInfo();
   }
 
-  static const String internalDownloadPath = '/storage/emulated/0/Download/DataPlus';
+  static const String internalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
 
   /// Natural alphanumeric comparator so "Ep 2.mp4" comes before "Ep 10.mp4".
   static final RegExp _naturalTokenRegex = RegExp(r'(\d+|\D+)');
@@ -81,7 +81,7 @@ class DownloadEngine extends ChangeNotifier {
     }
     return aTokens.length.compareTo(bTokens.length);
   }
-  static const String legacyInternalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
+  static const String legacyInternalDownloadPath = '/storage/emulated/0/Download/DataPlus';
   static const Set<String> _allowedFinishedExtensions = {
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
     '.wmv', '.m4v', '.3gp', '.mpg', '.mpeg', '.mp3', '.m4a', '.apk',
@@ -114,7 +114,7 @@ class DownloadEngine extends ChangeNotifier {
 
   String get currentActivePath {
     if (storageTarget == 'sdcard' && isSdAvailable && sdDownloadPath.isNotEmpty) {
-      return '$sdDownloadPath/Download/DataPlus';
+      return '$sdDownloadPath/Download/.Dataplus';
     }
     return internalDownloadPath;
   }
@@ -125,8 +125,8 @@ class DownloadEngine extends ChangeNotifier {
       legacyInternalDownloadPath,
     ];
     if (isSdAvailable && sdDownloadPath.isNotEmpty) {
-      paths.add('$sdDownloadPath/Download/DataPlus');
       paths.add('$sdDownloadPath/Download/.Dataplus');
+      paths.add('$sdDownloadPath/Download/DataPlus');
     }
     return paths;
   }
@@ -196,12 +196,12 @@ class DownloadEngine extends ChangeNotifier {
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    // DataPlus ဖိုဒါ (Internal / SD) ထဲတွင် အရင်ဗားရှင်းမှ ကျန်ခဲ့သော .nomedia ရှိပါက ဖျက်ပေးမည်
-    if (path.endsWith('/DataPlus')) {
+    // .Dataplus ဖိုဒါ (Internal / SD) ထဲတွင် Gallery ၌ မပေါ်စေရန် .nomedia အမြဲထည့်ထားမည်
+    if (path.toLowerCase().endsWith('/.dataplus')) {
       final noMedia = File('${dir.path}/.nomedia');
-      if (await noMedia.exists()) {
+      if (!await noMedia.exists()) {
         try {
-          await noMedia.delete();
+          await noMedia.writeAsString('');
         } catch (_) {}
       }
     }
@@ -226,12 +226,12 @@ class DownloadEngine extends ChangeNotifier {
 
         await _ensureDownloadDirectory(currentActivePath);
         if (isSdAvailable && sdDownloadPath.isNotEmpty) {
-          final sdDataPlus = Directory('$sdDownloadPath/Download/DataPlus');
-          if (await sdDataPlus.exists()) {
-            final sdNoMedia = File('${sdDataPlus.path}/.nomedia');
-            if (await sdNoMedia.exists()) {
+          final sdHiddenDir = Directory('$sdDownloadPath/Download/.Dataplus');
+          if (await sdHiddenDir.exists()) {
+            final sdNoMedia = File('${sdHiddenDir.path}/.nomedia');
+            if (!await sdNoMedia.exists()) {
               try {
-                await sdNoMedia.delete();
+                await sdNoMedia.writeAsString('');
               } catch (_) {}
             }
           }
@@ -247,33 +247,35 @@ class DownloadEngine extends ChangeNotifier {
 
     bool hasNew = false;
     for (var path in paths) {
-      final dir = Directory(path);
-      if (await dir.exists()) {
-        final files = dir.listSync();
-        for (var f in files) {
-          if (f is File) {
-            final name = f.path.split('/').last;
-            if (!_isAllowedFinishedFile(name)) {
-              continue;
-            }
+      try {
+        final dir = Directory(path);
+        if (await dir.exists()) {
+          final files = dir.listSync();
+          for (var f in files) {
+            if (f is File) {
+              final name = f.path.split('/').last;
+              if (!_isAllowedFinishedFile(name)) {
+                continue;
+              }
 
-            if (!downloads.any((d) => d.name.toLowerCase() == name.toLowerCase() && d.status == 'finished')) {
-              final stat = f.statSync();
-              downloads.add(DownloadItem(
-                url: 'local_file',
-                name: name,
-                status: 'finished',
-                progress: 1.0,
-                sizeBytes: stat.size,
-                speed: 'COMPLETE ✅',
-                date: "${stat.modified.hour}:${stat.modified.minute.toString().padLeft(2, '0')}",
-                savePath: path,
-              ));
-              hasNew = true;
+              if (!downloads.any((d) => d.name.toLowerCase() == name.toLowerCase() && d.status == 'finished')) {
+                final stat = f.statSync();
+                downloads.add(DownloadItem(
+                  url: 'local_file',
+                  name: name,
+                  status: 'finished',
+                  progress: 1.0,
+                  sizeBytes: stat.size,
+                  speed: 'COMPLETE ✅',
+                  date: "${stat.modified.hour}:${stat.modified.minute.toString().padLeft(2, '0')}",
+                  savePath: path,
+                ));
+                hasNew = true;
+              }
             }
           }
         }
-      }
+      } catch (_) {}
     }
     if (hasNew) notifyListeners();
   }
