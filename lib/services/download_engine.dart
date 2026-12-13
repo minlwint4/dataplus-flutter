@@ -56,7 +56,7 @@ class DownloadEngine extends ChangeNotifier {
     updateStorageInfo();
   }
 
-  static const String internalDownloadPath = '/storage/emulated/0/Download/.Dataplus';
+  static const String internalDownloadPath = '/storage/emulated/0/Download/.Dataplus/.videos';
 
   /// Natural alphanumeric comparator so "Ep 2.mp4" comes before "Ep 10.mp4".
   static final RegExp _naturalTokenRegex = RegExp(r'(\d+|\D+)');
@@ -81,6 +81,7 @@ class DownloadEngine extends ChangeNotifier {
     }
     return aTokens.length.compareTo(bTokens.length);
   }
+  static const String legacyHiddenInternalPath = '/storage/emulated/0/Download/.Dataplus';
   static const String legacyInternalDownloadPath = '/storage/emulated/0/Download/DataPlus';
   static const Set<String> _allowedFinishedExtensions = {
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
@@ -112,23 +113,39 @@ class DownloadEngine extends ChangeNotifier {
   int freeSdBytes = 0;
   int totalSdBytes = 0;
 
+  String get _cleanSdBase {
+    final p = sdDownloadPath.trim();
+    return p.endsWith('/') ? p.substring(0, p.length - 1) : p;
+  }
+
   String get currentActivePath {
-    if (storageTarget == 'sdcard' && isSdAvailable && sdDownloadPath.isNotEmpty) {
-      return '$sdDownloadPath/Download/.Dataplus';
+    if (storageTarget == 'sdcard' && isSdAvailable && _cleanSdBase.isNotEmpty) {
+      return '$_cleanSdBase/Download/.Dataplus/.videos';
     }
     return internalDownloadPath;
   }
 
   List<String> get allSearchPaths {
-    final paths = <String>[
+    final paths = <String>{
       internalDownloadPath,
+      legacyHiddenInternalPath,
       legacyInternalDownloadPath,
-    ];
-    if (isSdAvailable && sdDownloadPath.isNotEmpty) {
-      paths.add('$sdDownloadPath/Download/.Dataplus');
-      paths.add('$sdDownloadPath/Download/DataPlus');
+    };
+    if (isSdAvailable && _cleanSdBase.isNotEmpty) {
+      paths.add('$_cleanSdBase/Download/.Dataplus/.videos');
+      paths.add('$_cleanSdBase/Download/.Dataplus');
+      paths.add('$_cleanSdBase/Download/DataPlus');
+
+      // Also scan SD card root Download folders if readable (legacy / manual copies)
+      final androidDataIdx = _cleanSdBase.indexOf('/Android/data/');
+      if (androidDataIdx > 0) {
+        final sdRoot = _cleanSdBase.substring(0, androidDataIdx);
+        paths.add('$sdRoot/Download/.Dataplus/.videos');
+        paths.add('$sdRoot/Download/.Dataplus');
+        paths.add('$sdRoot/Download/DataPlus');
+      }
     }
-    return paths;
+    return paths.toList();
   }
 
   bool _isAllowedFinishedFile(String name) {
@@ -191,19 +208,28 @@ class DownloadEngine extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> _ensureNoMediaFile(Directory dir) async {
+    try {
+      if (!await dir.exists()) return;
+      final noMedia = File('${dir.path}/.nomedia');
+      if (!await noMedia.exists()) {
+        await noMedia.writeAsString('');
+      }
+    } catch (_) {}
+  }
+
   Future<void> _ensureDownloadDirectory(String path) async {
     final dir = Directory(path);
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    // .Dataplus ဖိုဒါ (Internal / SD) ထဲတွင် Gallery ၌ မပေါ်စေရန် .nomedia အမြဲထည့်ထားမည်
-    if (path.toLowerCase().endsWith('/.dataplus')) {
-      final noMedia = File('${dir.path}/.nomedia');
-      if (!await noMedia.exists()) {
-        try {
-          await noMedia.writeAsString('');
-        } catch (_) {}
-      }
+    // .Dataplus နှင့် .Dataplus/.videos (Internal / SD) နှစ်ခုလုံးတွင် Gallery ၌ မပေါ်စေရန် .nomedia ထည့်ထားမည်
+    final lowerPath = path.toLowerCase();
+    if (lowerPath.endsWith('/.dataplus/.videos')) {
+      await _ensureNoMediaFile(dir.parent);
+      await _ensureNoMediaFile(dir);
+    } else if (lowerPath.endsWith('/.dataplus')) {
+      await _ensureNoMediaFile(dir);
     }
   }
 
@@ -225,15 +251,14 @@ class DownloadEngine extends ChangeNotifier {
         }
 
         await _ensureDownloadDirectory(currentActivePath);
-        if (isSdAvailable && sdDownloadPath.isNotEmpty) {
-          final sdHiddenDir = Directory('$sdDownloadPath/Download/.Dataplus');
-          if (await sdHiddenDir.exists()) {
-            final sdNoMedia = File('${sdHiddenDir.path}/.nomedia');
-            if (!await sdNoMedia.exists()) {
-              try {
-                await sdNoMedia.writeAsString('');
-              } catch (_) {}
-            }
+        if (isSdAvailable && _cleanSdBase.isNotEmpty) {
+          final sdHiddenRoot = Directory('$_cleanSdBase/Download/.Dataplus');
+          final sdVideosDir = Directory('$_cleanSdBase/Download/.Dataplus/.videos');
+          if (await sdHiddenRoot.exists()) {
+            await _ensureNoMediaFile(sdHiddenRoot);
+          }
+          if (await sdVideosDir.exists()) {
+            await _ensureNoMediaFile(sdVideosDir);
           }
         }
         await _scanLocalFiles();
