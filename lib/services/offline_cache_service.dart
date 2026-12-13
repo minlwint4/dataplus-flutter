@@ -3212,16 +3212,61 @@ class OfflineCacheService {
     return RegExp(r'[\s._-]+\d{1,3}\.(mp4|mkv|avi|mov|m4v|webm|ts)$').hasMatch(lower);
   }
 
-  CachedFolderInfo _buildFolderInfoFromPosterRel(String posterRel, String fallbackFileName) {
-    String cleanPoster = posterRel.replaceAll('\\', '/').trim();
-    while (cleanPoster.startsWith('/')) {
-      cleanPoster = cleanPoster.substring(1);
+  String _stripMediaRootPreserveCase(String rawPath) {
+    String p = rawPath.trim();
+    // Strip /api/poster?path=... wrapper if present
+    final qIdx = p.indexOf('path=');
+    if (qIdx != -1 && (p.startsWith('/api/') || p.startsWith('http'))) {
+      p = p.substring(qIdx + 5);
+      final amp = p.indexOf('&');
+      if (amp != -1) p = p.substring(0, amp);
     }
+    for (int i = 0; i < 2; i++) {
+      if (p.contains('%')) {
+        try {
+          final dec = Uri.decodeComponent(p);
+          if (dec == p) break;
+          p = dec;
+        } catch (_) {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    p = p.replaceAll('\\', '/').trim();
+    while (p.contains('//')) {
+      p = p.replaceAll('//', '/');
+    }
+    while (p.startsWith('/')) {
+      p = p.substring(1);
+    }
+    // Strip drive/media root prefixes like F:/MEDIA/MOVIES/... or D:/media/SERIES/...
+    final lower = p.toLowerCase();
+    final mIdx = lower.indexOf('/movies/');
+    if (mIdx != -1) {
+      p = p.substring(mIdx + 1);
+    } else {
+      final sIdx = lower.indexOf('/series/');
+      if (sIdx != -1) {
+        p = p.substring(sIdx + 1);
+      }
+    }
+    return p.trim();
+  }
+
+  CachedFolderInfo _buildFolderInfoFromPosterRel(String posterRel, String fallbackFileName) {
+    final String cleanPoster = _stripMediaRootPreserveCase(posterRel);
 
     String relDir = cleanPoster;
-    if (relDir.toLowerCase().endsWith('/folder.jpg')) {
-      relDir = relDir.substring(0, relDir.length - '/folder.jpg'.length);
-    } else if (relDir.contains('/')) {
+    final lowerRel = relDir.toLowerCase();
+    if (lowerRel.endsWith('/folder.jpg') ||
+        lowerRel.endsWith('/folder.jpeg') ||
+        lowerRel.endsWith('/folder.png') ||
+        lowerRel.endsWith('/folder.webp')) {
+      relDir = relDir.substring(0, relDir.lastIndexOf('/'));
+    } else if (relDir.contains('/') &&
+        RegExp(r'\.(jpg|jpeg|png|webp|mp4|mkv|avi|mov|m4v)$', caseSensitive: false).hasMatch(relDir)) {
       relDir = relDir.substring(0, relDir.lastIndexOf('/'));
     }
 
@@ -3239,6 +3284,7 @@ class OfflineCacheService {
     }
 
     // If nested season folder (e.g. SERIES/Show/Season 1), keep show-level folder for grouping
+    // while remembering the raw relDir as well for review lookup
     String groupRel = relDir;
     if (parts.length >= 3 &&
         RegExp(r'^(season[\s._-]*\d+|s\d{1,2}|part[\s._-]*\d+)$', caseSensitive: false)
@@ -3257,6 +3303,7 @@ class OfflineCacheService {
       category: category,
       displayName: displayTitle,
       posterRel: effectivePoster,
+      rawSubfolderPath: (relDir.isNotEmpty && relDir != groupRel) ? relDir : null,
     );
   }
 
@@ -3359,61 +3406,216 @@ class OfflineCacheService {
     return out.trim();
   }
 
-  /// Extracts the cached synopsis / review text from `/folder/<relativePath>`
-  /// stored in `pages/*.json` or `cache.dpk`. Returns `null` if unavailable.
-  Future<String?> getCachedFolderReview(String relativePath) async {
-    final cleanRel = relativePath.replaceAll('\\', '/').trim();
-    if (cleanRel.isEmpty) return null;
+  String? _extractReviewFromHtml(String htmlStr) {
+    if (htmlStr.isEmpty) return null;
+    final patterns = [
+      RegExp(
+        r'''<div[^>]*class=["'][^"']*\breview-text\b[^"']*["'][^>]*>([\s\S]*?)</div>''',
+        caseSensitive: false,
+      ),
+      RegExp(
+        r'''<p[^>]*class=["'][^"']*\breview-text\b[^"']*["'][^>]*>([\s\S]*?)</p>''',
+        caseSensitive: false,
+      ),
+    ];
+    for (final re in patterns) {
+      final match = re.firstMatch(htmlStr);
+      if (match != null) {
+        final cleaned = _decodeHtmlEntities(match.group(1) ?? '');
+        if (cleaned.isNotEmpty &&
+            cleaned.toLowerCase() != 'no review available.' &&
+            cleaned.toLowerCase() != 'no review available') {
+          return cleaned;
+        }
+      }
+    }
+    return null;
+  }
 
-    if (_resolvedReviewCache.containsKey(cleanRel)) {
-      return _resolvedReviewCache[cleanRel];
+  Future<String?> _readCachedPageBodyByNormRoute(String normRoute) async {
+    if (normRoute.isEmpty) return null;
+    final cacheKey = _hashKey(normRoute);
+    if (_pagesDir != null) {
+      final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
+      if (await cacheFile.exists()) {
+        try {
+          final raw = jsonDecode(await cacheFile.readAsString());
+          if (raw is Map && raw['body'] != null) {
+            final body = raw['body'].toString();
+            if (body.isNotEmpty) return body;
+          }
+        } catch (_) {}
+      }
+    }
+    final dpkEntry = _dpkPageIndex[normRoute];
+    if (dpkEntry != null) {
+      final bytes = await _readDpkSlice(dpkEntry);
+      if (bytes != null && bytes.isNotEmpty) {
+        return utf8.decode(bytes, allowMalformed: true);
+      }
+    }
+    return null;
+  }
+
+  String _makeNormalizedFolderRoute(String relPath) {
+    String clean = _stripMediaRootPreserveCase(relPath);
+    while (clean.endsWith('/')) {
+      clean = clean.substring(0, clean.length - 1);
+    }
+    return '/folder/${clean.toLowerCase()}';
+  }
+
+  /// Extracts the cached synopsis / review text for a Movie or Series folder from:
+  /// 1) Exact `pages/*.json` & `cache.dpk` route
+  /// 2) Fuzzy normalized title match across `_dpkPageIndex` keys
+  /// 3) Cached `/api/folders/all` JSON (`description` / `review`)
+  /// 4) Live server fallback if online
+  Future<String?> getCachedFolderReview(
+    String relativePath, {
+    List<String> extraRelPaths = const [],
+    String? displayNameHint,
+    String? categoryHint,
+  }) async {
+    final primaryRel = _stripMediaRootPreserveCase(relativePath);
+    if (primaryRel.isEmpty) return null;
+
+    final cacheLookupKey = primaryRel.toLowerCase();
+    final cachedHit = _resolvedReviewCache[cacheLookupKey];
+    if (cachedHit != null && cachedHit.isNotEmpty) {
+      return cachedHit;
     }
 
     try {
       if (_cacheRoot == null || _pagesDir == null) {
         await _initDirectories();
       }
-      final routeUri = Uri(path: '/folder/$cleanRel');
-      final normRoute = _normalizeRouteKey(routeUri);
-      final cacheKey = _hashKey(normRoute);
-      String? htmlStr;
+      if (_dpkPageIndex.isEmpty && await _dpkFile.exists()) {
+        await _loadDpkIndex();
+      }
 
-      final cacheFile = File('${_pagesDir!.path}/$cacheKey.json');
-      if (await cacheFile.exists()) {
+      // Build deduplicated candidate normalized routes
+      final candidateRoutes = <String>[];
+      void addCandidateRel(String rel) {
+        final c = _stripMediaRootPreserveCase(rel);
+        if (c.isEmpty) return;
+        final nr = _makeNormalizedFolderRoute(c);
+        if (!candidateRoutes.contains(nr)) candidateRoutes.add(nr);
+        final uriNorm = _normalizeRouteKey(Uri(path: '/folder/$c'));
+        if (!candidateRoutes.contains(uriNorm)) candidateRoutes.add(uriNorm);
+      }
+
+      addCandidateRel(primaryRel);
+      for (final extra in extraRelPaths) {
+        addCandidateRel(extra);
+      }
+
+      // 1. Direct lookup in pages/*.json and cache.dpk
+      for (final nr in candidateRoutes) {
+        final htmlStr = await _readCachedPageBodyByNormRoute(nr);
+        if (htmlStr != null && htmlStr.isNotEmpty) {
+          final rev = _extractReviewFromHtml(htmlStr);
+          if (rev != null && rev.isNotEmpty) {
+            _resolvedReviewCache[cacheLookupKey] = rev;
+            return rev;
+          }
+        }
+      }
+
+      // 2. Fuzzy title match across all `/folder/...` entries in `_dpkPageIndex`
+      final rawTitle = (displayNameHint != null && displayNameHint.trim().isNotEmpty)
+          ? displayNameHint.trim()
+          : (primaryRel.contains('/') ? primaryRel.split('/').last : primaryRel);
+      final targetNormFull = _normalizeNameForMatch(rawTitle);
+      final targetNormNoYear = _normalizeNameForMatch(rawTitle, stripYear: true);
+      final catPrefix = (categoryHint != null && categoryHint.trim().isNotEmpty)
+          ? '/folder/${categoryHint.trim().toLowerCase()}/'
+          : (primaryRel.toLowerCase().startsWith('series/')
+              ? '/folder/series/'
+              : '/folder/movies/');
+
+      if (_dpkPageIndex.isNotEmpty && (targetNormFull.isNotEmpty || targetNormNoYear.isNotEmpty)) {
+        final List<String> fuzzyKeys = [];
+        for (final k in _dpkPageIndex.keys) {
+          if (!k.startsWith('/folder/')) continue;
+          if (k == '/folder/movies' || k == '/folder/series') continue;
+          final segs = k.substring('/folder/'.length).split('/').where((s) => s.isNotEmpty).toList();
+          if (segs.length < 2) continue;
+          final folderSeg = segs.last;
+          final kFull = _normalizeNameForMatch(folderSeg);
+          final kNoYear = _normalizeNameForMatch(folderSeg, stripYear: true);
+
+          final bool exactHit = (targetNormFull.isNotEmpty && kFull == targetNormFull) ||
+              (targetNormNoYear.isNotEmpty && targetNormNoYear.length >= 3 && kNoYear == targetNormNoYear);
+          if (exactHit) {
+            if (k.startsWith(catPrefix)) {
+              fuzzyKeys.insert(0, k);
+            } else {
+              fuzzyKeys.add(k);
+            }
+          }
+        }
+
+        for (final fk in fuzzyKeys) {
+          if (candidateRoutes.contains(fk)) continue;
+          final htmlStr = await _readCachedPageBodyByNormRoute(fk);
+          if (htmlStr != null && htmlStr.isNotEmpty) {
+            final rev = _extractReviewFromHtml(htmlStr);
+            if (rev != null && rev.isNotEmpty) {
+              _resolvedReviewCache[cacheLookupKey] = rev;
+              return rev;
+            }
+          }
+        }
+      }
+
+      // 3. Fallback: check cached `/api/folders/all` JSON (`description` or `review` field)
+      final foldersJsonStr = await _readCachedPageBodyByNormRoute('/api/folders/all');
+      if (foldersJsonStr != null && foldersJsonStr.isNotEmpty) {
         try {
-          final raw = jsonDecode(await cacheFile.readAsString());
-          if (raw is Map && raw['body'] != null) {
-            htmlStr = raw['body'].toString();
+          final parsed = jsonDecode(foldersJsonStr);
+          if (parsed is List) {
+            final primaryLower = primaryRel.toLowerCase();
+            for (final item in parsed) {
+              if (item is! Map) continue;
+              final itemRel = _stripMediaRootPreserveCase((item['relative_path'] ?? '').toString());
+              final itemName = (item['name'] ?? '').toString();
+              final bool matched = itemRel.toLowerCase() == primaryLower ||
+                  (targetNormFull.isNotEmpty && _normalizeNameForMatch(itemName) == targetNormFull) ||
+                  (targetNormNoYear.isNotEmpty &&
+                      targetNormNoYear.length >= 3 &&
+                      _normalizeNameForMatch(itemName, stripYear: true) == targetNormNoYear);
+              if (matched) {
+                final rawDesc = (item['review'] ?? item['description'] ?? '').toString().trim();
+                if (rawDesc.isNotEmpty &&
+                    rawDesc.toLowerCase() != 'no review available.' &&
+                    rawDesc.toLowerCase() != 'no review available') {
+                  final cleaned = _decodeHtmlEntities(rawDesc);
+                  if (cleaned.isNotEmpty) {
+                    _resolvedReviewCache[cacheLookupKey] = cleaned;
+                    return cleaned;
+                  }
+                }
+              }
+            }
           }
         } catch (_) {}
       }
 
-      if ((htmlStr == null || htmlStr.isEmpty) && _dpkPageIndex.containsKey(normRoute)) {
-        final entry = _dpkPageIndex[normRoute]!;
-        final bytes = await _readDpkSlice(entry);
-        if (bytes != null && bytes.isNotEmpty) {
-          htmlStr = utf8.decode(bytes, allowMalformed: true);
-        }
-      }
-
-      if (htmlStr != null && htmlStr.isNotEmpty) {
-        final match = RegExp(
-          r'<div[^>]*class="[^"]*\breview-text\b[^"]*"[^>]*>([\s\S]*?)</div>',
-          caseSensitive: false,
-        ).firstMatch(htmlStr);
-        if (match != null) {
-          final cleaned = _decodeHtmlEntities(match.group(1) ?? '');
-          if (cleaned.isNotEmpty &&
-              cleaned.toLowerCase() != 'no review available.' &&
-              cleaned.toLowerCase() != 'no review available') {
-            _resolvedReviewCache[cleanRel] = cleaned;
-            return cleaned;
+      // 4. Online fallback: fetch live detail page if connected to server
+      final host = _isOnline ? _activeUpstreamHost : null;
+      if (host != null && host.isNotEmpty) {
+        final encodedRel = primaryRel.split('/').map(Uri.encodeComponent).join('/');
+        final liveHtml = await _prefetchTextPath(host, '/folder/$encodedRel', '');
+        if (liveHtml != null && liveHtml.isNotEmpty) {
+          final rev = _extractReviewFromHtml(liveHtml);
+          if (rev != null && rev.isNotEmpty) {
+            _resolvedReviewCache[cacheLookupKey] = rev;
+            return rev;
           }
         }
       }
     } catch (_) {}
 
-    _resolvedReviewCache[cleanRel] = null;
     return null;
   }
 }
@@ -3423,12 +3625,14 @@ class CachedFolderInfo {
   final String category; // 'MOVIES' or 'SERIES'
   final String displayName;
   final String posterRel;
+  final String? rawSubfolderPath;
 
   const CachedFolderInfo({
     required this.relativePath,
     required this.category,
     required this.displayName,
     required this.posterRel,
+    this.rawSubfolderPath,
   });
 }
 
