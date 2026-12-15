@@ -2127,6 +2127,9 @@ class OfflineCacheService {
       }
       await tmpFile.rename(_dpkFile.path);
 
+      // Remove old loose posters/ & pages/ files superseded by the newly installed cache.dpk
+      await _resetLooseCacheDirsFast();
+
       final loaded = await _loadDpkIndex();
       return loaded;
     } catch (_) {
@@ -2480,7 +2483,11 @@ class OfflineCacheService {
             final detailImages = _extractImageUrisFromHtml(host, detailHtml);
             for (final imgUri in detailImages) {
               if (!_isOnline || _syncGeneration != myGen) break;
-              final k = _hashKey(_normalizeCanonicalBinaryKey(imgUri));
+              final canonImgKey = _normalizeCanonicalBinaryKey(imgUri);
+              if (!_isCategoryBannerKey(canonImgKey) && _dpkBinaryIndex.containsKey(canonImgKey)) {
+                continue;
+              }
+              final k = _hashKey(canonImgKey);
               final bin = File('${_postersDir!.path}/$k.bin');
               if (!bin.existsSync() || bin.lengthSync() <= 0) {
                 await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
@@ -2526,6 +2533,7 @@ class OfflineCacheService {
         _lastCatalogSyncAt = DateTime.now();
         await manifestFile.writeAsString(jsonEncode(manifest));
         await _saveThumbMap();
+        await _pruneDuplicateDiskCacheFiles();
         await buildPosterIndex();
         await _enforceCacheSizeLimit();
       }
@@ -2696,6 +2704,123 @@ class OfflineCacheService {
       await resp.drain().timeout(const Duration(milliseconds: 800));
     } catch (_) {}
     return null;
+  }
+
+  Future<void> _resetLooseCacheDirsFast() async {
+    try {
+      _dpkExtractingKeys.clear();
+      _resolvedPosterCache.clear();
+      _resolvedFolderCache.clear();
+      _resolvedReviewCache.clear();
+
+      final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
+      final posters = _postersDir ?? Directory('${root.path}/posters');
+      final pages = _pagesDir ?? Directory('${root.path}/pages');
+      final stamp = DateTime.now().microsecondsSinceEpoch;
+      final List<Directory> trashDirs = [];
+
+      for (final dir in [posters, pages]) {
+        try {
+          if (await dir.exists()) {
+            final trash = Directory('${dir.path}_trash_$stamp');
+            await dir.rename(trash.path);
+            trashDirs.add(trash);
+          }
+          await dir.create(recursive: true);
+        } catch (_) {
+          await _deleteDirectoryFast(dir);
+          await dir.create(recursive: true);
+        }
+      }
+
+      if (trashDirs.isNotEmpty) {
+        unawaited(Future.delayed(const Duration(seconds: 1), () async {
+          await Future.wait(trashDirs.map(_deleteDirectoryFast));
+        }));
+      }
+    } catch (_) {}
+  }
+
+  /// Removes any loose files in `posters/` and `pages/` whose exact content is
+  /// already bundled inside `cache.dpk` so total cache stays at single-copy size.
+  Future<void> _pruneDuplicateDiskCacheFiles() async {
+    if (_dpkBinaryIndex.isEmpty && _dpkPageIndex.isEmpty) return;
+
+    try {
+      if (_postersDir != null && await _postersDir!.exists() && _dpkBinaryIndex.isNotEmpty) {
+        final Map<String, String> packedHashToCanon = {};
+        for (final canonKey in _dpkBinaryIndex.keys) {
+          if (_isCategoryBannerKey(canonKey)) continue;
+          packedHashToCanon[_hashKey(canonKey)] = canonKey;
+        }
+
+        await for (final entity in _postersDir!.list(followLinks: false)) {
+          if (entity is! File || !entity.path.endsWith('.bin')) continue;
+          final fileName = entity.path.split('/').last;
+          final hash = fileName.substring(0, fileName.length - 4);
+          final canonKey = packedHashToCanon[hash];
+          if (canonKey == null) continue;
+
+          final metaFile = File('${_postersDir!.path}/$hash.meta');
+          bool keepNewerDelta = false;
+          if (await metaFile.exists()) {
+            try {
+              final meta = _parseBinaryMeta(await metaFile.readAsString(), 'image/jpeg');
+              final storedTs = int.tryParse(_normTs(meta['v'] ?? '')) ?? 0;
+              final packedTs = int.tryParse(_normTs(_dpkPosterVersions[canonKey] ?? '')) ?? _dpkBuiltAt;
+              if (storedTs > 0 && packedTs > 0 && storedTs > packedTs + 60) {
+                keepNewerDelta = true;
+              }
+            } catch (_) {}
+          }
+
+          if (!keepNewerDelta) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+            try {
+              if (await metaFile.exists()) await metaFile.delete();
+            } catch (_) {}
+          }
+        }
+      }
+
+      if (_pagesDir != null && await _pagesDir!.exists() && _dpkPageIndex.isNotEmpty) {
+        final Set<String> packedPageHashes = {};
+        for (final routeKey in _dpkPageIndex.keys) {
+          if (routeKey == '/' || routeKey == '/folder/movies' || routeKey == '/folder/series') {
+            continue;
+          }
+          packedPageHashes.add(_hashKey(routeKey));
+        }
+
+        await for (final entity in _pagesDir!.list(followLinks: false)) {
+          if (entity is! File || !entity.path.endsWith('.json')) continue;
+          final fileName = entity.path.split('/').last;
+          final hash = fileName.substring(0, fileName.length - 5);
+          if (!packedPageHashes.contains(hash)) continue;
+
+          bool keepNewerPage = false;
+          try {
+            final raw = jsonDecode(await entity.readAsString());
+            if (raw is Map && raw['updated_at'] is num && _dpkBuiltAt > 0) {
+              final updatedSec = (raw['updated_at'] as num).toInt() ~/ 1000;
+              if (updatedSec > _dpkBuiltAt + 60) {
+                keepNewerPage = true;
+              }
+            }
+          } catch (_) {}
+
+          if (!keepNewerPage) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+
+      _resolvedPosterCache.clear();
+    } catch (_) {}
   }
 
   Future<void> _enforceCacheSizeLimit() async {
