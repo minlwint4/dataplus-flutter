@@ -2452,6 +2452,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                   title: "MOVIES",
                                   subtitle: "${movieGroups.length} ကား",
                                   posterRel: "MOVIES/folder.jpg",
+                                  hasFiles: movieGroups.isNotEmpty,
                                   fallbackIcon: Icons.movie_creation_rounded,
                                   accentColor: const Color(0xFF38BDF8),
                                   onTap: () {
@@ -2471,6 +2472,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                       ? "${seriesGroups.length} စီးရီး • $totalSeriesEpisodes ပိုင်း"
                                       : "0 စီးရီး",
                                   posterRel: "SERIES/folder.jpg",
+                                  hasFiles: seriesGroups.isNotEmpty && totalSeriesEpisodes > 0,
                                   fallbackIcon: Icons.live_tv_rounded,
                                   accentColor: const Color(0xFF00E676),
                                   onTap: () {
@@ -2704,23 +2706,29 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     required String title,
     required String subtitle,
     required String posterRel,
+    required bool hasFiles,
     required IconData fallbackIcon,
     required Color accentColor,
     required VoidCallback onTap,
   }) {
-    final File? bannerFile = OfflineCacheService.instance.getCachedPosterFileByRelSync(posterRel);
+    final File? bannerFile = hasFiles
+        ? OfflineCacheService.instance.getCachedPosterFileByRelSync(posterRel)
+        : null;
 
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
         color: const Color(0xFF14141E),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white.withOpacity(0.88), width: 1.5),
+        border: Border.all(
+          color: hasFiles ? Colors.white.withOpacity(0.88) : Colors.white.withOpacity(0.24),
+          width: hasFiles ? 1.5 : 1.0,
+        ),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.65),
-            blurRadius: 14,
-            offset: const Offset(0, 5),
+            color: Colors.black.withOpacity(hasFiles ? 0.65 : 0.35),
+            blurRadius: hasFiles ? 14 : 8,
+            offset: const Offset(0, 4),
           ),
         ],
       ),
@@ -2731,19 +2739,20 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SizedBox(
-                height: 154,
-                child: bannerFile != null
-                    ? Image.file(
-                        bannerFile,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) =>
-                            _buildCategoryBannerFallback(fallbackIcon, accentColor),
-                      )
-                    : _buildCategoryBannerFallback(fallbackIcon, accentColor),
-              ),
+              if (hasFiles)
+                SizedBox(
+                  height: 154,
+                  child: bannerFile != null
+                      ? Image.file(
+                          bannerFile,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                        )
+                      : _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                ),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                padding: EdgeInsets.symmetric(horizontal: 14, vertical: hasFiles ? 10 : 13),
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
@@ -2757,12 +2766,16 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(fallbackIcon, color: accentColor, size: 19),
+                        Icon(
+                          fallbackIcon,
+                          color: hasFiles ? accentColor : accentColor.withOpacity(0.55),
+                          size: 19,
+                        ),
                         const SizedBox(width: 8),
                         Text(
                           title,
-                          style: const TextStyle(
-                            color: Colors.white,
+                          style: TextStyle(
+                            color: hasFiles ? Colors.white : Colors.white.withOpacity(0.68),
                             fontSize: 15.5,
                             fontWeight: FontWeight.w900,
                             letterSpacing: 1.4,
@@ -2773,14 +2786,17 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
                       decoration: BoxDecoration(
-                        color: accentColor.withOpacity(0.16),
+                        color: (hasFiles ? accentColor : const Color(0xFF64748B)).withOpacity(0.16),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: accentColor.withOpacity(0.55), width: 0.9),
+                        border: Border.all(
+                          color: (hasFiles ? accentColor : const Color(0xFF64748B)).withOpacity(0.5),
+                          width: 0.9,
+                        ),
                       ),
                       child: Text(
                         subtitle,
                         style: TextStyle(
-                          color: accentColor,
+                          color: hasFiles ? accentColor : const Color(0xFF94A3B8),
                           fontSize: 11.5,
                           fontWeight: FontWeight.bold,
                         ),
@@ -2806,10 +2822,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         ),
       ),
       child: Center(
-        child: Padding(
-          padding: const EdgeInsets.only(bottom: 36),
-          child: Icon(icon, size: 48, color: accentColor.withOpacity(0.85)),
-        ),
+        child: Icon(icon, size: 48, color: accentColor.withOpacity(0.85)),
       ),
     );
   }
