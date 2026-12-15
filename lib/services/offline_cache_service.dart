@@ -70,6 +70,9 @@ class OfflineCacheService {
   Timer? _monitorTimer;
   Timer? _wifiChangeDebounce;
   bool _isCheckingConnectivity = false;
+  String _cachedDeviceId = '';
+  String _handlingRemoteClearCmd = '';
+  String _pendingClearAckCmd = '';
 
   int get cachedSizeBytes => _lastKnownCacheBytes;
 
@@ -1028,6 +1031,41 @@ class OfflineCacheService {
     return null;
   }
 
+  Future<String> _getDeviceIdFast() async {
+    if (_cachedDeviceId.isNotEmpty) return _cachedDeviceId;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final id = (prefs.getString('device_id') ?? '').trim();
+      if (id.isNotEmpty) {
+        _cachedDeviceId = id;
+        return id;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  Future<void> _handleRemoteClearCacheHeader(String? rawCmdId) async {
+    final cmdId = (rawCmdId ?? '').trim();
+    if (cmdId.isEmpty || _handlingRemoteClearCmd == cmdId) return;
+    _handlingRemoteClearCmd = cmdId;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final lastDone = (prefs.getString('dp_last_remote_cache_clear_cmd') ?? '').trim();
+      if (lastDone == cmdId) {
+        _pendingClearAckCmd = cmdId;
+        return;
+      }
+      await prefs.setString('dp_last_remote_cache_clear_cmd', cmdId);
+      _pendingClearAckCmd = cmdId;
+      await clearOfflineCache(resyncAfter: true);
+    } catch (_) {
+    } finally {
+      if (_handlingRemoteClearCmd == cmdId) {
+        _handlingRemoteClearCmd = '';
+      }
+    }
+  }
+
   Future<bool> _pingHost(
     String host, {
     int connectTimeoutMs = 1200,
@@ -1035,12 +1073,26 @@ class OfflineCacheService {
   }) async {
     HttpClient? client;
     try {
+      final devId = await _getDeviceIdFast();
       client = HttpClient();
       client.connectionTimeout = Duration(milliseconds: connectTimeoutMs);
       final req = await client.getUrl(Uri.parse('http://$host:1000/health'));
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      if (_pendingClearAckCmd.isNotEmpty) {
+        req.headers.set('X-DP-Clear-Cache-Ack', _pendingClearAckCmd);
+      }
       final resp = await req.close().timeout(Duration(milliseconds: totalTimeoutMs));
+      final remoteCmd = resp.headers.value('x-dp-clear-cache-cmd');
+      if (resp.statusCode == 200 && _pendingClearAckCmd.isNotEmpty && (remoteCmd ?? '').isEmpty) {
+        _pendingClearAckCmd = '';
+      }
       await resp.drain();
       client.close();
+      if (resp.statusCode == 200 && remoteCmd != null && remoteCmd.trim().isNotEmpty) {
+        unawaited(_handleRemoteClearCacheHeader(remoteCmd));
+      }
       return resp.statusCode == 200;
     } catch (_) {
       try {
@@ -2514,7 +2566,11 @@ class OfflineCacheService {
       final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
       req.headers.contentType = ContentType.json;
       if (devId.isNotEmpty) {
+        _cachedDeviceId = devId;
         req.headers.set('X-DP-Device-ID', devId);
+      }
+      if (_pendingClearAckCmd.isNotEmpty) {
+        req.headers.set('X-DP-Clear-Cache-Ack', _pendingClearAckCmd);
       }
       req.add(utf8.encode(jsonEncode({
         'device_id': devId,
@@ -2524,8 +2580,15 @@ class OfflineCacheService {
         if (!syncing) 'cache_mb': cacheMb,
       })));
       final resp = await req.close().timeout(const Duration(milliseconds: 1500));
+      final remoteCmd = resp.headers.value('x-dp-clear-cache-cmd');
+      if (resp.statusCode == 200 && _pendingClearAckCmd.isNotEmpty && (remoteCmd ?? '').isEmpty) {
+        _pendingClearAckCmd = '';
+      }
       await resp.drain();
       client.close();
+      if (resp.statusCode == 200 && remoteCmd != null && remoteCmd.trim().isNotEmpty) {
+        unawaited(_handleRemoteClearCacheHeader(remoteCmd));
+      }
     } catch (_) {
       try {
         client?.close();
