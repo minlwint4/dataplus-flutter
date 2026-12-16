@@ -217,11 +217,129 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
         window.__applyDpOfflineLocks();
 
+        // 💾 Combined Storage (Phone + SD Card) support on Cart page
+        window.__dpApplyCombinedCartStorage = function(st) {
+          st = st || window.DP_DEVICE_STORAGE;
+          if (!st || window.__DP_IS_OFFLINE) return;
+          if (window.location.pathname.indexOf("/cart") === -1) return;
+
+          var freeInt = Number(st.free || 0);
+          var sdAvail = !!st.sdAvailable;
+          var freeSd = sdAvail ? Number(st.sdFree || 0) : 0;
+          var combinedFree = freeInt + freeSd;
+          if (!sdAvail || freeSd <= 0) return;
+
+          // Parse required cart bytes from global summary or DOM text
+          var reqBytes = 0;
+          if (typeof window.__dpLastCartTotalBytes === "number" && window.__dpLastCartTotalBytes > 0) {
+            reqBytes = window.__dpLastCartTotalBytes;
+          } else if (document.body) {
+            var bodyTxt = document.body.innerText || "";
+            var mSize = bodyTxt.match(/(?:စုစုပေါင်းဆိုဒ်|Total Size|ဆိုဒ်)[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)\s*(GB|MB)/i);
+            if (mSize) {
+              var numVal = parseFloat(mSize[1]);
+              var unit = mSize[2].toUpperCase();
+              reqBytes = unit === "GB" ? Math.round(numVal * 1024 * 1024 * 1024) : Math.round(numVal * 1024 * 1024);
+            }
+          }
+
+          if (reqBytes <= 0) return;
+          var activeFree = (st.target === "sdcard") ? freeSd : freeInt;
+          var needsCombined = (reqBytes > activeFree) && (reqBytes <= combinedFree);
+
+          var allBtns = document.querySelectorAll("button, input[type='submit'], input[type='button'], a");
+          var submitBtn = null;
+          for (var i = 0; i < allBtns.length; i++) {
+            var el = allBtns[i];
+            var txt = (el.innerText || el.value || "").trim();
+            var oc = (el.getAttribute("onclick") || "");
+            if (txt.indexOf("စာရင်းပို့မည်") !== -1 || oc.indexOf("submitOrder") !== -1 || oc.indexOf("sendOrder") !== -1) {
+              submitBtn = el;
+              break;
+            }
+          }
+
+          if (needsCombined) {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.removeAttribute("disabled");
+              submitBtn.classList.remove("disabled");
+              submitBtn.style.opacity = "1";
+              submitBtn.style.filter = "";
+              submitBtn.style.pointerEvents = "auto";
+              submitBtn.style.cursor = "pointer";
+            }
+
+            // Hide single-storage insufficient warning elements on Cart when combined storage is enough
+            var warnEls = document.querySelectorAll("[id*='warn' i], [id*='storage' i], [class*='warn' i], [class*='alert' i], .error-box");
+            for (var w = 0; w < warnEls.length; w++) {
+              var we = warnEls[w];
+              if (we.id === "dpCombinedStorageBanner") continue;
+              var wt = (we.innerText || "");
+              if (wt.indexOf("နေရာမလောက်") !== -1 || wt.indexOf("Storage မလောက်") !== -1 || wt.indexOf("လွတ်နေရာ မလုံလောက်") !== -1) {
+                we.style.display = "none";
+                we.setAttribute("data-dp-hidden-warn", "1");
+              }
+            }
+
+            var fmtGb = function(b) { return (b / (1024 * 1024 * 1024)).toFixed(1) + " GB"; };
+            var banner = document.getElementById("dpCombinedStorageBanner");
+            if (!banner && submitBtn && submitBtn.parentElement) {
+              banner = document.createElement("div");
+              banner.id = "dpCombinedStorageBanner";
+              banner.style.cssText = "margin:8px 0;padding:8px 12px;border-radius:10px;background:rgba(16,185,129,0.16);border:1px solid rgba(52,211,153,0.55);color:#6ee7b7;font-size:12px;font-weight:bold;line-height:1.4;text-align:center;";
+              submitBtn.parentElement.insertBefore(banner, submitBtn);
+            }
+            if (banner) {
+              banner.style.display = "block";
+              banner.innerText = "✅ ဖုန်း (" + fmtGb(freeInt) + ") + SD (" + fmtGb(freeSd) + ") = စုစုပေါင်း " + fmtGb(combinedFree) + " လုံလောက်ပါသည် — တစ်ခုပြည့်တာနဲ့ ကျန်တာထဲ အလိုအလျောက် ဆက်ဒေါင်းပေးပါမည်။";
+            }
+          } else {
+            var oldBanner = document.getElementById("dpCombinedStorageBanner");
+            if (oldBanner) oldBanner.style.display = "none";
+          }
+        };
+
+        if (!window.__dpCartFetchHooked && window.fetch) {
+          window.__dpCartFetchHooked = true;
+          var origFetch = window.fetch;
+          window.fetch = function(input, init) {
+            var p = origFetch.apply(this, arguments);
+            try {
+              var u = (typeof input === "string") ? input : (input && input.url ? input.url : "");
+              if (u.indexOf("/api/cart/") !== -1) {
+                p.then(function(resp) {
+                  try {
+                    resp.clone().json().then(function(data) {
+                      if (data && typeof data.total_mb === "number") {
+                        window.__dpLastCartTotalBytes = Math.round(data.total_mb * 1024 * 1024);
+                      } else if (data && typeof data.total_bytes === "number") {
+                        window.__dpLastCartTotalBytes = data.total_bytes;
+                      }
+                      if (window.__dpApplyCombinedCartStorage) {
+                        setTimeout(window.__dpApplyCombinedCartStorage, 60);
+                      }
+                    }).catch(function(){});
+                  } catch (e) {}
+                }).catch(function(){});
+              }
+            } catch (e) {}
+            return p;
+          };
+        }
+
+        if (window.__dpApplyCombinedCartStorage) {
+          window.__dpApplyCombinedCartStorage();
+        }
+
         if (!window.__dpOfflineObserverInstalled && document.body) {
           window.__dpOfflineObserverInstalled = true;
           var obs = new MutationObserver(function() {
             if (window.__applyDpOfflineLocks) {
               window.__applyDpOfflineLocks();
+            }
+            if (window.__dpApplyCombinedCartStorage) {
+              window.__dpApplyCombinedCartStorage();
             }
           });
           obs.observe(document.body, { childList: true, subtree: true });
@@ -749,15 +867,18 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
       'sdAvailable': _engine.isSdAvailable,
       'sdFree': _engine.freeSdBytes,
       'sdTotal': _engine.totalSdBytes,
+      'combinedFree': _engine.combinedFreeBytes,
       'target': _engine.storageTarget,
     });
     try {
       await _controller.runJavaScript('''
         (function() {
+          window.DP_DEVICE_STORAGE = $storageData;
           if (window.setAppStorageInfo) {
             window.setAppStorageInfo($storageData);
-          } else {
-            window.DP_DEVICE_STORAGE = $storageData;
+          }
+          if (window.__dpApplyCombinedCartStorage) {
+            window.__dpApplyCombinedCartStorage($storageData);
           }
         })();
       ''');
