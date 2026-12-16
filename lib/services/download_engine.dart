@@ -305,9 +305,12 @@ class DownloadEngine extends ChangeNotifier {
     if (hasNew) notifyListeners();
   }
 
-  Future<void> setStorageTarget(String target) async {
+  Future<void> setStorageTarget(String target, {bool isAutoSwitch = false}) async {
     if (target == 'sdcard' && !isSdAvailable) return;
     storageTarget = target;
+    if (!isAutoSwitch) {
+      autoSwitchBannerMessage = null;
+    }
 
     await _ensureDownloadDirectory(currentActivePath);
 
@@ -319,15 +322,40 @@ class DownloadEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const int _storageSafetyMarginBytes = 150 * 1024 * 1024; // 150 MB OS safety buffer
+  String? autoSwitchBannerMessage;
+
+  int get usableInternalFreeBytes {
+    final usable = freeStorageBytes - _storageSafetyMarginBytes;
+    return usable > 0 ? usable : 0;
+  }
+
+  int get usableSdFreeBytes {
+    if (!isSdAvailable) return 0;
+    final usable = freeSdBytes - _storageSafetyMarginBytes;
+    return usable > 0 ? usable : 0;
+  }
+
+  int get combinedFreeBytes => freeStorageBytes + (isSdAvailable ? freeSdBytes : 0);
+
   int get totalQueuedBytes {
     return downloads
         .where((d) => d.status != 'finished')
         .fold(0, (sum, item) => sum + item.sizeBytes);
   }
 
+  bool get isCombinedStorageEnough {
+    if (totalQueuedBytes <= 0) return true;
+    final totalUsable = usableInternalFreeBytes + usableSdFreeBytes;
+    return totalQueuedBytes <= totalUsable || totalQueuedBytes <= combinedFreeBytes;
+  }
+
   bool get isStorageLow {
+    if (totalQueuedBytes <= 0) return false;
     final activeFree = (storageTarget == 'sdcard' && isSdAvailable) ? freeSdBytes : freeStorageBytes;
-    return totalQueuedBytes > activeFree && totalQueuedBytes > 0;
+    if (totalQueuedBytes <= activeFree) return false;
+    if (isSdAvailable && isCombinedStorageEnough) return false;
+    return true;
   }
 
   String _extractFilename(String cleanUrl) {
@@ -656,6 +684,40 @@ class DownloadEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<int> _probeItemContentLength(DownloadItem item) async {
+    if (item.sizeBytes > 0) return item.sizeBytes;
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      final req = await client.headUrl(Uri.parse(item.url));
+      if (_activeDeviceId.isNotEmpty) {
+        req.headers.add('X-DP-Device-ID', _activeDeviceId);
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      final len = resp.contentLength > 0 ? resp.contentLength : 0;
+      await resp.drain();
+      client.close();
+      if (len > 0) {
+        item.sizeBytes = len;
+      }
+      return len;
+    } catch (_) {
+      try {
+        client?.close();
+      } catch (_) {}
+      return item.sizeBytes;
+    }
+  }
+
+  bool _isOutOfSpaceError(Object e) {
+    final msg = e.toString().toLowerCase();
+    return msg.contains('no space left') ||
+        msg.contains('enospc') ||
+        msg.contains('errno = 28') ||
+        msg.contains('not enough space') ||
+        msg.contains('disk full');
+  }
+
   Future<void> _startWorker() async {
     isDownloading = true;
     await _setKeepScreenOn(true);
@@ -670,6 +732,29 @@ class DownloadEngine extends ChangeNotifier {
         item.status = 'downloading';
         item.isPaused = false;
         item.isCanceled = false;
+
+        // Refresh live free space on both Internal and SD Card before each file
+        await updateStorageInfo();
+        final int neededBytes = await _probeItemContentLength(item);
+
+        if (isSdAvailable && neededBytes > 0) {
+          if (storageTarget == 'internal' &&
+              neededBytes > usableInternalFreeBytes &&
+              neededBytes <= usableSdFreeBytes) {
+            autoSwitchBannerMessage =
+                '🔄 ဖုန်း Storage ပြည့်သွားသဖြင့် SD Card ထဲသို့ အလိုအလျောက် ပြောင်းဒေါင်းနေပါသည်';
+            await setStorageTarget('sdcard', isAutoSwitch: true);
+            item.savePath = currentActivePath;
+          } else if (storageTarget == 'sdcard' &&
+              neededBytes > usableSdFreeBytes &&
+              neededBytes <= usableInternalFreeBytes) {
+            autoSwitchBannerMessage =
+                '🔄 SD Card ပြည့်သွားသဖြင့် ဖုန်း Storage ထဲသို့ အလိုအလျောက် ပြောင်းဒေါင်းနေပါသည်';
+            await setStorageTarget('internal', isAutoSwitch: true);
+            item.savePath = currentActivePath;
+          }
+        }
+
         if (item.savePath.isEmpty) item.savePath = currentActivePath;
 
         _startBackgroundService(
@@ -679,26 +764,57 @@ class DownloadEngine extends ChangeNotifier {
 
         notifyListeners();
 
-        try {
-          await _ensureDownloadDirectory(item.savePath);
-          await _downloadSmartEngine(item);
-          if (!item.isPaused && !item.isCanceled) {
-            item.status = 'finished';
-            item.progress = 1.0;
-            item.speed = 'COMPLETE ✅';
-            updateStorageInfo();
-          }
-        } catch (e) {
-          if (!item.isPaused && !item.isCanceled) {
+        bool retriedOnAlternateStorage = false;
+        while (true) {
+          try {
+            await _ensureDownloadDirectory(item.savePath);
+            await _downloadSmartEngine(item);
+            if (!item.isPaused && !item.isCanceled) {
+              item.status = 'finished';
+              item.progress = 1.0;
+              item.speed = 'COMPLETE ✅';
+              await updateStorageInfo();
+            }
+            break;
+          } catch (e) {
+            if (item.isPaused || item.isCanceled) break;
+
+            // If current drive ran out of space mid-download and the other drive has space,
+            // clean up partial temp file and automatically continue on the other drive.
+            if (!retriedOnAlternateStorage && isSdAvailable && _isOutOfSpaceError(e)) {
+              _cleanupTempFiles(item.savePath, item.name);
+              await updateStorageInfo();
+              final String altTarget = (storageTarget == 'internal') ? 'sdcard' : 'internal';
+              final int altUsable = (altTarget == 'sdcard') ? usableSdFreeBytes : usableInternalFreeBytes;
+              final bool altFits = (neededBytes > 0)
+                  ? (neededBytes <= altUsable)
+                  : (altUsable > 512 * 1024 * 1024);
+              if (altFits) {
+                retriedOnAlternateStorage = true;
+                autoSwitchBannerMessage = (altTarget == 'sdcard')
+                    ? '🔄 ဖုန်း Storage ပြည့်သွားသဖြင့် SD Card ထဲသို့ အလိုအလျောက် ပြောင်းဒေါင်းနေပါသည်'
+                    : '🔄 SD Card ပြည့်သွားသဖြင့် ဖုန်း Storage ထဲသို့ အလိုအလျောက် ပြောင်းဒေါင်းနေပါသည်';
+                await setStorageTarget(altTarget, isAutoSwitch: true);
+                item.savePath = currentActivePath;
+                item.progress = 0.0;
+                item.speed = '0.0 MB/s';
+                notifyListeners();
+                continue;
+              }
+            }
+
             item.status = 'error';
             String errorMsg = e.toString().split('\n').first;
-            if (errorMsg.contains('Permission')) {
+            if (_isOutOfSpaceError(e)) {
+              item.speed = "Storage နေရာမလောက်ပါ!";
+            } else if (errorMsg.contains('Permission')) {
               item.speed = "Storage Permission မရှိပါ!";
             } else if (errorMsg.contains('SocketException') || errorMsg.contains('HttpException')) {
               item.speed = "Network / Server ပြဿနာ";
             } else {
               item.speed = "Error: $errorMsg";
             }
+            break;
           }
         }
         notifyListeners();
