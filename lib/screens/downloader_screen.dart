@@ -1531,6 +1531,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final isSdLow = engine.isSdAvailable && remainingQueueBytes > 0 && remainingQueueBytes > engine.freeSdBytes;
     final isActiveStorageLow = isSdActive ? isSdLow : isInternalLow;
     final activeFreeBytes = isSdActive ? engine.freeSdBytes : engine.freeStorageBytes;
+    final combinedFreeBytes = engine.freeStorageBytes + (engine.isSdAvailable ? engine.freeSdBytes : 0);
+    final isCombinedEnough = engine.isSdAvailable &&
+        remainingQueueBytes > 0 &&
+        remainingQueueBytes <= (engine.usableInternalFreeBytes + engine.usableSdFreeBytes);
     final shortageBytes = (remainingQueueBytes - activeFreeBytes).clamp(0, remainingQueueBytes);
     final canSwitchToSd = isInternalActive && isInternalLow && engine.isSdAvailable && !isSdLow;
     final canSwitchToInternal = isSdActive && isSdLow && !isInternalLow;
@@ -1770,8 +1774,89 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
               ),
             ),
 
-            // Prominent Storage Warning Bar for Phone & SD Card
-            if (isActiveStorageLow)
+            // Auto-Switch Status Banner when DownloadEngine spills over between Phone & SD
+            if (engine.autoSwitchBannerMessage != null && engine.autoSwitchBannerMessage!.isNotEmpty)
+              Container(
+                margin: const EdgeInsets.fromLTRB(12, 7, 12, 2),
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0E293D),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: const Color(0xFF38BDF8), width: 1.1),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.swap_horiz_rounded, color: Color(0xFF38BDF8), size: 20),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        engine.autoSwitchBannerMessage!,
+                        style: const TextStyle(
+                          color: Color(0xFFBAE6FD),
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      onTap: () {
+                        setState(() {
+                          engine.autoSwitchBannerMessage = null;
+                        });
+                      },
+                      child: const Padding(
+                        padding: EdgeInsets.all(4),
+                        child: Icon(Icons.close_rounded, color: Color(0xFF7DD3FC), size: 16),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+            // Combined Storage Info Banner (Phone + SD Card together are enough)
+            if (isActiveStorageLow && isCombinedEnough && !canSwitchToSd && !canSwitchToInternal)
+              Container(
+                margin: const EdgeInsets.fromLTRB(12, 7, 12, 2),
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0F2922),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: const Color(0xFF00E676), width: 1.1),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.check_circle_outline_rounded, color: Color(0xFF00E676), size: 21),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            "ဖုန်း + SD Card နှစ်ခုပေါင်း နေရာလုံလောက်ပါသည် (${_formatBytes(combinedFreeBytes)} free)",
+                            style: const TextStyle(
+                              color: Color(0xFF86EFAC),
+                              fontSize: 11.8,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            "လိုအပ်: ${_formatBytes(remainingQueueBytes)} • တစ်ခုပြည့်တာနဲ့ ကျန်တာထဲ အလိုအလျောက် ဆက်ဒေါင်းပေးပါမည်",
+                            style: const TextStyle(
+                              color: Color(0xFFD1FAE5),
+                              fontSize: 10.8,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            // Prominent Storage Warning Bar when even combined storage is not enough
+            else if (isActiveStorageLow)
               Container(
                 margin: const EdgeInsets.fromLTRB(12, 7, 12, 2),
                 padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
