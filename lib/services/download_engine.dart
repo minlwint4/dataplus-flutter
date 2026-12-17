@@ -823,6 +823,7 @@ class DownloadEngine extends ChangeNotifier {
       isDownloading = false;
       await _setKeepScreenOn(false);
       await _stopBackgroundService();
+      notifyListeners();
     }
 
     if (!downloads.any((d) => d.status != 'finished')) {
