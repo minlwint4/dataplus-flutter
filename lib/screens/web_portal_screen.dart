@@ -596,7 +596,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
               bar.innerHTML =
                 '<span class="dp-trailer-play-pill">' +
                 '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>' +
-                '<span>Play Trailer</span>' +
+                '<span>နမူနာ ဗီဒီယို ကြည့်မယ်</span>' +
                 '</span>';
               bar.style.display = shouldShowPosterBar ? "flex" : "none";
               hostBox.appendChild(bar);
