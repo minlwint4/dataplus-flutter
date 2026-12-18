@@ -65,6 +65,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   bool _isFolderSelectionMode = false;
   String? _activeDetailReview;
   String? _loadedReviewFolderRel;
+  bool _isLoadingDetailReview = false;
+  int _detailTabIndex = 0; // 0 = ကြည့်မည်, 1 = ဇာတ်လမ်းအညွှန်း
 
   bool _isWatchSelectionMode = false;
   bool _isWatchSearching = false;
@@ -150,6 +152,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   void _enterWatchSelectionMode([DownloadItem? initialItem]) {
     HapticFeedback.mediumImpact();
     setState(() {
+      _detailTabIndex = 0;
       _isWatchSelectionMode = true;
       for (final d in engine.downloads) {
         if (d.status == 'finished') {
@@ -196,6 +199,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     setState(() {
       _selectedWatchCategory = null;
       _selectedWatchFolderRel = null;
+      _detailTabIndex = 0;
+      _isLoadingDetailReview = false;
       _isWatchSelectionMode = false;
       _isFolderSelectionMode = false;
       _selectedFolderRels.clear();
@@ -212,6 +217,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final folderRel = group.info.relativePath;
     setState(() {
       _selectedWatchFolderRel = folderRel;
+      _detailTabIndex = 0;
       _isWatchSelectionMode = false;
       _isFolderSelectionMode = false;
       _selectedFolderRels.clear();
@@ -227,16 +233,30 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     if (!forceReload && _loadedReviewFolderRel == folderRel && _activeDetailReview != null) return;
     _loadedReviewFolderRel = folderRel;
     _activeDetailReview = null;
-    final rev = await OfflineCacheService.instance.getCachedFolderReview(
-      folderRel,
-      extraRelPaths: group.extraRelPaths.toList(),
-      displayNameHint: group.info.displayName,
-      categoryHint: group.info.category,
-    );
+    _isLoadingDetailReview = true;
     if (mounted && _selectedWatchFolderRel == folderRel) {
-      setState(() {
-        _activeDetailReview = rev;
-      });
+      setState(() {});
+    }
+    try {
+      final rev = await OfflineCacheService.instance.getCachedFolderReview(
+        folderRel,
+        extraRelPaths: group.extraRelPaths.toList(),
+        displayNameHint: group.info.displayName,
+        categoryHint: group.info.category,
+      );
+      if (mounted && _selectedWatchFolderRel == folderRel) {
+        setState(() {
+          _activeDetailReview = rev;
+          _isLoadingDetailReview = false;
+        });
+      }
+    } catch (_) {
+      if (mounted && _selectedWatchFolderRel == folderRel) {
+        setState(() {
+          _activeDetailReview = null;
+          _isLoadingDetailReview = false;
+        });
+      }
     }
   }
 
@@ -2253,6 +2273,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           if (mounted && _selectedWatchFolderRel != null) {
             setState(() {
               _selectedWatchFolderRel = null;
+              _detailTabIndex = 0;
+              _isLoadingDetailReview = false;
               _isWatchSelectionMode = false;
             });
           }
@@ -2308,6 +2330,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         } else if (_selectedWatchFolderRel != null) {
           setState(() {
             _selectedWatchFolderRel = null;
+            _detailTabIndex = 0;
+            _isLoadingDetailReview = false;
           });
         } else if (_selectedWatchCategory != null) {
           setState(() {
@@ -3341,6 +3365,73 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   // ==========================================================================
   // LEVEL 3: MOVIE / SERIES DETAIL VIEW (POSTER + REVIEW + FILES WITH PLAY)
   // ==========================================================================
+  Widget _buildDetailTopTabButton({
+    required int index,
+    required String label,
+    required IconData icon,
+    required IconData activeIcon,
+    required Color accentColor,
+  }) {
+    final bool isSelected = _detailTabIndex == index;
+    return Expanded(
+      child: InkWell(
+        onTap: () {
+          if (_detailTabIndex != index) {
+            setState(() {
+              _detailTabIndex = index;
+            });
+          }
+        },
+        borderRadius: BorderRadius.circular(10),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+          decoration: BoxDecoration(
+            gradient: isSelected
+                ? LinearGradient(
+                    colors: [
+                      accentColor.withOpacity(0.24),
+                      accentColor.withOpacity(0.10),
+                    ],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  )
+                : null,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: isSelected ? accentColor.withOpacity(0.75) : Colors.transparent,
+              width: 1.1,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                isSelected ? activeIcon : icon,
+                size: 17,
+                color: isSelected ? accentColor : const Color(0xFF8B949E),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: isSelected ? Colors.white : const Color(0xFF8B949E),
+                    fontSize: 13,
+                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildFolderDetailView(BuildContext context, _WatchFolderGroup group) {
     final files = group.files;
     final selectedItems = files.where((d) => d.isSelected).toList();
@@ -3357,9 +3448,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       if (wp != null && wp.isCompleted) watchedCount++;
     }
 
-    final reviewText = (_loadedReviewFolderRel == group.info.relativePath)
-        ? _activeDetailReview
-        : null;
+    final bool isReviewForCurrent = _loadedReviewFolderRel == group.info.relativePath;
+    final bool isReviewLoading = _isLoadingDetailReview && isReviewForCurrent;
+    final String? reviewText = isReviewForCurrent ? _activeDetailReview : null;
 
     return Column(
       children: [
@@ -3444,6 +3535,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   onPressed: () {
                     setState(() {
                       _selectedWatchFolderRel = null;
+                      _detailTabIndex = 0;
+                      _isLoadingDetailReview = false;
                       _isWatchSelectionMode = false;
                     });
                   },
@@ -3482,204 +3575,300 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             ),
           ),
 
-        // Scrollable WebView-Style Detail Content
-        Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 20),
-            children: [
-              // 1. TOP: Movie / Series Poster + Title + Stats Card
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFF171E2E), Color(0xFF111622)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: const Color(0xFF2B3A4F), width: 1.1),
+        // Top 2-Tab Bar: [ ကြည့်မည် ] [ ဇာတ်လမ်းအညွှန်း ]
+        if (!_isWatchSelectionMode)
+          Container(
+            margin: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141923),
+              borderRadius: BorderRadius.circular(13),
+              border: Border.all(color: const Color(0xFF263247), width: 1.0),
+            ),
+            child: Row(
+              children: [
+                _buildDetailTopTabButton(
+                  index: 0,
+                  label: "ကြည့်မည်",
+                  icon: Icons.play_circle_outline_rounded,
+                  activeIcon: Icons.play_circle_fill_rounded,
+                  accentColor: const Color(0xFF00E676),
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                const SizedBox(width: 6),
+                _buildDetailTopTabButton(
+                  index: 1,
+                  label: "ဇာတ်လမ်းအညွှန်း",
+                  icon: Icons.description_outlined,
+                  activeIcon: Icons.description_rounded,
+                  accentColor: const Color(0xFF4A9EFF),
+                ),
+              ],
+            ),
+          ),
+
+        // Tab Content
+        Expanded(
+          child: (_detailTabIndex == 0 || _isWatchSelectionMode)
+              ? ListView(
+                  key: PageStorageKey<String>('detail_watch_${group.info.relativePath}'),
+                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 20),
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: SizedBox(
-                        width: 102,
-                        height: 146,
-                        child: posterFile != null
-                            ? Image.file(
-                                posterFile,
-                                fit: BoxFit.cover,
-                                cacheWidth: 300,
-                                errorBuilder: (_, __, ___) => _buildGridPosterPlaceholder(group),
-                              )
-                            : _buildGridPosterPlaceholder(group),
+                    // 1. TOP: Movie / Series Poster + Title + Stats Card
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFF171E2E), Color(0xFF111622)],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFF2B3A4F), width: 1.1),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: SizedBox(
+                              width: 102,
+                              height: 146,
+                              child: posterFile != null
+                                  ? Image.file(
+                                      posterFile,
+                                      fit: BoxFit.cover,
+                                      cacheWidth: 300,
+                                      errorBuilder: (_, __, ___) => _buildGridPosterPlaceholder(group),
+                                    )
+                                  : _buildGridPosterPlaceholder(group),
+                            ),
+                          ),
+                          const SizedBox(width: 13),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: (isSeries ? const Color(0xFF238636) : const Color(0xFF1F6FEB))
+                                        .withOpacity(0.22),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
+                                      width: 0.9,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    isSeries ? "📺 SERIES" : "🎬 MOVIE",
+                                    style: TextStyle(
+                                      color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  group.info.displayName,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.bold,
+                                    height: 1.3,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  isSeries
+                                      ? "စုစုပေါင်း: ${files.length} ပိုင်း • ${_formatBytes(group.totalBytes)}"
+                                      : "ဖိုင်အရေအတွက်: ${files.length} ဖိုင် • ${_formatBytes(group.totalBytes)}",
+                                  style: const TextStyle(
+                                    color: Color(0xFF94A3B8),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                if (watchedCount > 0) ...[
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    isSeries
+                                        ? "✓ ကြည့်ပြီး $watchedCount / ${files.length} ပိုင်း"
+                                        : "✓ ကြည့်ပြီးပါပြီ",
+                                    style: const TextStyle(
+                                      color: Color(0xFF00E676),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 13),
-                    Expanded(
+
+                    // 2. BOTTOM: Files List with Thumbnail + Play Button
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF151A24),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFF3A6EA5).withOpacity(0.65), width: 1),
+                      ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: (isSeries ? const Color(0xFF238636) : const Color(0xFF1F6FEB))
-                                  .withOpacity(0.22),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
-                                width: 0.9,
-                              ),
-                            ),
-                            child: Text(
-                              isSeries ? "📺 SERIES" : "🎬 MOVIE",
-                              style: TextStyle(
-                                color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            group.info.displayName,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.bold,
-                              height: 1.3,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            isSeries
-                                ? "စုစုပေါင်း: ${files.length} ပိုင်း • ${_formatBytes(group.totalBytes)}"
-                                : "ဖိုင်အရေအတွက်: ${files.length} ဖိုင် • ${_formatBytes(group.totalBytes)}",
-                            style: const TextStyle(
-                              color: Color(0xFF94A3B8),
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          if (watchedCount > 0) ...[
-                            const SizedBox(height: 5),
-                            Text(
-                              isSeries
-                                  ? "✓ ကြည့်ပြီး $watchedCount / ${files.length} ပိုင်း"
-                                  : "✓ ကြည့်ပြီးပါပြီ",
-                              style: const TextStyle(
-                                color: Color(0xFF00E676),
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-              // 2. MIDDLE: ဇာတ်လမ်းအညွှန်း (REVIEW) Box from Offline Cache
-              if (reviewText != null && reviewText.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(13),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1A1A2A),
-                    borderRadius: BorderRadius.circular(14),
-                    border: const Border(
-                      left: BorderSide(color: Color(0xFF4A9EFF), width: 4),
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Row(
-                        children: [
-                          Icon(Icons.description_outlined, color: Color(0xFF4A9EFF), size: 15),
-                          SizedBox(width: 6),
-                          Text(
-                            "ဇာတ်လမ်းအညွှန်း (REVIEW)",
-                            style: TextStyle(
-                              color: Color(0xFF4A9EFF),
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.4,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 7),
-                      Text(
-                        reviewText,
-                        style: const TextStyle(
-                          color: Color(0xFFE2E8F0),
-                          fontSize: 13,
-                          height: 1.5,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-
-              // 3. BOTTOM: Files List with Thumbnail + Play Button
-              const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF151A24),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: const Color(0xFF3A6EA5).withOpacity(0.65), width: 1),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          isSeries ? "📺 အပိုင်းများ (${files.length})" : "🎬 ဖိုင်စာရင်း (${files.length})",
-                          style: const TextStyle(
-                            color: Color(0xFF4A9EFF),
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        if (!_isWatchSelectionMode)
-                          InkWell(
-                            onTap: () => _enterWatchSelectionMode(),
-                            borderRadius: BorderRadius.circular(8),
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                              child: Text(
-                                "ရွေးဖျက်မည်",
-                                style: TextStyle(
-                                  color: Color(0xFFF85149),
-                                  fontSize: 11.5,
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                isSeries ? "📺 အပိုင်းများ (${files.length})" : "🎬 ဖိုင်စာရင်း (${files.length})",
+                                style: const TextStyle(
+                                  color: Color(0xFF4A9EFF),
+                                  fontSize: 13.5,
                                   fontWeight: FontWeight.bold,
                                 ),
                               ),
-                            ),
+                              if (!_isWatchSelectionMode)
+                                InkWell(
+                                  onTap: () => _enterWatchSelectionMode(),
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: const Padding(
+                                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    child: Text(
+                                      "ရွေးဖျက်မည်",
+                                      style: TextStyle(
+                                        color: Color(0xFFF85149),
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
-                      ],
+                          const Divider(color: Color(0xFF283548), height: 16),
+                          ...files.map((item) => _buildFileActionRow(
+                                item,
+                                isApk: false,
+                                folderPlaylist: files,
+                                isSelectionMode: _isWatchSelectionMode,
+                              )),
+                        ],
+                      ),
                     ),
-                    const Divider(color: Color(0xFF283548), height: 16),
-                    ...files.map((item) => _buildFileActionRow(
-                          item,
-                          isApk: false,
-                          folderPlaylist: files,
-                          isSelectionMode: _isWatchSelectionMode,
-                        )),
+                  ],
+                )
+              : ListView(
+                  key: PageStorageKey<String>('detail_review_${group.info.relativePath}'),
+                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 24),
+                  children: [
+                    if (isReviewLoading)
+                      Container(
+                        padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 16),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF151A24),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: const Color(0xFF263247), width: 1),
+                        ),
+                        child: const Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 24,
+                              height: 24,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.4,
+                                color: Color(0xFF4A9EFF),
+                              ),
+                            ),
+                            SizedBox(height: 12),
+                            Text(
+                              "ဇာတ်လမ်းအညွှန်း ဖတ်နေသည်...",
+                              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (reviewText != null && reviewText.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.all(15),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1A1A2A),
+                          borderRadius: BorderRadius.circular(14),
+                          border: const Border(
+                            left: BorderSide(color: Color(0xFF4A9EFF), width: 4),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Row(
+                              children: [
+                                Icon(Icons.description_outlined, color: Color(0xFF4A9EFF), size: 16),
+                                SizedBox(width: 6),
+                                Text(
+                                  "ဇာတ်လမ်းအညွှန်း (REVIEW)",
+                                  style: TextStyle(
+                                    color: Color(0xFF4A9EFF),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.4,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              reviewText,
+                              style: const TextStyle(
+                                color: Color(0xFFE2E8F0),
+                                fontSize: 13.5,
+                                height: 1.6,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Container(
+                        padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF151A24),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: const Color(0xFF263247), width: 1),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.description_outlined,
+                              size: 42,
+                              color: Colors.white.withOpacity(0.22),
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              "ဇာတ်လမ်းအညွှန်း မရှိသေးပါ",
+                              style: TextStyle(
+                                color: Color(0xFFC9D1D9),
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              "ဤဇာတ်ကားအတွက် Offline Cache ထဲတွင် အညွှန်းစာသား မတွေ့ရှိပါ",
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Color(0xFF8B949E), fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
                   ],
                 ),
-              ),
-            ],
-          ),
         ),
       ],
     );
