@@ -96,6 +96,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           document.body.appendChild(t);
           setTimeout(function() { if (t.parentElement) t.remove(); }, 2500);
         }
+        window.__dpShowToast = showDpLockToast;
 
         // 1. Offline Badge ပြသခြင်း / ဖျောက်ခြင်း
         var pill = document.getElementById("dpOfflinePill");
@@ -332,8 +333,34 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           window.__dpApplyCombinedCartStorage();
         }
 
-        // 🖼️ Show folder.jpg as the poster thumbnail on trailer.mp4 <video> in folder detail pages
+        // 🖼️ Show folder.jpg poster on trailer.mp4, hide big centered play icon, add bottom Play bar & tap-poster-to-play
+        window.__dpEnsureTrailerStyle = function() {
+          if (document.getElementById("dpTrailerUiStyle")) return;
+          var style = document.createElement("style");
+          style.id = "dpTrailerUiStyle";
+          style.textContent =
+            "video::-webkit-media-controls-overlay-play-button," +
+            "video::-webkit-media-controls-start-playback-button{" +
+            "display:none!important;opacity:0!important;visibility:hidden!important;" +
+            "width:0!important;height:0!important;pointer-events:none!important;" +
+            "-webkit-appearance:none!important;transform:scale(0)!important;}" +
+            ".dp-video-wrap{position:relative!important;display:block!important;width:100%;line-height:0;}" +
+            ".dp-video-wrap>video{display:block;width:100%;margin:0!important;}" +
+            ".dp-trailer-bottom-bar{position:absolute;left:0;right:0;bottom:0;z-index:25;" +
+            "display:flex;align-items:center;justify-content:flex-start;" +
+            "padding:24px 10px 10px 10px;" +
+            "background:linear-gradient(to top,rgba(0,0,0,0.84) 0%,rgba(0,0,0,0.36) 60%,rgba(0,0,0,0) 100%);" +
+            "cursor:pointer;box-sizing:border-box;-webkit-tap-highlight-color:transparent;}" +
+            ".dp-trailer-play-pill{display:inline-flex;align-items:center;gap:6px;" +
+            "padding:5px 12px;border-radius:999px;background:rgba(13,17,23,0.86);" +
+            "border:1px solid rgba(0,230,118,0.72);color:#fff;font-size:12px;font-weight:700;" +
+            "line-height:1.25;letter-spacing:0.2px;box-shadow:0 2px 10px rgba(0,0,0,0.55);pointer-events:none;}" +
+            ".dp-trailer-play-pill svg{width:11px;height:11px;fill:#00e676;flex-shrink:0;}";
+          (document.head || document.documentElement).appendChild(style);
+        };
+
         window.__dpApplyTrailerFolderPoster = function() {
+          if (window.__dpApplyingTrailerUi) return;
           var rawPath = window.location.pathname || "";
           var decPath = rawPath;
           try { decPath = decodeURIComponent(rawPath); } catch (e) {}
@@ -349,6 +376,8 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           }
           var lowRel = origRel.toLowerCase();
           if (!origRel || lowRel === "movies" || lowRel === "series" || origRel.indexOf("/") === -1) return;
+
+          window.__dpEnsureTrailerStyle();
 
           function stripQueryAndHash(s) {
             var q = s.indexOf("?");
@@ -404,6 +433,41 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
             return false;
           }
 
+          function isPlayOverlayElement(el) {
+            if (!el || el.nodeType !== 1) return false;
+            if (el.classList && (el.classList.contains("dp-trailer-bottom-bar") || el.classList.contains("dp-trailer-play-pill"))) {
+              return false;
+            }
+            if (el.getAttribute("data-dp-moved-play") === "1") return false;
+            var cs = window.getComputedStyle(el);
+            if (cs.position !== "absolute" && cs.position !== "fixed") return false;
+            if (cs.display === "none" || cs.visibility === "hidden") return false;
+
+            var txt = (el.innerText || el.textContent || "").trim();
+            var lowTxt = txt.toLowerCase();
+            var meta = ((el.className && typeof el.className === "string" ? el.className : "") + " " + (el.id || "")).toLowerCase();
+            var skipWords = ["close", "dismiss", "download", "cart", "mute", "volume", "fullscreen", "expand", "back", "ဒေါင်း", "ပိတ်", "နောက်"];
+            for (var si = 0; si < skipWords.length; si++) {
+              if (meta.indexOf(skipWords[si]) !== -1 || lowTxt.indexOf(skipWords[si]) !== -1) {
+                return false;
+              }
+            }
+            if (txt.indexOf("×") !== -1 || txt.indexOf("✖") !== -1 || txt.indexOf("✕") !== -1) {
+              return false;
+            }
+
+            if (txt === "▶" || txt === "►" || txt === "▸" || txt === "▷" || lowTxt === "play" || lowTxt === "play trailer") {
+              return true;
+            }
+            if (meta.indexOf("play") !== -1 && meta.indexOf("playlist") === -1 && meta.indexOf("display") === -1) {
+              return true;
+            }
+            if (txt === "" && el.querySelector && el.querySelector("svg")) {
+              return true;
+            }
+            return false;
+          }
+
           function resolveFolderPosterUrl() {
             var targetSuffix = lowRel + "/folder.jpg";
             var firstFolderImg = "";
@@ -429,59 +493,278 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
             return "/api/poster?path=" + encodeURIComponent(origRel + "/folder.jpg");
           }
 
-          var posterUrl = resolveFolderPosterUrl();
-          if (!posterUrl) return;
+          function setupVideoBottomPlayUi(v) {
+            if (!v || !v.parentElement) return;
+            var p = v.parentElement;
+            var hostBox = null;
 
-          var videos = document.querySelectorAll("video");
-          for (var vIdx = 0; vIdx < videos.length; vIdx++) {
-            var v = videos[vIdx];
-            var curPoster = (v.getAttribute("poster") || "").trim();
-            if (v.getAttribute("data-dp-poster-applied") === posterUrl && curPoster === posterUrl) {
-              continue;
-            }
-            if (!curPoster || isVideoThumbUrl(curPoster)) {
-              v.setAttribute("poster", posterUrl);
-              v.setAttribute("data-dp-poster-applied", posterUrl);
-              if (!v.style.backgroundColor) {
-                v.style.backgroundColor = "#000";
+            if (p.classList && p.classList.contains("dp-video-wrap")) {
+              hostBox = p;
+            } else {
+              var isDedicated = false;
+              if (p !== document.body && p !== document.documentElement && p.tagName !== "FORM") {
+                var pVideos = p.querySelectorAll("video").length;
+                var pOther = p.querySelectorAll("h1,h2,h3,h4,p,table,ul,ol,form,article,section,header,footer,img").length;
+                if (pVideos === 1 && pOther === 0) {
+                  var vr = v.getBoundingClientRect();
+                  var pr = p.getBoundingClientRect();
+                  if (vr.width === 0 || vr.height === 0 || pr.width === 0 || pr.height === 0 ||
+                      (Math.abs(pr.height - vr.height) <= 36 && Math.abs(pr.width - vr.width) <= 36)) {
+                    isDedicated = true;
+                  }
+                }
               }
-            } else if (curPoster !== posterUrl && curPoster.toLowerCase().indexOf("folder.jpg") === -1) {
-              if (v.getAttribute("data-dp-poster-checked") !== curPoster) {
-                v.setAttribute("data-dp-poster-checked", curPoster);
-                (function(videoEl, testSrc, fbUrl) {
-                  var probe = new Image();
-                  probe.onerror = function() {
-                    videoEl.setAttribute("poster", fbUrl);
-                    videoEl.setAttribute("data-dp-poster-applied", fbUrl);
-                    if (!videoEl.style.backgroundColor) {
-                      videoEl.style.backgroundColor = "#000";
+
+              if (isDedicated) {
+                if (window.getComputedStyle(p).position === "static") {
+                  p.style.position = "relative";
+                }
+                hostBox = p;
+              } else {
+                var vcs = window.getComputedStyle(v);
+                var wrap = document.createElement("div");
+                wrap.className = "dp-video-wrap";
+                wrap.style.marginTop = vcs.marginTop;
+                wrap.style.marginRight = vcs.marginRight;
+                wrap.style.marginBottom = vcs.marginBottom;
+                wrap.style.marginLeft = vcs.marginLeft;
+                if (vcs.maxWidth && vcs.maxWidth !== "none") {
+                  wrap.style.maxWidth = vcs.maxWidth;
+                }
+                if (vcs.alignSelf && vcs.alignSelf !== "auto") {
+                  wrap.style.alignSelf = vcs.alignSelf;
+                }
+                p.insertBefore(wrap, v);
+                wrap.appendChild(v);
+                hostBox = wrap;
+              }
+            }
+
+            // Hide any custom centered play overlay sitting inside the dedicated video box
+            var hostKids = hostBox.children;
+            var hostRect = hostBox.getBoundingClientRect();
+            for (var hk = 0; hk < hostKids.length; hk++) {
+              var kid = hostKids[hk];
+              if (kid === v) continue;
+              if (isPlayOverlayElement(kid)) {
+                var kr = kid.getBoundingClientRect();
+                var nearCenter = true;
+                if (hostRect.width > 0 && hostRect.height > 0 && kr.width > 0 && kr.height > 0) {
+                  var kcx = kr.left + kr.width / 2;
+                  var kcy = kr.top + kr.height / 2;
+                  var hcx = hostRect.left + hostRect.width / 2;
+                  var hcy = hostRect.top + hostRect.height / 2;
+                  nearCenter = Math.abs(kcx - hcx) <= hostRect.width * 0.35 && Math.abs(kcy - hcy) <= hostRect.height * 0.35;
+                }
+                if (nearCenter) {
+                  kid.style.setProperty("display", "none", "important");
+                  kid.setAttribute("data-dp-moved-play", "1");
+                }
+              }
+            }
+
+            var bar = hostBox.querySelector(":scope > .dp-trailer-bottom-bar");
+            if (v.getAttribute("data-dp-trailer-ui") === "1") {
+              if (bar) {
+                var vStyle2 = window.getComputedStyle(v);
+                bar.style.borderBottomLeftRadius = vStyle2.borderBottomLeftRadius || "0px";
+                bar.style.borderBottomRightRadius = vStyle2.borderBottomRightRadius || "0px";
+              }
+              return;
+            }
+            v.setAttribute("data-dp-trailer-ui", "1");
+
+            if (!v.style.cursor) {
+              v.style.cursor = "pointer";
+            }
+
+            if (v.hasAttribute("controls")) {
+              v.setAttribute("data-dp-had-controls", "1");
+            }
+
+            var shouldShowPosterBar = v.paused && v.currentTime === 0 && !v.hasAttribute("autoplay");
+            if (shouldShowPosterBar && v.getAttribute("data-dp-had-controls") === "1") {
+              v.removeAttribute("controls");
+            }
+
+            if (!bar) {
+              bar = document.createElement("div");
+              bar.className = "dp-trailer-bottom-bar";
+              var vStyle = window.getComputedStyle(v);
+              bar.style.borderBottomLeftRadius = vStyle.borderBottomLeftRadius || "0px";
+              bar.style.borderBottomRightRadius = vStyle.borderBottomRightRadius || "0px";
+              bar.innerHTML =
+                '<span class="dp-trailer-play-pill">' +
+                '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>' +
+                '<span>Play Trailer</span>' +
+                '</span>';
+              bar.style.display = shouldShowPosterBar ? "flex" : "none";
+              hostBox.appendChild(bar);
+            }
+
+            function startTrailerPlayback(evt) {
+              if (window.__DP_IS_OFFLINE) {
+                if (evt) {
+                  evt.preventDefault();
+                  evt.stopPropagation();
+                }
+                if (window.__dpShowToast) {
+                  window.__dpShowToast("ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Trailer ကြည့်ရှုနိုင်ပါမည်");
+                }
+                return;
+              }
+              v.setAttribute("data-dp-started", "1");
+              if (v.getAttribute("data-dp-had-controls") === "1" && !v.hasAttribute("controls")) {
+                v.setAttribute("controls", "");
+              }
+              if (bar) {
+                bar.style.display = "none";
+              }
+              var playPromise = v.play();
+              if (playPromise && typeof playPromise.catch === "function") {
+                playPromise.catch(function() {
+                  if (v.paused && v.currentTime === 0) {
+                    v.removeAttribute("data-dp-started");
+                    if (v.getAttribute("data-dp-had-controls") === "1") {
+                      v.removeAttribute("controls");
                     }
-                  };
-                  probe.src = testSrc;
-                })(v, curPoster, posterUrl);
-              }
-            }
-          }
-
-          var thumbImgs = document.querySelectorAll("img");
-          for (var tIdx = 0; tIdx < thumbImgs.length; tIdx++) {
-            var ti = thumbImgs[tIdx];
-            var tSrc = ti.getAttribute("src") || "";
-            if (isVideoThumbUrl(tSrc) && ti.getAttribute("data-dp-img-fb") !== "1") {
-              ti.setAttribute("data-dp-img-fb", "1");
-              (function(imgEl, fbUrl) {
-                imgEl.addEventListener("error", function() {
-                  if (imgEl.getAttribute("data-dp-img-swapped") !== "1") {
-                    imgEl.setAttribute("data-dp-img-swapped", "1");
-                    imgEl.setAttribute("src", fbUrl);
+                    if (bar) {
+                      bar.style.display = "flex";
+                    }
                   }
                 });
-                if (imgEl.complete && imgEl.naturalWidth === 0) {
-                  imgEl.setAttribute("data-dp-img-swapped", "1");
-                  imgEl.setAttribute("src", fbUrl);
-                }
-              })(ti, posterUrl);
+              }
             }
+
+            bar.addEventListener("click", function(e) {
+              e.preventDefault();
+              e.stopPropagation();
+              startTrailerPlayback(e);
+            });
+
+            v.addEventListener("click", function(e) {
+              if (v.getAttribute("data-dp-started") !== "1") {
+                e.preventDefault();
+                e.stopPropagation();
+                startTrailerPlayback(e);
+                return;
+              }
+              if (v.paused) {
+                var rect = v.getBoundingClientRect();
+                if (rect.height <= 0 || e.clientY < rect.bottom - 52) {
+                  var rp = v.play();
+                  if (rp && typeof rp.catch === "function") {
+                    rp.catch(function(){});
+                  }
+                }
+              }
+            });
+
+            v.addEventListener("play", function() {
+              v.setAttribute("data-dp-started", "1");
+              if (v.getAttribute("data-dp-had-controls") === "1" && !v.hasAttribute("controls")) {
+                v.setAttribute("controls", "");
+              }
+              if (bar) {
+                bar.style.display = "none";
+              }
+            });
+
+            v.addEventListener("error", function() {
+              if (v.currentTime === 0) {
+                v.removeAttribute("data-dp-started");
+                if (v.getAttribute("data-dp-had-controls") === "1") {
+                  v.removeAttribute("controls");
+                }
+                if (bar) {
+                  bar.style.display = "flex";
+                }
+              }
+            });
+          }
+
+          window.__dpApplyingTrailerUi = true;
+          try {
+            var posterUrl = resolveFolderPosterUrl();
+            if (!posterUrl) return;
+
+            var videos = document.querySelectorAll("video");
+            for (var vIdx = 0; vIdx < videos.length; vIdx++) {
+              var v = videos[vIdx];
+              var curPoster = (v.getAttribute("poster") || "").trim();
+              if (v.getAttribute("data-dp-poster-applied") !== posterUrl || curPoster !== posterUrl) {
+                if (!curPoster || isVideoThumbUrl(curPoster)) {
+                  v.setAttribute("poster", posterUrl);
+                  v.setAttribute("data-dp-poster-applied", posterUrl);
+                  if (!v.style.backgroundColor) {
+                    v.style.backgroundColor = "#000";
+                  }
+                } else if (curPoster !== posterUrl && curPoster.toLowerCase().indexOf("folder.jpg") === -1) {
+                  if (v.getAttribute("data-dp-poster-checked") !== curPoster) {
+                    v.setAttribute("data-dp-poster-checked", curPoster);
+                    (function(videoEl, testSrc, fbUrl) {
+                      var probe = new Image();
+                      probe.onerror = function() {
+                        videoEl.setAttribute("poster", fbUrl);
+                        videoEl.setAttribute("data-dp-poster-applied", fbUrl);
+                        if (!videoEl.style.backgroundColor) {
+                          videoEl.style.backgroundColor = "#000";
+                        }
+                      };
+                      probe.src = testSrc;
+                    })(v, curPoster, posterUrl);
+                  }
+                }
+              }
+
+              setupVideoBottomPlayUi(v);
+            }
+
+            var thumbImgs = document.querySelectorAll("img");
+            for (var tIdx = 0; tIdx < thumbImgs.length; tIdx++) {
+              var ti = thumbImgs[tIdx];
+              var tSrc = ti.getAttribute("src") || "";
+              if (isVideoThumbUrl(tSrc)) {
+                if (ti.getAttribute("data-dp-img-fb") !== "1") {
+                  ti.setAttribute("data-dp-img-fb", "1");
+                  (function(imgEl, fbUrl) {
+                    imgEl.addEventListener("error", function() {
+                      if (imgEl.getAttribute("data-dp-img-swapped") !== "1") {
+                        imgEl.setAttribute("data-dp-img-swapped", "1");
+                        imgEl.setAttribute("src", fbUrl);
+                      }
+                    });
+                    if (imgEl.complete && imgEl.naturalWidth === 0) {
+                      imgEl.setAttribute("data-dp-img-swapped", "1");
+                      imgEl.setAttribute("src", fbUrl);
+                    }
+                  })(ti, posterUrl);
+                }
+
+                // Also nudge any centered play icon overlay on a trailer <img> thumbnail card to bottom-left
+                var ip = ti.parentElement;
+                if (ip && ip !== document.body && ip.querySelectorAll("img").length === 1) {
+                  var iKids = ip.children;
+                  for (var ik = 0; ik < iKids.length; ik++) {
+                    var ov = iKids[ik];
+                    if (ov === ti) continue;
+                    if (isPlayOverlayElement(ov)) {
+                      ov.style.setProperty("top", "auto", "important");
+                      ov.style.setProperty("bottom", "8px", "important");
+                      ov.style.setProperty("left", "8px", "important");
+                      ov.style.setProperty("right", "auto", "important");
+                      ov.style.setProperty("transform", "none", "important");
+                      ov.style.setProperty("width", "32px", "important");
+                      ov.style.setProperty("height", "32px", "important");
+                      ov.style.setProperty("font-size", "13px", "important");
+                      ov.setAttribute("data-dp-moved-play", "1");
+                    }
+                  }
+                }
+              }
+            }
+          } finally {
+            window.__dpApplyingTrailerUi = false;
           }
         };
 
