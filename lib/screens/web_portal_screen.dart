@@ -456,7 +456,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
               return false;
             }
 
-            if (txt === "▶" || txt === "►" || txt === "▸" || txt === "▷" || lowTxt === "play" || lowTxt === "play trailer") {
+            if (txt === "▶" || txt === "►" || txt === "▸" || txt === "▷" || lowTxt === "play" || lowTxt === "နမူနာ ဗီဒီယို ကြည့်မယ်") {
               return true;
             }
             if (meta.indexOf("play") !== -1 && meta.indexOf("playlist") === -1 && meta.indexOf("display") === -1) {
