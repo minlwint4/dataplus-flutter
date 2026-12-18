@@ -456,7 +456,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
               return false;
             }
 
-            if (txt === "▶" || txt === "►" || txt === "▸" || txt === "▷" || lowTxt === "play" || lowTxt === "နမူနာ ဗီဒီယို ကြည့်မယ်") {
+            if (txt === "▶" || txt === "►" || txt === "▸" || txt === "▷" || lowTxt === "play" || lowTxt === "play trailer" || txt.indexOf("နမူနာ ဗီဒီယို") !== -1) {
               return true;
             }
             if (meta.indexOf("play") !== -1 && meta.indexOf("playlist") === -1 && meta.indexOf("display") === -1) {
@@ -609,7 +609,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                   evt.stopPropagation();
                 }
                 if (window.__dpShowToast) {
-                  window.__dpShowToast("ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Trailer ကြည့်ရှုနိုင်ပါမည်");
+                  window.__dpShowToast("ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ နမူနာ ဗီဒီယို ကြည့်ရှုနိုင်ပါမည်");
                 }
                 return;
               }
@@ -1057,7 +1057,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                   if (el && el.tagName === 'VIDEO' && isOffline) {
                     var msg = document.createElement('div');
                     msg.style.cssText = 'position:fixed;bottom:75px;left:50%;transform:translateX(-50%);background:#7c2d12;border:1px solid #fb923c;color:#fff;padding:10px 18px;border-radius:24px;font-size:12px;font-weight:bold;z-index:999999;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,0.8);';
-                    msg.innerText = 'ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ Trailer ကြည့်ရှုနိုင်ပါမည်';
+                    msg.innerText = 'ဆိုင် Wi-Fi ချိတ်ဆက်ထားမှ နမူနာ ဗီဒီယို ကြည့်ရှုနိုင်ပါမည်';
                     document.body.appendChild(msg);
                     setTimeout(function() { if (msg.parentElement) msg.remove(); }, 3000);
                   }
