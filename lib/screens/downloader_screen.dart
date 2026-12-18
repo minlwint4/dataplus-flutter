@@ -66,7 +66,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   String? _activeDetailReview;
   String? _loadedReviewFolderRel;
   bool _isLoadingDetailReview = false;
-  int _detailTabIndex = 0; // 0 = ကြည့်မည်, 1 = ဇာတ်လမ်းအညွှန်း
+  int _detailTabIndex = 0; // 0 = PLAY, 1 = ဇာတ်လမ်းအညွှန်း
 
   bool _isWatchSelectionMode = false;
   bool _isWatchSearching = false;
@@ -888,7 +888,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             Image.file(
               posterFile,
               fit: BoxFit.cover,
-              cacheWidth: 140,
+              cacheWidth: 180,
               errorBuilder: (_, __, ___) =>
                   _buildFinishedFallbackThumb(isApk: false, width: width, height: height),
             ),
@@ -3575,7 +3575,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             ),
           ),
 
-        // Top 2-Tab Bar: [ ကြည့်မည် ] [ ဇာတ်လမ်းအညွှန်း ]
+        // Top 2-Tab Bar: [ PLAY ] [ ဇာတ်လမ်းအညွှန်း ]
         if (!_isWatchSelectionMode)
           Container(
             margin: const EdgeInsets.fromLTRB(12, 2, 12, 8),
@@ -3589,7 +3589,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
               children: [
                 _buildDetailTopTabButton(
                   index: 0,
-                  label: "ကြည့်မည်",
+                  label: "PLAY",
                   icon: Icons.play_circle_outline_rounded,
                   activeIcon: Icons.play_circle_fill_rounded,
                   accentColor: const Color(0xFF00E676),
@@ -3613,9 +3613,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   key: PageStorageKey<String>('detail_watch_${group.info.relativePath}'),
                   padding: const EdgeInsets.fromLTRB(12, 2, 12, 20),
                   children: [
-                    // 1. TOP: Movie / Series Poster + Title + Stats Card
+                    // 1. TOP: Large Movie / Series Poster (folder.jpg) + Title + Stats Card
                     Container(
-                      padding: const EdgeInsets.all(12),
+                      padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
                         gradient: const LinearGradient(
                           colors: [Color(0xFF171E2E), Color(0xFF111622)],
@@ -3625,86 +3625,102 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         borderRadius: BorderRadius.circular(16),
                         border: Border.all(color: const Color(0xFF2B3A4F), width: 1.1),
                       ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: SizedBox(
-                              width: 102,
-                              height: 146,
-                              child: posterFile != null
-                                  ? Image.file(
-                                      posterFile,
-                                      fit: BoxFit.cover,
-                                      cacheWidth: 300,
-                                      errorBuilder: (_, __, ___) => _buildGridPosterPlaceholder(group),
-                                    )
-                                  : _buildGridPosterPlaceholder(group),
-                            ),
-                          ),
-                          const SizedBox(width: 13),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 240),
+                              child: AspectRatio(
+                                aspectRatio: 0.72,
+                                child: Container(
                                   decoration: BoxDecoration(
-                                    color: (isSeries ? const Color(0xFF238636) : const Color(0xFF1F6FEB))
-                                        .withOpacity(0.22),
-                                    borderRadius: BorderRadius.circular(8),
+                                    borderRadius: BorderRadius.circular(14),
                                     border: Border.all(
-                                      color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
-                                      width: 0.9,
+                                      color: Colors.white.withOpacity(0.28),
+                                      width: 1.2,
                                     ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withOpacity(0.55),
+                                        blurRadius: 16,
+                                        offset: const Offset(0, 6),
+                                      ),
+                                    ],
                                   ),
-                                  child: Text(
-                                    isSeries ? "📺 SERIES" : "🎬 MOVIE",
-                                    style: TextStyle(
-                                      color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.bold,
-                                    ),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(13),
+                                    child: posterFile != null
+                                        ? Image.file(
+                                            posterFile,
+                                            fit: BoxFit.cover,
+                                            cacheWidth: 600,
+                                            errorBuilder: (_, __, ___) => _buildGridPosterPlaceholder(group),
+                                          )
+                                        : _buildGridPosterPlaceholder(group),
                                   ),
                                 ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  group.info.displayName,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 15.5,
-                                    fontWeight: FontWeight.bold,
-                                    height: 1.3,
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  isSeries
-                                      ? "စုစုပေါင်း: ${files.length} ပိုင်း • ${_formatBytes(group.totalBytes)}"
-                                      : "ဖိုင်အရေအတွက်: ${files.length} ဖိုင် • ${_formatBytes(group.totalBytes)}",
-                                  style: const TextStyle(
-                                    color: Color(0xFF94A3B8),
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                if (watchedCount > 0) ...[
-                                  const SizedBox(height: 5),
-                                  Text(
-                                    isSeries
-                                        ? "✓ ကြည့်ပြီး $watchedCount / ${files.length} ပိုင်း"
-                                        : "✓ ကြည့်ပြီးပါပြီ",
-                                    style: const TextStyle(
-                                      color: Color(0xFF00E676),
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ],
-                              ],
+                              ),
                             ),
                           ),
+                          const SizedBox(height: 14),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
+                            decoration: BoxDecoration(
+                              color: (isSeries ? const Color(0xFF238636) : const Color(0xFF1F6FEB))
+                                  .withOpacity(0.22),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
+                                width: 0.9,
+                              ),
+                            ),
+                            child: Text(
+                              isSeries ? "📺 SERIES" : "🎬 MOVIE",
+                              style: TextStyle(
+                                color: isSeries ? const Color(0xFF00E676) : const Color(0xFF58A6FF),
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            group.info.displayName,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.bold,
+                              height: 1.3,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            isSeries
+                                ? "စုစုပေါင်း: ${files.length} ပိုင်း • ${_formatBytes(group.totalBytes)}"
+                                : "ဖိုင်အရေအတွက်: ${files.length} ဖိုင် • ${_formatBytes(group.totalBytes)}",
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Color(0xFF94A3B8),
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (watchedCount > 0) ...[
+                            const SizedBox(height: 5),
+                            Text(
+                              isSeries
+                                  ? "✓ ကြည့်ပြီး $watchedCount / ${files.length} ပိုင်း"
+                                  : "✓ ကြည့်ပြီးပါပြီ",
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Color(0xFF00E676),
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -3924,8 +3940,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
               _buildFinishedThumbnail(
                 item,
                 isApk,
-                width: 48,
-                height: 64,
+                width: 56,
+                height: 76,
                 showPlayBadge: false,
               ),
               const SizedBox(width: 11),
