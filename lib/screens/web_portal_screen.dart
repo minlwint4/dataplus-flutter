@@ -332,6 +332,163 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           window.__dpApplyCombinedCartStorage();
         }
 
+        // 🖼️ Show folder.jpg as the poster thumbnail on trailer.mp4 <video> in folder detail pages
+        window.__dpApplyTrailerFolderPoster = function() {
+          var rawPath = window.location.pathname || "";
+          var decPath = rawPath;
+          try { decPath = decodeURIComponent(rawPath); } catch (e) {}
+          decPath = decPath.split("\\\\").join("/");
+          while (decPath.length > 1 && decPath.charAt(decPath.length - 1) === "/") {
+            decPath = decPath.substring(0, decPath.length - 1);
+          }
+          if (decPath.toLowerCase().indexOf("/folder/") !== 0) return;
+
+          var origRel = decPath.substring("/folder/".length);
+          while (origRel.length > 0 && origRel.charAt(0) === "/") {
+            origRel = origRel.substring(1);
+          }
+          var lowRel = origRel.toLowerCase();
+          if (!origRel || lowRel === "movies" || lowRel === "series" || origRel.indexOf("/") === -1) return;
+
+          function stripQueryAndHash(s) {
+            var q = s.indexOf("?");
+            if (q !== -1) s = s.substring(0, q);
+            var h = s.indexOf("#");
+            if (h !== -1) s = s.substring(0, h);
+            return s;
+          }
+
+          function hasVideoExt(s) {
+            var clean = stripQueryAndHash(s).toLowerCase();
+            var exts = [".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v"];
+            for (var k = 0; k < exts.length; k++) {
+              if (clean.length >= exts[k].length && clean.lastIndexOf(exts[k]) === clean.length - exts[k].length) {
+                return true;
+              }
+            }
+            return false;
+          }
+
+          function toLocalPosterPath(rawSrc) {
+            if (!rawSrc) return "";
+            try {
+              var u = new URL(rawSrc, window.location.origin);
+              if (u.pathname.toLowerCase() === "/api/poster") {
+                return u.pathname + u.search;
+              }
+            } catch (e) {
+              var idx = rawSrc.indexOf("/api/poster");
+              if (idx !== -1) return rawSrc.substring(idx);
+            }
+            return "";
+          }
+
+          function isVideoThumbUrl(rawUrl) {
+            if (!rawUrl) return false;
+            var low = rawUrl.toLowerCase();
+            if (low.indexOf("folder.jpg") !== -1 && low.indexOf("/api/poster") !== -1) return false;
+            if (hasVideoExt(rawUrl)) return true;
+            if (low.indexOf("/api/thumbnail") !== -1) {
+              var decU = low;
+              try { decU = decodeURIComponent(low); } catch (e) {}
+              if (decU.indexOf("trailer") !== -1 ||
+                  decU.indexOf(".mp4") !== -1 ||
+                  decU.indexOf(".mkv") !== -1 ||
+                  decU.indexOf(".avi") !== -1 ||
+                  decU.indexOf(".mov") !== -1 ||
+                  decU.indexOf(".webm") !== -1 ||
+                  decU.indexOf(".m4v") !== -1) {
+                return true;
+              }
+            }
+            return false;
+          }
+
+          function resolveFolderPosterUrl() {
+            var targetSuffix = lowRel + "/folder.jpg";
+            var firstFolderImg = "";
+            var firstPosterImg = "";
+            var imgs = document.querySelectorAll("img");
+            for (var i = 0; i < imgs.length; i++) {
+              var rawSrc = imgs[i].getAttribute("src") || "";
+              var localP = toLocalPosterPath(rawSrc);
+              if (!localP) continue;
+              if (!firstPosterImg) firstPosterImg = localP;
+              var decP = localP;
+              try { decP = decodeURIComponent(localP); } catch (e) {}
+              var decPLow = decP.split("\\\\").join("/").split("+").join(" ").toLowerCase();
+              if (decPLow.indexOf(targetSuffix) !== -1) {
+                return localP;
+              }
+              if (!firstFolderImg && decPLow.indexOf("folder.jpg") !== -1) {
+                firstFolderImg = localP;
+              }
+            }
+            if (firstFolderImg) return firstFolderImg;
+            if (firstPosterImg) return firstPosterImg;
+            return "/api/poster?path=" + encodeURIComponent(origRel + "/folder.jpg");
+          }
+
+          var posterUrl = resolveFolderPosterUrl();
+          if (!posterUrl) return;
+
+          var videos = document.querySelectorAll("video");
+          for (var vIdx = 0; vIdx < videos.length; vIdx++) {
+            var v = videos[vIdx];
+            var curPoster = (v.getAttribute("poster") || "").trim();
+            if (v.getAttribute("data-dp-poster-applied") === posterUrl && curPoster === posterUrl) {
+              continue;
+            }
+            if (!curPoster || isVideoThumbUrl(curPoster)) {
+              v.setAttribute("poster", posterUrl);
+              v.setAttribute("data-dp-poster-applied", posterUrl);
+              if (!v.style.backgroundColor) {
+                v.style.backgroundColor = "#000";
+              }
+            } else if (curPoster !== posterUrl && curPoster.toLowerCase().indexOf("folder.jpg") === -1) {
+              if (v.getAttribute("data-dp-poster-checked") !== curPoster) {
+                v.setAttribute("data-dp-poster-checked", curPoster);
+                (function(videoEl, testSrc, fbUrl) {
+                  var probe = new Image();
+                  probe.onerror = function() {
+                    videoEl.setAttribute("poster", fbUrl);
+                    videoEl.setAttribute("data-dp-poster-applied", fbUrl);
+                    if (!videoEl.style.backgroundColor) {
+                      videoEl.style.backgroundColor = "#000";
+                    }
+                  };
+                  probe.src = testSrc;
+                })(v, curPoster, posterUrl);
+              }
+            }
+          }
+
+          var thumbImgs = document.querySelectorAll("img");
+          for (var tIdx = 0; tIdx < thumbImgs.length; tIdx++) {
+            var ti = thumbImgs[tIdx];
+            var tSrc = ti.getAttribute("src") || "";
+            if (isVideoThumbUrl(tSrc) && ti.getAttribute("data-dp-img-fb") !== "1") {
+              ti.setAttribute("data-dp-img-fb", "1");
+              (function(imgEl, fbUrl) {
+                imgEl.addEventListener("error", function() {
+                  if (imgEl.getAttribute("data-dp-img-swapped") !== "1") {
+                    imgEl.setAttribute("data-dp-img-swapped", "1");
+                    imgEl.setAttribute("src", fbUrl);
+                  }
+                });
+                if (imgEl.complete && imgEl.naturalWidth === 0) {
+                  imgEl.setAttribute("data-dp-img-swapped", "1");
+                  imgEl.setAttribute("src", fbUrl);
+                }
+              })(ti, posterUrl);
+            }
+          }
+        };
+
+        window.__dpApplyTrailerFolderPoster();
+        setTimeout(window.__dpApplyTrailerFolderPoster, 200);
+        setTimeout(window.__dpApplyTrailerFolderPoster, 600);
+
         if (!window.__dpOfflineObserverInstalled && document.body) {
           window.__dpOfflineObserverInstalled = true;
           var obs = new MutationObserver(function() {
@@ -340,6 +497,9 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
             }
             if (window.__dpApplyCombinedCartStorage) {
               window.__dpApplyCombinedCartStorage();
+            }
+            if (window.__dpApplyTrailerFolderPoster) {
+              window.__dpApplyTrailerFolderPoster();
             }
           });
           obs.observe(document.body, { childList: true, subtree: true });
