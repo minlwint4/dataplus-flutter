@@ -2849,17 +2849,23 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (hasFiles)
-                SizedBox(
-                  height: 154,
-                  child: bannerFile != null
-                      ? Image.file(
-                          bannerFile,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) =>
-                              _buildCategoryBannerFallback(fallbackIcon, accentColor),
-                        )
-                      : _buildCategoryBannerFallback(fallbackIcon, accentColor),
-                ),
+                bannerFile != null
+                    ? Image.file(
+                        bannerFile,
+                        width: double.infinity,
+                        fit: BoxFit.fitWidth,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => SizedBox(
+                          height: 140,
+                          width: double.infinity,
+                          child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                        ),
+                      )
+                    : SizedBox(
+                        height: 140,
+                        width: double.infinity,
+                        child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                      ),
               Container(
                 padding: EdgeInsets.symmetric(horizontal: 14, vertical: hasFiles ? 10 : 13),
                 decoration: const BoxDecoration(
