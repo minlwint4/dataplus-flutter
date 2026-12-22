@@ -21,10 +21,13 @@ class OfflineCacheService {
   static const String _hiddenSystemDir = '/storage/emulated/0/Download/.Dataplus';
   static const String _userNameFilePath = '/storage/emulated/0/Download/.Dataplus/user_name.txt';
   static const String _oldUserNameFilePath = '/storage/emulated/0/Download/DataPlus/user_name.txt';
+  static const String _packVersionKey = 'dp_cache_pack_version';
 
   final ValueNotifier<bool> onlineNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<int> posterIndexVersion = ValueNotifier<int>(0);
   final ValueNotifier<int> catalogSyncCompletedVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> cachePackUpdatedVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> webViewCacheClearVersion = ValueNotifier<int>(0);
   final ValueNotifier<CacheSyncUiState> syncUiNotifier =
       ValueNotifier<CacheSyncUiState>(const CacheSyncUiState.idle());
 
@@ -53,6 +56,15 @@ class OfflineCacheService {
   static const int _maxDpkRamSliceBytes = 48 * 1024 * 1024;
   int _dpkRamSliceBytesUsed = 0;
   int _dpkBuiltAt = 0;
+  String _dpkManifestVersion = '';
+  DateTime _lastPackVersionCheckAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String _failedPackVersion = '';
+  DateTime _lastPackDownloadFailAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _isCheckingPackVersion = false;
+
+  String get _dpkVersionTag => _dpkManifestVersion.isNotEmpty
+      ? _dpkManifestVersion
+      : (_dpkBuiltAt > 0 ? '$_dpkBuiltAt' : '0');
 
   String? _activeUpstreamHost;
   bool _isOnline = false;
@@ -172,6 +184,7 @@ class OfflineCacheService {
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
+    _dpkManifestVersion = '';
 
     try {
       final f = _dpkFile;
@@ -254,6 +267,10 @@ class OfflineCacheService {
           try {
             final parsed = jsonDecode(utf8.decode(mBytes, allowMalformed: true));
             if (parsed is Map) {
+              final rawVer = (parsed['version'] ?? '').toString().trim();
+              if (rawVer.isNotEmpty) {
+                _dpkManifestVersion = rawVer;
+              }
               final Map<String, dynamic> syncedManifest = {};
               final foldersRaw = parsed['folders'];
               if (foldersRaw is Map) {
@@ -1127,12 +1144,83 @@ class OfflineCacheService {
         }
         if (!wasOnline || forceSync) {
           unawaited(syncCatalogInBackground(liveHost, forceRestart: forceSync));
+        } else if (!_isSyncing) {
+          unawaited(_checkServerPackVersionAndSync(liveHost));
         }
       } else {
         _markOfflineNow();
       }
     } finally {
       _isCheckingConnectivity = false;
+    }
+  }
+
+  bool _isPackVersionChanged(String localVersion, String serverVersion) {
+    final srv = serverVersion.trim();
+    if (srv.isEmpty) return false;
+
+    final effectiveLocal = localVersion.trim().isNotEmpty
+        ? localVersion.trim()
+        : _dpkManifestVersion.trim();
+    if (effectiveLocal.isNotEmpty) {
+      return effectiveLocal != srv;
+    }
+
+    // Legacy upgrade fallback when old cache.dpk existed before dp_cache_pack_version was saved
+    if (_dpkBuiltAt > 0) {
+      final srvTs = int.tryParse(_normTs(srv)) ?? 0;
+      if (srvTs > 0 && (srvTs - _dpkBuiltAt).abs() <= 10) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _checkServerPackVersionAndSync(String host) async {
+    if (_isCheckingPackVersion || _isSyncing || !_isOnline) return;
+    final now = DateTime.now();
+    if (now.difference(_lastPackVersionCheckAt) < const Duration(seconds: 8)) {
+      return;
+    }
+    _isCheckingPackVersion = true;
+    _lastPackVersionCheckAt = now;
+    try {
+      final packInfo = await _fetchPackInfo(host);
+      if (packInfo == null || !_isOnline || _isSyncing) return;
+
+      final bool exists = packInfo['exists'] == true;
+      final bool building = packInfo['building'] == true;
+      final int sizeBytes = (packInfo['size_bytes'] is num)
+          ? (packInfo['size_bytes'] as num).toInt()
+          : 0;
+      final String serverVersion = (packInfo['version'] ?? '').toString().trim();
+
+      if (!exists || building || sizeBytes <= 10240 || serverVersion.isEmpty) {
+        return;
+      }
+
+      final prefs = await SharedPreferences.getInstance();
+      final String localVersion = (prefs.getString(_packVersionKey) ?? '').trim();
+
+      if (!_isPackVersionChanged(localVersion, serverVersion)) {
+        if (localVersion != serverVersion) {
+          await prefs.setString(_packVersionKey, serverVersion);
+        }
+        return;
+      }
+
+      if (_failedPackVersion == serverVersion &&
+          now.difference(_lastPackDownloadFailAt) < const Duration(seconds: 30)) {
+        return;
+      }
+
+      debugPrint(
+        '[OfflineCache] New cache.dpk version detected ($localVersion -> $serverVersion), auto-syncing...',
+      );
+      unawaited(syncCatalogInBackground(host, forceRestart: true));
+    } catch (_) {
+    } finally {
+      _isCheckingPackVersion = false;
     }
   }
 
@@ -1570,6 +1658,28 @@ class OfflineCacheService {
     await request.response.close();
   }
 
+  bool _etagMatches(HttpRequest request, String etag) {
+    final inm = request.headers.value('if-none-match');
+    if (inm == null || inm.isEmpty) return false;
+    final trimmed = inm.trim();
+    return trimmed == etag || trimmed == 'W/$etag' || trimmed.contains(etag);
+  }
+
+  String _buildFileEtag(File file, String storedV) {
+    int sz = 0;
+    int mMs = 0;
+    try {
+      final st = file.statSync();
+      sz = st.size;
+      mMs = st.modified.millisecondsSinceEpoch;
+    } catch (_) {}
+    return '"disk_${storedV}_${sz}_$mMs"';
+  }
+
+  String _buildDpkEtag(_DpkEntry entry) {
+    return '"dpk_${_dpkVersionTag}_${entry.offset}_${entry.length}"';
+  }
+
   Future<void> _handleCachedBinary(HttpRequest request) async {
     final uri = request.uri;
     final referer = request.headers.value('referer');
@@ -1600,23 +1710,48 @@ class OfflineCacheService {
 
     final host = _isOnline ? _activeUpstreamHost : null;
 
+    Future<void> sendFileWithEtag(File file, String mime, String vTag) async {
+      final etag = _buildFileEtag(file, vTag);
+      request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
+      request.response.headers.set('ETag', etag);
+      if (_etagMatches(request, etag)) {
+        request.response.statusCode = HttpStatus.notModified;
+        await request.response.close();
+        return;
+      }
+      request.response.headers.set('Content-Type', mime);
+      await file.openRead().pipe(request.response);
+    }
+
+    Future<bool> sendDpkWithEtag(_DpkEntry entry) async {
+      final etag = _buildDpkEtag(entry);
+      if (_etagMatches(request, etag)) {
+        request.response.statusCode = HttpStatus.notModified;
+        request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
+        request.response.headers.set('ETag', etag);
+        await request.response.close();
+        return true;
+      }
+      final packBytes = await _readDpkSlice(entry);
+      if (packBytes != null && packBytes.isNotEmpty) {
+        request.response.headers.set('Content-Type', entry.mime.isNotEmpty ? entry.mime : defaultMime);
+        request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
+        request.response.headers.set('ETag', etag);
+        request.response.add(packBytes);
+        await request.response.close();
+        return true;
+      }
+      return false;
+    }
+
     // 1. Offline ဖြစ်နေပါက Disk Cache သို့မဟုတ် cache.dpk Pack ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
     if (host == null) {
       if (localFile != null) {
-        request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
-        request.response.headers.set('Cache-Control', 'public, max-age=604800');
-        await localFile.openRead().pipe(request.response);
+        await sendFileWithEtag(localFile, localMeta['mime'] ?? defaultMime, _normTs(localMeta['v'] ?? ''));
         return;
       }
-      if (dpkEntry != null) {
-        final packBytes = await _readDpkSlice(dpkEntry);
-        if (packBytes != null && packBytes.isNotEmpty) {
-          request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-          request.response.headers.set('Cache-Control', 'public, max-age=604800');
-          request.response.add(packBytes);
-          await request.response.close();
-          return;
-        }
+      if (dpkEntry != null && await sendDpkWithEtag(dpkEntry)) {
+        return;
       }
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
@@ -1624,7 +1759,7 @@ class OfflineCacheService {
     }
 
     // 2. Online ဖြစ်နေသော်လည်း Delta Disk Cache သို့မဟုတ် cache.dpk ထဲတွင် အသစ်ဆုံးပိုစတာ ရှိပြီးသားဆိုပါက
-    //    Network မထွက်ဘဲ / Disk ထပ်မရေးဘဲ 0ms ချက်ချင်းထုတ်ပေးမည်
+    //    Network မထွက်ဘဲ / Disk ထပ်မရေးဘဲ 0ms ချက်ချင်းထုတ်ပေးမည် (ETag ဖြင့် WebView ကို Auto-Revalidate လုပ်စေမည်)
     final incomingV = _normTs(uri.queryParameters['v'] ?? '');
     final int incomingTs = int.tryParse(incomingV) ?? 0;
     final storedV = _normTs(meta['v'] ?? '');
@@ -1636,9 +1771,7 @@ class OfflineCacheService {
             (incomingTs > 0 && _dpkBuiltAt > 0 && incomingTs <= _dpkBuiltAt + 60));
 
     if (localDiskFresh) {
-      request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
-      request.response.headers.set('Cache-Control', 'public, max-age=86400');
-      await cachedFile.openRead().pipe(request.response);
+      await sendFileWithEtag(cachedFile, meta['mime'] ?? defaultMime, storedV);
       return;
     }
 
@@ -1650,15 +1783,8 @@ class OfflineCacheService {
             incomingTs == 0 ||
             (_dpkBuiltAt > 0 && incomingTs <= _dpkBuiltAt + 60));
 
-    if (dpkFresh) {
-      final packBytes = await _readDpkSlice(dpkEntry);
-      if (packBytes != null && packBytes.isNotEmpty) {
-        request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-        request.response.headers.set('Cache-Control', 'public, max-age=86400');
-        request.response.add(packBytes);
-        await request.response.close();
-        return;
-      }
+    if (dpkFresh && await sendDpkWithEtag(dpkEntry)) {
+      return;
     }
 
     // 3. Delta Update / cache.dpk ထုပ်ပြီးမှ အသစ်ပြောင်းထားသော folder.jpg ဖြစ်မှသာ Server ထံမှ ယူ၍ သိမ်းမည်
@@ -1685,26 +1811,20 @@ class OfflineCacheService {
         } catch (_) {}
       }
       request.response.headers.set('Content-Type', finalMime);
-      request.response.headers.set('Cache-Control', 'no-cache');
+      request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
+      request.response.headers.set('ETag', _buildFileEtag(cachedFile, incomingV));
       request.response.add(bytes);
       await request.response.close();
       return;
     }
 
     if (localFile != null) {
-      request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
-      await localFile.openRead().pipe(request.response);
+      await sendFileWithEtag(localFile, localMeta['mime'] ?? defaultMime, _normTs(localMeta['v'] ?? ''));
       return;
     }
 
-    if (dpkEntry != null) {
-      final packBytes = await _readDpkSlice(dpkEntry);
-      if (packBytes != null && packBytes.isNotEmpty) {
-        request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-        request.response.add(packBytes);
-        await request.response.close();
-        return;
-      }
+    if (dpkEntry != null && await sendDpkWithEtag(dpkEntry)) {
+      return;
     }
 
     request.response.statusCode = HttpStatus.notFound;
@@ -1763,6 +1883,7 @@ class OfflineCacheService {
           }
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
+          request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
           request.response.write(bodyStr);
           await request.response.close();
           return true;
@@ -1781,6 +1902,7 @@ class OfflineCacheService {
           }
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
+          request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
           request.response.write(bodyStr);
           await request.response.close();
           return true;
@@ -1832,6 +1954,7 @@ class OfflineCacheService {
 
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
+          request.response.headers.set('Cache-Control', 'no-cache, must-revalidate');
           request.response.add(bodyBytes);
           await request.response.close();
           client.close();
@@ -2222,21 +2345,46 @@ class OfflineCacheService {
         }
       }
       final bool packExists = packInfo != null && packInfo['exists'] == true;
+      final bool packBuilding = packInfo != null && packInfo['building'] == true;
       final int packSizeBytes = (packInfo != null && packInfo['size_bytes'] is num)
           ? (packInfo['size_bytes'] as num).toInt()
           : 0;
       final int packItemCount = (packInfo != null && packInfo['item_count'] is num)
           ? (packInfo['item_count'] as num).toInt()
           : 0;
+      final String serverPackVersion = (packInfo != null && packInfo['version'] != null)
+          ? packInfo['version'].toString().trim()
+          : '';
+      final String localPackVersion = (prefs.getString(_packVersionKey) ?? '').trim();
+      final bool packVersionChanged =
+          serverPackVersion.isNotEmpty && _isPackVersionChanged(localPackVersion, serverPackVersion);
+
+      if (packExists &&
+          !packBuilding &&
+          serverPackVersion.isNotEmpty &&
+          !packVersionChanged &&
+          localPackVersion != serverPackVersion) {
+        try {
+          await prefs.setString(_packVersionKey, serverPackVersion);
+        } catch (_) {}
+      }
+
+      final bool canRetryPack = _failedPackVersion != serverPackVersion ||
+          DateTime.now().difference(_lastPackDownloadFailAt) >= const Duration(seconds: 30);
 
       // Use Single Pack when:
       // 1. Fresh phone or right after "Cache ရှင်းမည်" (isFreshOrCleared), OR
-      // 2. Phone is behind by >= 150 items
+      // 2. Server cache_pack_meta.json version changed (e.g. Admin clicked Refresh Cache), OR
+      // 3. Phone is behind by >= 150 items
       final bool needsSinglePack = packExists &&
+          !packBuilding &&
           packSizeBytes > 10240 &&
+          canRetryPack &&
           (isFreshOrCleared ||
+              packVersionChanged ||
               (packItemCount > 0 && (packItemCount - existingCatalogCount) >= 150));
 
+      bool installedNewPack = false;
       if (needsSinglePack && _isOnline && _syncGeneration == myGen) {
         reportedCacheSync = true;
         final packOk = await _downloadAndInstallCachePack(
@@ -2247,10 +2395,21 @@ class OfflineCacheService {
           showBlockingOverlay: usedBlockingOverlay,
         );
         if (packOk) {
+          installedNewPack = true;
+          _failedPackVersion = '';
+          _lastRouteRefreshAt.clear();
+          final String installedVer =
+              _dpkManifestVersion.isNotEmpty ? _dpkManifestVersion : serverPackVersion;
+          if (installedVer.isNotEmpty) {
+            try {
+              await prefs.setString(_packVersionKey, installedVer);
+            } catch (_) {}
+          }
           if (await manifestFile.exists()) {
             try {
               final parsedAfter = jsonDecode(await manifestFile.readAsString());
               if (parsedAfter is Map) {
+                manifest.clear();
                 manifest.addAll(parsedAfter);
               }
             } catch (_) {}
@@ -2264,6 +2423,9 @@ class OfflineCacheService {
               detailText: 'ခဏစောင့်ပါ...',
             );
           }
+        } else if (serverPackVersion.isNotEmpty) {
+          _failedPackVersion = serverPackVersion;
+          _lastPackDownloadFailAt = DateTime.now();
         }
       }
 
@@ -2296,8 +2458,10 @@ class OfflineCacheService {
       for (final staticPath in staticAssets) {
         if (!_isOnline || _syncGeneration != myGen) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
-        if (_dpkBinaryIndex.containsKey(_normalizeCanonicalBinaryKey(sUri))) continue;
-        await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
+        if (!installedNewPack && _dpkBinaryIndex.containsKey(_normalizeCanonicalBinaryKey(sUri))) {
+          continue;
+        }
+        await _syncSingleBinaryAsset(host, sUri, forceRefresh: installedNewPack);
       }
 
       // Prefetch home ('/') featured images not in cache.dpk, plus always keep HD category banners (MOVIES/SERIES) updated
@@ -2308,8 +2472,16 @@ class OfflineCacheService {
           final cKey = _normalizeCanonicalBinaryKey(imgUri);
           if (!_isCategoryBannerKey(cKey) && _dpkBinaryIndex.containsKey(cKey)) continue;
           await _yieldIfUserBrowsing();
-          await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
+          await _syncSingleBinaryAsset(host, imgUri, forceRefresh: installedNewPack);
         }
+      }
+
+      if (installedNewPack && _syncGeneration == myGen) {
+        _resolvedPosterCache.clear();
+        _resolvedFolderCache.clear();
+        _resolvedReviewCache.clear();
+        posterIndexVersion.value++;
+        cachePackUpdatedVersion.value++;
       }
 
       final Map uniqueFolders = {};
@@ -2922,6 +3094,9 @@ class OfflineCacheService {
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
+    _dpkManifestVersion = '';
+    _failedPackVersion = '';
+    _lastPackVersionCheckAt = DateTime.fromMillisecondsSinceEpoch(0);
     _lastRouteRefreshAt.clear();
     _lastKnownCacheBytes = 0;
     _thumbMap.clear();
@@ -2982,6 +3157,12 @@ class OfflineCacheService {
           await nomedia.writeAsString('');
         }
       } catch (_) {}
+
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_packVersionKey);
+      } catch (_) {}
+      webViewCacheClearVersion.value++;
 
       // Start re-sync IMMEDIATELY (0ms delay) right after cache clear
       if (resyncAfter) {
