@@ -25,6 +25,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   final DownloadEngine _engine = DownloadEngine();
   bool _isLoading = true;
   bool _isConnectionError = false;
+  bool _isRefreshingWebCache = false;
   DateTime? _lastBackPressTime;
 
   static const List<String> _servers = [
@@ -46,11 +47,15 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     _initController();
     OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
     OfflineCacheService.instance.catalogSyncCompletedVersion.addListener(_onCatalogPackCompleted);
+    OfflineCacheService.instance.webViewCacheClearVersion.addListener(_onWebViewCacheClearRequested);
+    OfflineCacheService.instance.cachePackUpdatedVersion.addListener(_onCachePackUpdated);
     _loadPortal();
   }
 
   @override
   void dispose() {
+    OfflineCacheService.instance.cachePackUpdatedVersion.removeListener(_onCachePackUpdated);
+    OfflineCacheService.instance.webViewCacheClearVersion.removeListener(_onWebViewCacheClearRequested);
     OfflineCacheService.instance.catalogSyncCompletedVersion.removeListener(_onCatalogPackCompleted);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
     super.dispose();
@@ -60,6 +65,67 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     if (!mounted) return;
     if (_isConnectionError) {
       _loadPortal();
+    }
+  }
+
+  void _onWebViewCacheClearRequested() {
+    if (!mounted) return;
+    unawaited(_controller.clearCache().catchError((_) {}));
+  }
+
+  Future<void> _onCachePackUpdated() async {
+    if (!mounted || _isRefreshingWebCache) return;
+    _isRefreshingWebCache = true;
+    try {
+      try {
+        await _controller.clearCache();
+      } catch (_) {}
+      if (!mounted) return;
+      if (_isConnectionError) {
+        _loadPortal();
+        return;
+      }
+      if (_isLoading) return;
+
+      final raw = await _controller.runJavaScriptReturningResult('''
+        (function() {
+          var p = (window.location.pathname || "").toLowerCase();
+          if (!p || p === "blank") return "skip";
+          var isCatalog = (p === "/" || p.indexOf("/folder/") === 0);
+          var videos = document.querySelectorAll("video");
+          var playing = false;
+          for (var i = 0; i < videos.length; i++) {
+            if (!videos[i].paused && !videos[i].ended) { playing = true; break; }
+          }
+          return (isCatalog && !playing) ? "reload" : "notify";
+        })();
+      ''');
+      final decision = raw.toString().replaceAll('"', '').trim().toLowerCase();
+      if (!mounted) return;
+      if (decision == 'reload') {
+        await _controller.reload();
+      } else if (decision == 'notify') {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'ပိုစတာနှင့် စာရင်းအသစ်များ Update လုပ်ပြီးပါပြီ',
+              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold),
+            ),
+            duration: Duration(seconds: 2),
+            backgroundColor: Color(0xFF166534),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } catch (_) {
+      try {
+        if (mounted && !_isLoading) {
+          await _controller.reload();
+        }
+      } catch (_) {}
+    } finally {
+      _isRefreshingWebCache = false;
     }
   }
 
