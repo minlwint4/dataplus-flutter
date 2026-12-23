@@ -57,6 +57,10 @@ class OfflineCacheService {
   String? _activeUpstreamHost;
   bool _isOnline = false;
   bool _isSyncing = false;
+  bool _isDownloadingPack = false;
+  int _activePackGen = 0;
+  bool _needsPackRetry = false;
+  DateTime _lastPackChunkAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _syncGeneration = 0;
   int _syncDoneCount = 0;
   int _syncTotalCount = 0;
@@ -1006,6 +1010,13 @@ class OfflineCacheService {
     // Bind process to active Wi-Fi (works for both 10.10.10.xx offline Wi-Fi and 192.168.1.xx online Wi-Fi)
     await _ensureWifiBound();
 
+    // 70MB cache.dpk ဒေါင်းနေစဉ် Wi-Fi ပြည့်နေလို့ ping တစ်ချက် fail ရုံနဲ့ Offline မချပစ်ရန်
+    if (_isDownloadingPack &&
+        _activeUpstreamHost != null &&
+        DateTime.now().difference(_lastPackChunkAt) < const Duration(seconds: 15)) {
+      return _activeUpstreamHost;
+    }
+
     if (_activeUpstreamHost != null) {
       final fastMs = _activeUpstreamHost == '127.0.0.1' ? 400 : 1200;
       if (await _pingHost(_activeUpstreamHost!, connectTimeoutMs: fastMs, totalTimeoutMs: fastMs + 350)) {
@@ -1057,6 +1068,10 @@ class OfflineCacheService {
       }
       await prefs.setString('dp_last_remote_cache_clear_cmd', cmdId);
       _pendingClearAckCmd = cmdId;
+      // ဖုန်းအသစ် cache.dpk စဒေါင်းနေစဉ် remote clear ကြောင့် ထပ်မပျက်စေရန်
+      if (_isDownloadingPack && !await _dpkFile.exists() && _dpkPageIndex.isEmpty) {
+        return;
+      }
       await clearOfflineCache(resyncAfter: true);
     } catch (_) {
     } finally {
@@ -1125,7 +1140,7 @@ class OfflineCacheService {
             } catch (_) {}
           }());
         }
-        if (!wasOnline || forceSync) {
+        if (!wasOnline || forceSync || (_needsPackRetry && !_isSyncing)) {
           unawaited(syncCatalogInBackground(liveHost, forceRestart: forceSync));
         }
       } else {
@@ -1981,24 +1996,31 @@ class OfflineCacheService {
   }
 
   Future<Map<String, dynamic>?> _fetchPackInfo(String host) async {
-    HttpClient? client;
-    try {
-      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1400);
-      final req = await client.getUrl(Uri.parse('http://$host:1000/api/cache/pack/info'));
-      final resp = await req.close().timeout(const Duration(milliseconds: 1800));
-      if (resp.statusCode == 200) {
-        final body = await resp.transform(utf8.decoder).join();
-        client.close();
-        final decoded = jsonDecode(body);
-        if (decoded is Map) {
-          return Map<String, dynamic>.from(decoded);
-        }
-      }
-      client.close();
-    } catch (_) {
+    for (int attempt = 1; attempt <= 3; attempt++) {
+      HttpClient? client;
       try {
-        client?.close();
-      } catch (_) {}
+        client = HttpClient()..connectionTimeout = const Duration(milliseconds: 2500);
+        final req = await client.getUrl(Uri.parse('http://$host:1000/api/cache/pack/info'));
+        final resp = await req.close().timeout(const Duration(milliseconds: 3500));
+        if (resp.statusCode == 200) {
+          final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 3));
+          client.close();
+          final decoded = jsonDecode(body);
+          if (decoded is Map) {
+            return Map<String, dynamic>.from(decoded);
+          }
+        } else {
+          await resp.drain().timeout(const Duration(milliseconds: 800));
+          client.close();
+        }
+      } catch (_) {
+        try {
+          client?.close(force: true);
+        } catch (_) {}
+      }
+      if (attempt < 3) {
+        await Future.delayed(Duration(milliseconds: 500 * attempt));
+      }
     }
     return null;
   }
@@ -2013,24 +2035,28 @@ class OfflineCacheService {
     HttpClient? client;
     IOSink? sink;
     final tmpFile = File('${_dpkFile.path}.download');
+    final int myPackGen = ++_activePackGen;
+    _isDownloadingPack = true;
+    _lastPackChunkAt = DateTime.now();
     try {
       if (await tmpFile.exists()) {
         await tmpFile.delete();
       }
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
       final req = await client.getUrl(Uri.parse('http://$host:1000/api/cache/pack'));
       req.headers.set('X-DP-Cache-Sync', '1');
       if (devId.isNotEmpty) {
         req.headers.set('X-DP-Device-ID', devId);
       }
-      final resp = await req.close().timeout(const Duration(seconds: 8));
+      final resp = await req.close().timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) {
         await resp.drain();
         client.close();
         return false;
       }
 
-      final int totalBytes = resp.contentLength > 0 ? resp.contentLength : expectedBytes;
+      final int expectedContentLen = resp.contentLength;
+      final int totalBytes = expectedContentLen > 0 ? expectedContentLen : expectedBytes;
       sink = tmpFile.openWrite();
       final writeBuf = BytesBuilder(copy: false);
       const int flushThresholdBytes = 512 * 1024; // 512 KB buffered disk writes for smooth UI
@@ -2040,7 +2066,7 @@ class OfflineCacheService {
       int bytesSinceSpeedTick = 0;
       double smoothedMbps = 0.0;
 
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 12))) {
         if (!_isOnline || _syncGeneration != myGen) {
           await sink.close();
           client.close();
@@ -2049,6 +2075,7 @@ class OfflineCacheService {
           } catch (_) {}
           return false;
         }
+        _lastPackChunkAt = DateTime.now();
         writeBuf.add(chunk);
         if (writeBuf.length >= flushThresholdBytes) {
           sink.add(writeBuf.takeBytes());
@@ -2102,7 +2129,7 @@ class OfflineCacheService {
       client.close();
       client = null;
 
-      if (received < 1024 || (resp.contentLength > 0 && received != resp.contentLength)) {
+      if (received < 1024 || (expectedContentLen > 0 && received != expectedContentLen)) {
         try {
           if (await tmpFile.exists()) await tmpFile.delete();
         } catch (_) {}
@@ -2137,12 +2164,16 @@ class OfflineCacheService {
         await sink?.close();
       } catch (_) {}
       try {
-        client?.close();
+        client?.close(force: true);
       } catch (_) {}
       try {
         if (await tmpFile.exists()) await tmpFile.delete();
       } catch (_) {}
       return false;
+    } finally {
+      if (_activePackGen == myPackGen) {
+        _isDownloadingPack = false;
+      }
     }
   }
 
@@ -2154,6 +2185,11 @@ class OfflineCacheService {
       return;
     }
     if (forceRestart && _isSyncing) {
+      // cache.dpk ကောင်းကောင်း ဒေါင်းနေဆဲဆိုရင် အသစ်ပြန်စပြီး မဖြတ်ချရန်
+      if (_isDownloadingPack &&
+          DateTime.now().difference(_lastPackChunkAt) < const Duration(seconds: 12)) {
+        return;
+      }
       _syncGeneration++;
       _resetSyncHttpClient();
     }
@@ -2182,8 +2218,10 @@ class OfflineCacheService {
         } catch (_) {}
       }
 
+      final bool hasDpkOnDisk = await _dpkFile.exists() && await _dpkFile.length() > 1024;
+      final bool hasValidDpk = hasDpkOnDisk && _dpkPageIndex.isNotEmpty;
       final int existingCatalogCount = manifest.length + _dpkPageIndex.length;
-      final bool isFreshOrCleared = existingCatalogCount < 20 && !await _dpkFile.exists();
+      final bool isFreshOrCleared = existingCatalogCount < 20 && !hasValidDpk;
 
       if (isFreshOrCleared) {
         usedBlockingOverlay = true;
@@ -2203,7 +2241,7 @@ class OfflineCacheService {
           packInfo['building'] == true &&
           _isOnline &&
           _syncGeneration == myGen) {
-        for (int waitSec = 1; waitSec <= 20; waitSec++) {
+        for (int waitSec = 1; waitSec <= 30; waitSec++) {
           if (!_isOnline || _syncGeneration != myGen) break;
           if (syncUiNotifier.value.isBlockingOverlay) {
             syncUiNotifier.value = CacheSyncUiState(
@@ -2222,6 +2260,9 @@ class OfflineCacheService {
         }
       }
       final bool packExists = packInfo != null && packInfo['exists'] == true;
+      final bool serverConfirmedNoPack = packInfo != null &&
+          packInfo['exists'] == false &&
+          packInfo['building'] != true;
       final int packSizeBytes = (packInfo != null && packInfo['size_bytes'] is num)
           ? (packInfo['size_bytes'] as num).toInt()
           : 0;
@@ -2229,24 +2270,32 @@ class OfflineCacheService {
           ? (packInfo['item_count'] as num).toInt()
           : 0;
 
-      // Use Single Pack when:
-      // 1. Fresh phone or right after "Cache ရှင်းမည်" (isFreshOrCleared), OR
-      // 2. Phone is behind by >= 150 items
+      // cache.dpk မရှိသေးသော ဖုန်းအသစ်/170MB bloat ဖြစ်နေသော ဖုန်းများအားလုံး 70MB Pack ဖြင့် ပြန်အစားထိုးမည်
       final bool needsSinglePack = packExists &&
           packSizeBytes > 10240 &&
           (isFreshOrCleared ||
+              !hasValidDpk ||
               (packItemCount > 0 && (packItemCount - existingCatalogCount) >= 150));
 
+      bool packInstalled = false;
       if (needsSinglePack && _isOnline && _syncGeneration == myGen) {
         reportedCacheSync = true;
-        final packOk = await _downloadAndInstallCachePack(
-          host,
-          devId,
-          expectedBytes: packSizeBytes,
-          myGen: myGen,
-          showBlockingOverlay: usedBlockingOverlay,
-        );
-        if (packOk) {
+        for (int attempt = 1; attempt <= 3; attempt++) {
+          if (!_isOnline || _syncGeneration != myGen) break;
+          packInstalled = await _downloadAndInstallCachePack(
+            host,
+            devId,
+            expectedBytes: packSizeBytes,
+            myGen: myGen,
+            showBlockingOverlay: usedBlockingOverlay,
+          );
+          if (packInstalled) break;
+          if (attempt < 3) {
+            await Future.delayed(const Duration(seconds: 1));
+          }
+        }
+        if (packInstalled) {
+          _needsPackRetry = false;
           if (await manifestFile.exists()) {
             try {
               final parsedAfter = jsonDecode(await manifestFile.readAsString());
@@ -2266,6 +2315,16 @@ class OfflineCacheService {
           }
         }
       }
+
+      // cache.dpk မရှိသေးဘဲ server က pack မပို့နိုင်သေးပါက 170MB loose-file fallback ထဲ မဆင်းဘဲ 8s အကြာ ပြန်ကြိုးစားမည်
+      if (!hasValidDpk && !packInstalled && !serverConfirmedNoPack) {
+        if (_syncGeneration == myGen) {
+          _needsPackRetry = true;
+          _lastCatalogSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
+        }
+        return;
+      }
+      _needsPackRetry = false;
 
       final corePaths = [
         '/',
@@ -2510,10 +2569,14 @@ class OfflineCacheService {
               detailText: '$_syncDoneCount / $_syncTotalCount',
             );
           }
+          final int halfTotal = itemsToSync.length ~/ 2;
+          final int reportedDone = (_syncDoneCount >= _syncTotalCount)
+              ? _syncTotalCount
+              : (halfTotal + (_syncDoneCount ~/ 2)).clamp(0, _syncTotalCount);
           unawaited(_reportCacheProgress(
             host,
             devId,
-            done: _syncDoneCount,
+            done: reportedDone,
             total: _syncTotalCount,
             syncing: true,
           ));
@@ -2912,6 +2975,9 @@ class OfflineCacheService {
   Future<bool> clearOfflineCache({bool resyncAfter = true}) async {
     _syncGeneration++;
     _isSyncing = false;
+    _isDownloadingPack = false;
+    _activePackGen++;
+    _needsPackRetry = false;
     _lastCatalogSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
     _resetSyncHttpClient();
     await _closeDpkReader();
