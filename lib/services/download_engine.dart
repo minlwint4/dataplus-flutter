@@ -613,26 +613,93 @@ class DownloadEngine extends ChangeNotifier {
     } catch (_) {}
   }
 
+  bool _isUserApkFile(String name) {
+    final lower = name.trim().toLowerCase();
+    return lower.endsWith('.apk') && _isAllowedFinishedFile(name);
+  }
+
+  void _deleteFinishedFileOnDisk(DownloadItem item) {
+    final targetName = item.name.trim();
+    if (!_isAllowedFinishedFile(targetName)) return;
+    final lowerTarget = targetName.toLowerCase();
+
+    final foldersToCheck = <String>{};
+    void addFolder(String raw) {
+      String clean = raw.trim();
+      while (clean.length > 1 && clean.endsWith('/')) {
+        clean = clean.substring(0, clean.length - 1);
+      }
+      if (clean.isEmpty) return;
+      if (clean.toLowerCase().endsWith('/$lowerTarget')) {
+        clean = clean.substring(0, clean.length - targetName.length - 1);
+      }
+      if (clean.isNotEmpty) foldersToCheck.add(clean);
+    }
+
+    if (item.savePath.isNotEmpty) {
+      addFolder(item.savePath);
+      if (item.savePath.trim().toLowerCase().endsWith('/$lowerTarget')) {
+        final directFile = File(item.savePath.trim());
+        if (directFile.existsSync()) {
+          try {
+            directFile.deleteSync();
+          } catch (e) {
+            debugPrint('[DownloadEngine] Failed deleting ${directFile.path}: $e');
+          }
+        }
+      }
+    }
+    for (final p in allSearchPaths) {
+      addFolder(p);
+    }
+
+    for (final folder in foldersToCheck) {
+      final file = File('$folder/$targetName');
+      if (file.existsSync()) {
+        try {
+          file.deleteSync();
+        } catch (e) {
+          debugPrint('[DownloadEngine] Failed deleting ${file.path}: $e');
+        }
+      }
+      try {
+        final dir = Directory(folder);
+        if (dir.existsSync()) {
+          for (final entity in dir.listSync(followLinks: false)) {
+            if (entity is File) {
+              final fName = entity.path.split('/').last;
+              if (fName.toLowerCase() == lowerTarget) {
+                try {
+                  entity.deleteSync();
+                } catch (e) {
+                  debugPrint('[DownloadEngine] Failed deleting ${entity.path}: $e');
+                }
+              }
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('[DownloadEngine] Dir scan failed for $folder: $e');
+      }
+      _cleanupTempFiles(folder, targetName);
+    }
+  }
+
   void deleteFinishedItems(List<DownloadItem> items, {required bool deleteActualFile}) {
     for (var item in items) {
+      final lowerName = item.name.trim().toLowerCase();
       if (deleteActualFile && _isAllowedFinishedFile(item.name)) {
-        final foldersToCheck = <String>{
-          if (item.savePath.isNotEmpty) item.savePath,
-          ...allSearchPaths,
-        };
-        for (final folder in foldersToCheck) {
-          final file = File('$folder/${item.name}');
-          if (file.existsSync()) {
-            try {
-              file.deleteSync();
-            } catch (_) {}
-          }
-          _cleanupTempFiles(folder, item.name);
-        }
+        _deleteFinishedFileOnDisk(item);
         WatchHistoryService().removeByFileName(item.name);
         OfflineCacheService.instance.removeThumbMapping(item.name);
       }
-      downloads.remove(item);
+      downloads.removeWhere(
+        (d) =>
+            identical(d, item) ||
+            (deleteActualFile &&
+                d.status == 'finished' &&
+                d.name.trim().toLowerCase() == lowerName),
+      );
     }
     updateStorageInfo();
     notifyListeners();
@@ -642,8 +709,18 @@ class DownloadEngine extends ChangeNotifier {
     item.isCanceled = true;
     item.isPaused = true;
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
-    _cleanupTempFiles(folder, item.name);
-    downloads.remove(item);
+    if (item.status == 'finished' && _isUserApkFile(item.name)) {
+      _deleteFinishedFileOnDisk(item);
+      final lowerName = item.name.trim().toLowerCase();
+      downloads.removeWhere(
+        (d) =>
+            identical(d, item) ||
+            (d.status == 'finished' && d.name.trim().toLowerCase() == lowerName),
+      );
+    } else {
+      _cleanupTempFiles(folder, item.name);
+      downloads.remove(item);
+    }
     if (!downloads.any((d) => d.status == 'downloading' || d.status == 'queued')) {
       _stopBackgroundService();
     }
@@ -655,8 +732,18 @@ class DownloadEngine extends ChangeNotifier {
     for (var it in items) {
       it.isCanceled = true;
       final folder = it.savePath.isNotEmpty ? it.savePath : currentActivePath;
-      _cleanupTempFiles(folder, it.name);
-      downloads.remove(it);
+      if (it.status == 'finished' && _isUserApkFile(it.name)) {
+        _deleteFinishedFileOnDisk(it);
+        final lowerName = it.name.trim().toLowerCase();
+        downloads.removeWhere(
+          (d) =>
+              identical(d, it) ||
+              (d.status == 'finished' && d.name.trim().toLowerCase() == lowerName),
+        );
+      } else {
+        _cleanupTempFiles(folder, it.name);
+        downloads.remove(it);
+      }
     }
     if (!downloads.any((d) => d.status == 'downloading' || d.status == 'queued')) {
       _stopBackgroundService();
