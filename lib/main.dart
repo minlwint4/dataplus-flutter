@@ -51,7 +51,7 @@ class DataPlusApp extends StatelessWidget {
       title: 'DATA_PLUS',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0A0A0A),
+        scaffoldBackgroundColor: const Color(0xFF09090B),
       ),
       home: const MainNavigationScreen(),
     );
@@ -403,8 +403,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     required IconData activeIcon,
     required String label,
     int badgeCount = 0,
-    Color activeAccent = const Color(0xFF00E676),
-    Color badgeColor = const Color(0xFF00E676),
+    Color activeAccent = const Color(0xFFF59E0B),
+    Color activeTextColor = const Color(0xFFFEF3C7),
+    Color badgeColor = const Color(0xFF10B981),
+    bool showRightDivider = true,
   }) {
     final isSelected = _currentIndex == index;
     return Expanded(
@@ -412,99 +414,71 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
         behavior: HitTestBehavior.opaque,
         onTap: () => _selectTab(index, resetWatchHome: index == 2),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 220),
+          duration: const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
-          margin: const EdgeInsets.symmetric(horizontal: 2.5),
-          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
           decoration: BoxDecoration(
             gradient: isSelected
                 ? LinearGradient(
                     colors: [
-                      activeAccent.withOpacity(0.24),
-                      activeAccent.withOpacity(0.10),
+                      activeAccent.withOpacity(0.18),
+                      activeAccent.withOpacity(0.02),
                     ],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
                   )
                 : null,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: isSelected ? activeAccent.withOpacity(0.75) : Colors.transparent,
-              width: 1.1,
+            border: Border(
+              bottom: BorderSide(
+                color: isSelected ? activeAccent : Colors.transparent,
+                width: 2.5,
+              ),
+              right: showRightDivider
+                  ? const BorderSide(color: Color(0xFF1F1F26), width: 1.0)
+                  : BorderSide.none,
             ),
-            boxShadow: isSelected
-                ? [
-                    BoxShadow(
-                      color: activeAccent.withOpacity(0.16),
-                      blurRadius: 10,
-                      offset: const Offset(0, 2),
-                    ),
-                  ]
-                : null,
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 220),
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      color: isSelected ? activeAccent.withOpacity(0.18) : Colors.transparent,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      isSelected ? activeIcon : icon,
-                      size: 17.5,
-                      color: isSelected ? activeAccent : const Color(0xFF8B949E),
-                    ),
-                  ),
-                  if (badgeCount > 0)
-                    Positioned(
-                      right: -8,
-                      top: -4,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: badgeColor,
-                          borderRadius: BorderRadius.circular(9),
-                          border: Border.all(color: const Color(0xFF121824), width: 1.1),
-                          boxShadow: [
-                            BoxShadow(
-                              color: badgeColor.withOpacity(0.45),
-                              blurRadius: 4,
-                            ),
-                          ],
-                        ),
-                        child: Text(
-                          badgeCount > 99 ? '99+' : '$badgeCount',
-                          style: const TextStyle(
-                            color: Colors.black,
-                            fontSize: 9,
-                            fontWeight: FontWeight.w900,
-                            height: 1.05,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
+              Icon(
+                isSelected ? activeIcon : icon,
+                size: 15.0,
+                color: isSelected ? activeAccent : const Color(0xFF71717A),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4.5),
               Flexible(
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 11.8,
-                    letterSpacing: 0.1,
-                    fontWeight: isSelected ? FontWeight.w800 : FontWeight.w500,
-                    color: isSelected ? Colors.white : const Color(0xFF8B949E),
+                    fontSize: 11.2,
+                    letterSpacing: 0.15,
+                    fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
+                    color: isSelected ? activeTextColor : const Color(0xFF71717A),
                   ),
                 ),
               ),
+              if (badgeCount > 0) ...[
+                const SizedBox(width: 4),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: badgeColor,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                  child: Text(
+                    badgeCount > 99 ? '99+' : '$badgeCount',
+                    style: const TextStyle(
+                      color: Color(0xFF09090B),
+                      fontSize: 9.0,
+                      fontWeight: FontWeight.w900,
+                      height: 1.05,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -552,59 +526,46 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                 final qCount = _engine.downloads.where((d) => d.status != 'finished').length;
                 final fCount = _engine.downloads.where((d) => d.status == 'finished').length;
                 return Container(
-                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 7),
+                  height: 36,
                   decoration: const BoxDecoration(
-                    color: Color(0xFF0B0F17),
-                    border: Border(top: BorderSide(color: Color(0xFF1E293B), width: 0.9)),
+                    color: Color(0xFF09090B),
+                    border: Border(top: BorderSide(color: Color(0xFF27272A), width: 1.0)),
                   ),
-                  child: Container(
-                    height: 46,
-                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF141B29), Color(0xFF101622)],
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildNavTabItem(
+                        index: 0,
+                        icon: Icons.explore_outlined,
+                        activeIcon: Icons.explore_rounded,
+                        label: 'DATA PLUS',
+                        activeAccent: const Color(0xFFF59E0B),
+                        activeTextColor: const Color(0xFFFEF3C7),
+                        showRightDivider: true,
                       ),
-                      borderRadius: BorderRadius.circular(25),
-                      border: Border.all(color: const Color(0xFF263247), width: 1.0),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Colors.black54,
-                          blurRadius: 12,
-                          offset: Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: Row(
-                      children: [
-                        _buildNavTabItem(
-                          index: 0,
-                          icon: Icons.explore_outlined,
-                          activeIcon: Icons.explore_rounded,
-                          label: 'DATA PLUS',
-                          activeAccent: const Color(0xFF00E676),
-                        ),
-                        _buildNavTabItem(
-                          index: 1,
-                          icon: Icons.downloading_outlined,
-                          activeIcon: Icons.downloading_rounded,
-                          label: 'ဒေါင်းနေဆဲ',
-                          badgeCount: qCount,
-                          activeAccent: const Color(0xFF00E676),
-                          badgeColor: const Color(0xFF00E676),
-                        ),
-                        _buildNavTabItem(
-                          index: 2,
-                          icon: Icons.play_circle_outline_rounded,
-                          activeIcon: Icons.play_circle_fill_rounded,
-                          label: 'ကြည့်မည်',
-                          badgeCount: fCount,
-                          activeAccent: const Color(0xFF38BDF8),
-                          badgeColor: const Color(0xFF38BDF8),
-                        ),
-                      ],
-                    ),
+                      _buildNavTabItem(
+                        index: 1,
+                        icon: Icons.downloading_outlined,
+                        activeIcon: Icons.downloading_rounded,
+                        label: 'ဒေါင်းနေဆဲ',
+                        badgeCount: qCount,
+                        activeAccent: const Color(0xFF10B981),
+                        activeTextColor: const Color(0xFFD1FAE5),
+                        badgeColor: const Color(0xFF10B981),
+                        showRightDivider: true,
+                      ),
+                      _buildNavTabItem(
+                        index: 2,
+                        icon: Icons.play_circle_outline_rounded,
+                        activeIcon: Icons.play_circle_fill_rounded,
+                        label: 'ကြည့်မည်',
+                        badgeCount: fCount,
+                        activeAccent: const Color(0xFF38BDF8),
+                        activeTextColor: const Color(0xFFE0F2FE),
+                        badgeColor: const Color(0xFF38BDF8),
+                        showRightDivider: false,
+                      ),
+                    ],
                   ),
                 );
               },
@@ -632,7 +593,7 @@ class _CacheSyncLoadingOverlay extends StatelessWidget {
     final pctInt = (state.progress * 100).clamp(0, 100).round();
     return Positioned.fill(
       child: Material(
-        color: const Color(0xEB090D14),
+        color: const Color(0xEB09090B),
         child: SafeArea(
           child: Center(
             child: Padding(
@@ -640,17 +601,13 @@ class _CacheSyncLoadingOverlay extends StatelessWidget {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 360),
                 child: Container(
-                  padding: const EdgeInsets.all(22),
+                  padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFF151C28), Color(0xFF0F1520)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(18),
+                    color: const Color(0xFF141419),
+                    borderRadius: BorderRadius.circular(4),
                     border: Border.all(
-                      color: const Color(0xFF00E676).withOpacity(0.55),
-                      width: 1.3,
+                      color: const Color(0xFFF59E0B).withOpacity(0.65),
+                      width: 1.2,
                     ),
                     boxShadow: const [
                       BoxShadow(
@@ -664,22 +621,25 @@ class _CacheSyncLoadingOverlay extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Container(
-                        padding: const EdgeInsets.all(12),
+                        padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF00E676).withOpacity(0.14),
-                          shape: BoxShape.circle,
+                          color: const Color(0xFFF59E0B).withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(3),
+                          border: Border.all(
+                            color: const Color(0xFFF59E0B).withOpacity(0.45),
+                          ),
                         ),
                         child: const Icon(
                           Icons.cloud_download_rounded,
-                          color: Color(0xFF00E676),
-                          size: 34,
+                          color: Color(0xFFF59E0B),
+                          size: 32,
                         ),
                       ),
                       const SizedBox(height: 12),
                       const Text(
                         'DATA PLUS',
                         style: TextStyle(
-                          color: Color(0xFF00E676),
+                          color: Color(0xFFF59E0B),
                           fontSize: 16,
                           fontWeight: FontWeight.w900,
                           letterSpacing: 2,
@@ -697,24 +657,24 @@ class _CacheSyncLoadingOverlay extends StatelessWidget {
                           fontWeight: FontWeight.bold,
                         ),
                       ),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 14),
                       Text(
                         '$pctInt%',
                         style: const TextStyle(
-                          color: Color(0xFF00E676),
+                          color: Color(0xFF10B981),
                           fontSize: 28,
                           fontWeight: FontWeight.w900,
                           fontFamily: 'monospace',
                         ),
                       ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 8),
                       ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(2),
                         child: LinearProgressIndicator(
                           value: state.progress > 0 ? state.progress : null,
-                          minHeight: 8,
-                          backgroundColor: const Color(0xFF1E293B),
-                          color: const Color(0xFF00E676),
+                          minHeight: 6,
+                          backgroundColor: const Color(0xFF27272A),
+                          color: const Color(0xFF10B981),
                         ),
                       ),
                       const SizedBox(height: 10),
@@ -724,27 +684,28 @@ class _CacheSyncLoadingOverlay extends StatelessWidget {
                             : 'ခဏစောင့်ပါ...',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
-                          color: Color(0xFF94A3B8),
+                          color: Color(0xFFA1A1AA),
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      const SizedBox(height: 18),
+                      const SizedBox(height: 16),
                       TextButton(
                         onPressed: () {
                           OfflineCacheService.instance.dismissBlockingOverlay();
                         },
                         style: TextButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                          backgroundColor: const Color(0xFF1E293B),
+                          backgroundColor: const Color(0xFF1F1F26),
+                          side: const BorderSide(color: Color(0xFF3F3F46)),
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(20),
+                            borderRadius: BorderRadius.circular(3),
                           ),
                         ),
                         child: const Text(
                           'နောက်ကွယ်မှ ဆက်လုပ်ပြီး အခုဝင်ရွေးမည်',
                           style: TextStyle(
-                            color: Color(0xFFBAE6FD),
+                            color: Color(0xFFFEF3C7),
                             fontSize: 11.5,
                             fontWeight: FontWeight.bold,
                           ),
@@ -1029,7 +990,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
     return PopScope(
       canPop: false,
       child: Scaffold(
-        backgroundColor: const Color(0xFF0A0D12),
+        backgroundColor: const Color(0xFF09090B),
         body: SafeArea(
           child: Center(
             child: SingleChildScrollView(
@@ -1039,8 +1000,8 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                 child: Container(
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF161B22),
-                    borderRadius: BorderRadius.circular(16),
+                    color: const Color(0xFF141419),
+                    borderRadius: BorderRadius.circular(4),
                     border: Border.all(color: const Color(0xFFEF4444), width: 1.4),
                     boxShadow: const [
                       BoxShadow(
@@ -1079,8 +1040,8 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF0D1117),
-                          borderRadius: BorderRadius.circular(20),
+                          color: const Color(0xFF09090B),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFF30363D)),
                         ),
                         child: Row(
@@ -1114,8 +1075,8 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                         width: double.infinity,
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF0D1117),
-                          borderRadius: BorderRadius.circular(10),
+                          color: const Color(0xFF09090B),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFF21262D)),
                         ),
                         child: Column(
@@ -1182,7 +1143,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                             color: _isErrorStatus
                                 ? const Color(0xFF7F1D1D).withOpacity(0.45)
                                 : const Color(0xFF0F2942).withOpacity(0.65),
-                            borderRadius: BorderRadius.circular(8),
+                            borderRadius: BorderRadius.circular(3),
                             border: Border.all(
                               color: _isErrorStatus
                                   ? const Color(0xFFEF4444)
@@ -1210,7 +1171,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                             backgroundColor: const Color(0xFF238636),
                             disabledBackgroundColor: const Color(0xFF30363D),
                             shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
+                              borderRadius: BorderRadius.circular(3),
                             ),
                           ),
                           onPressed: _isDownloading ? null : _downloadAndInstall,
@@ -1242,7 +1203,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                             style: OutlinedButton.styleFrom(
                               side: const BorderSide(color: Color(0xFF58A6FF)),
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius: BorderRadius.circular(3),
                               ),
                             ),
                             onPressed: _launchApkInstaller,
