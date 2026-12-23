@@ -314,7 +314,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             return AlertDialog(
               backgroundColor: const Color(0xFF1E232B),
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(3),
                 side: const BorderSide(color: Color(0xFFD97706), width: 1.2),
               ),
               titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
@@ -876,9 +876,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       width: width,
       height: height,
       decoration: BoxDecoration(
-        color: const Color(0xFF0D1117),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFF2B3A4F), width: 0.9),
+        color: const Color(0xFF09090B),
+        borderRadius: BorderRadius.circular(3),
+        border: Border.all(color: const Color(0xFF27272A), width: 0.9),
       ),
       child: Center(
         child: Container(
@@ -914,7 +914,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       return _buildFinishedFallbackThumb(isApk: false, width: width, height: height);
     }
     return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(3),
       child: SizedBox(
         width: width,
         height: height,
@@ -1610,33 +1610,37 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         engine.downloads.any((d) => d.status == 'downloading' || engine.isDownloading);
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0D1117),
+      backgroundColor: const Color(0xFF09090B),
       body: SafeArea(
         child: Column(
           children: [
-            // Clean AppBar
+            // Compact Cinema Obsidian AppBar
             Container(
-              padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
+              padding: const EdgeInsets.fromLTRB(12, 5, 8, 4),
+              decoration: const BoxDecoration(
+                color: Color(0xFF09090B),
+                border: Border(bottom: BorderSide(color: Color(0xFF27272A), width: 0.8)),
+              ),
               child: Row(
                 children: [
-                  const Icon(Icons.downloading_rounded, color: Color(0xFF00E676), size: 22),
-                  const SizedBox(width: 8),
+                  const Icon(Icons.downloading_rounded, color: Color(0xFF10B981), size: 20),
+                  const SizedBox(width: 7),
                   const Text(
                     "ဒေါင်းနေဆဲ",
-                    style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                    style: TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w800),
                   ),
                   if (qCount > 0) ...[
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 7),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF238636).withOpacity(0.25),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
+                        color: const Color(0xFF10B981).withOpacity(0.16),
+                        borderRadius: BorderRadius.circular(2),
+                        border: Border.all(color: const Color(0xFF10B981).withOpacity(0.6)),
                       ),
                       child: Text(
                         "$qCount",
-                        style: const TextStyle(color: Color(0xFF00E676), fontSize: 11.5, fontWeight: FontWeight.bold),
+                        style: const TextStyle(color: Color(0xFF10B981), fontSize: 11, fontWeight: FontWeight.w800),
                       ),
                     ),
                   ],
@@ -1732,27 +1736,27 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
               ),
             ),
 
-            // Compact 1-Line Storage Chips (Phone & SD with clear low-space warning state)
+            // Compact 1-Line Storage Chips (Sharp Option C style)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+              padding: const EdgeInsets.fromLTRB(10, 5, 10, 2),
               child: Row(
                 children: [
                   Expanded(
                     child: InkWell(
                       onTap: () => engine.setStorageTarget('internal'),
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(3),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
                         decoration: BoxDecoration(
                           color: isInternalActive
-                              ? (isInternalLow ? const Color(0xFF2B1418) : const Color(0xFF162722))
-                              : const Color(0xFF161B22),
-                          borderRadius: BorderRadius.circular(20),
+                              ? (isInternalLow ? const Color(0xFF2B1418) : const Color(0xFF0E241C))
+                              : const Color(0xFF141419),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(
                             color: isInternalActive
-                                ? (isInternalLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
-                                : (isInternalLow ? const Color(0xFFF85149).withOpacity(0.45) : const Color(0xFF2B3A4F)),
-                            width: isInternalActive && isInternalLow ? 1.3 : 1,
+                                ? (isInternalLow ? const Color(0xFFF85149) : const Color(0xFF10B981))
+                                : (isInternalLow ? const Color(0xFFF85149).withOpacity(0.45) : const Color(0xFF27272A)),
+                            width: isInternalActive && isInternalLow ? 1.2 : 1,
                           ),
                         ),
                         child: Row(
@@ -1789,19 +1793,19 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   Expanded(
                     child: InkWell(
                       onTap: engine.isSdAvailable ? () => engine.setStorageTarget('sdcard') : null,
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(3),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
                         decoration: BoxDecoration(
                           color: isSdActive
-                              ? (isSdLow ? const Color(0xFF2B1418) : const Color(0xFF162722))
-                              : const Color(0xFF161B22),
-                          borderRadius: BorderRadius.circular(20),
+                              ? (isSdLow ? const Color(0xFF2B1418) : const Color(0xFF0E241C))
+                              : const Color(0xFF141419),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(
                             color: isSdActive
-                                ? (isSdLow ? const Color(0xFFF85149) : const Color(0xFF00E676))
-                                : (isSdLow ? const Color(0xFFF85149).withOpacity(0.45) : const Color(0xFF2B3A4F)),
-                            width: isSdActive && isSdLow ? 1.3 : 1,
+                                ? (isSdLow ? const Color(0xFFF85149) : const Color(0xFF10B981))
+                                : (isSdLow ? const Color(0xFFF85149).withOpacity(0.45) : const Color(0xFF27272A)),
+                            width: isSdActive && isSdLow ? 1.2 : 1,
                           ),
                         ),
                         child: Row(
@@ -1849,7 +1853,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
                 decoration: BoxDecoration(
                   color: const Color(0xFF0E293D),
-                  borderRadius: BorderRadius.circular(11),
+                  borderRadius: BorderRadius.circular(3),
                   border: Border.all(color: const Color(0xFF38BDF8), width: 1.1),
                 ),
                 child: Row(
@@ -1888,7 +1892,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
                 decoration: BoxDecoration(
                   color: const Color(0xFF0F2922),
-                  borderRadius: BorderRadius.circular(11),
+                  borderRadius: BorderRadius.circular(3),
                   border: Border.all(color: const Color(0xFF00E676), width: 1.1),
                 ),
                 child: Row(
@@ -1930,7 +1934,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
                 decoration: BoxDecoration(
                   color: const Color(0xFF2D1216),
-                  borderRadius: BorderRadius.circular(11),
+                  borderRadius: BorderRadius.circular(3),
                   border: Border.all(color: const Color(0xFFF85149), width: 1.2),
                 ),
                 child: Row(
@@ -2008,18 +2012,18 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
             // Slim Action Row (Start All / Pause All + Total Size + Bulk Delete if selected)
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+              padding: const EdgeInsets.fromLTRB(10, 5, 10, 4),
               child: Row(
                 children: [
                   ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(
                       backgroundColor: selectedItems.isNotEmpty
-                          ? const Color(0xFF238636)
-                          : (isAnyDownloading ? const Color(0xFFD97706) : const Color(0xFF238636)),
-                      disabledBackgroundColor: const Color(0xFF21262D),
-                      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+                          ? const Color(0xFF10B981)
+                          : (isAnyDownloading ? const Color(0xFFD97706) : const Color(0xFF10B981)),
+                      disabledBackgroundColor: const Color(0xFF1F1F26),
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5.5),
                       minimumSize: Size.zero,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
                       elevation: 0,
                     ),
                     onPressed: qCount == 0
@@ -2140,37 +2144,53 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       itemBuilder: (context, index) {
                         final item = queueList[index];
                         final isActive = item.status == 'downloading';
+                        final Color stripeColor = item.isSelected
+                            ? const Color(0xFFF59E0B)
+                            : (isActive
+                                ? const Color(0xFF10B981)
+                                : (item.isPaused ? const Color(0xFFF59E0B) : const Color(0xFF3F3F46)));
                         return Container(
-                          margin: const EdgeInsets.symmetric(vertical: 4),
-                          padding: const EdgeInsets.fromLTRB(6, 8, 10, 10),
+                          margin: const EdgeInsets.symmetric(vertical: 3.5),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF161B22),
-                            borderRadius: BorderRadius.circular(12),
+                            color: const Color(0xFF141419),
+                            borderRadius: BorderRadius.circular(3),
                             border: Border.all(
                               color: item.isSelected
-                                  ? const Color(0xFF00E676)
-                                  : (isActive ? const Color(0xFF238636) : const Color(0xFF21262D)),
-                              width: item.isSelected ? 1.4 : 1,
+                                  ? const Color(0xFFF59E0B)
+                                  : (isActive ? const Color(0xFF10B981).withOpacity(0.75) : const Color(0xFF27272A)),
+                              width: item.isSelected ? 1.2 : 1,
                             ),
                           ),
-                          child: Column(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(2.5),
+                            child: Stack(
+                              children: [
+                                Positioned(
+                                  left: 0,
+                                  top: 0,
+                                  bottom: 0,
+                                  child: Container(width: 3, color: stripeColor),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(7, 7, 9, 8),
+                                  child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Row(
                                 children: [
                                   _buildSelectionCheckbox(item, isFinished: false),
                                   InkWell(
-                                    borderRadius: BorderRadius.circular(20),
+                                    borderRadius: BorderRadius.circular(2),
                                     onTap: () => engine.togglePauseResume(item),
                                     child: Container(
-                                      padding: const EdgeInsets.all(6),
+                                      padding: const EdgeInsets.all(5),
                                       decoration: BoxDecoration(
-                                        color: isActive ? const Color(0xFFD97706) : const Color(0xFF238636),
-                                        shape: BoxShape.circle,
+                                        color: isActive ? const Color(0xFFD97706) : const Color(0xFF15803D),
+                                        borderRadius: BorderRadius.circular(2),
                                       ),
                                       child: Icon(
                                         isActive ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                                        size: 16,
+                                        size: 15,
                                         color: Colors.white,
                                       ),
                                     ),
@@ -2203,7 +2223,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                       title: "စာရင်းဖျက်ခြင်း",
                                       isFinishedTab: false,
                                     ),
-                                    borderRadius: BorderRadius.circular(16),
+                                    borderRadius: BorderRadius.circular(3),
                                     child: const Padding(
                                       padding: EdgeInsets.all(5.0),
                                       child: Icon(Icons.close_rounded, color: Color(0xFF8B949E), size: 19),
@@ -2241,18 +2261,22 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                     ),
                                     const SizedBox(height: 5),
                                     ClipRRect(
-                                      borderRadius: BorderRadius.circular(3),
+                                      borderRadius: BorderRadius.circular(2),
                                       child: LinearProgressIndicator(
                                         value: item.progress,
-                                        backgroundColor: const Color(0xFF21262D),
-                                        color: isActive ? const Color(0xFF00E676) : const Color(0xFF38BDF8),
-                                        minHeight: 4.5,
+                                        backgroundColor: const Color(0xFF27272A),
+                                        color: isActive ? const Color(0xFF10B981) : const Color(0xFF38BDF8),
+                                        minHeight: 4,
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
                             ],
+                          ),
+                                ),
+                              ],
+                            ),
                           ),
                         );
                       },
@@ -2401,7 +2425,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         }
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF0D1117),
+        backgroundColor: const Color(0xFF09090B),
         body: SafeArea(
           child: activeDetailGroup != null
               ? _buildFolderDetailView(context, activeDetailGroup)
@@ -2431,24 +2455,24 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
   Widget _buildWatchSearchBar(String hintText) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      padding: const EdgeInsets.fromLTRB(10, 4, 10, 6),
       child: SizedBox(
-        height: 38,
+        height: 34,
         child: TextField(
           controller: _watchSearchController,
           autofocus: true,
-          style: const TextStyle(color: Colors.white, fontSize: 13),
+          style: const TextStyle(color: Colors.white, fontSize: 12.5),
           onChanged: (val) => setState(() => _watchSearchQuery = val),
           decoration: InputDecoration(
             filled: true,
-            fillColor: const Color(0xFF161B22),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+            fillColor: const Color(0xFF141419),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
             hintText: hintText,
-            hintStyle: const TextStyle(color: Color(0xFF8B949E), fontSize: 12.5),
-            prefixIcon: const Icon(Icons.search_rounded, color: Color(0xFF8B949E), size: 18),
+            hintStyle: const TextStyle(color: Color(0xFF71717A), fontSize: 12),
+            prefixIcon: const Icon(Icons.search_rounded, color: Color(0xFF71717A), size: 17),
             suffixIcon: _watchSearchQuery.isNotEmpty
                 ? IconButton(
-                    icon: const Icon(Icons.close_rounded, color: Color(0xFF8B949E), size: 17),
+                    icon: const Icon(Icons.close_rounded, color: Color(0xFF71717A), size: 16),
                     onPressed: () {
                       _watchSearchController.clear();
                       setState(() => _watchSearchQuery = '');
@@ -2456,12 +2480,16 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   )
                 : null,
             border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(20),
-              borderSide: const BorderSide(color: Color(0xFF30363D)),
+              borderRadius: BorderRadius.circular(3),
+              borderSide: const BorderSide(color: Color(0xFF27272A)),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(3),
+              borderSide: const BorderSide(color: Color(0xFF27272A)),
             ),
             focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(20),
-              borderSide: const BorderSide(color: Color(0xFF00E676)),
+              borderRadius: BorderRadius.circular(3),
+              borderSide: const BorderSide(color: Color(0xFFF59E0B)),
             ),
           ),
         ),
@@ -2502,10 +2530,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         // Top AppBar (switches to APK selection bar when selecting .apk files to delete)
         if (showApkSelectionBar)
           Container(
-            padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
+            padding: const EdgeInsets.fromLTRB(8, 5, 10, 5),
             decoration: const BoxDecoration(
-              color: Color(0xFF161B22),
-              border: Border(bottom: BorderSide(color: Color(0xFF30363D), width: 0.8)),
+              color: Color(0xFF141419),
+              border: Border(bottom: BorderSide(color: Color(0xFF27272A), width: 0.8)),
             ),
             child: Row(
               children: [
@@ -2530,12 +2558,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       }
                     });
                   },
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(3),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
                       color: const Color(0xFF21262D),
-                      borderRadius: BorderRadius.circular(16),
+                      borderRadius: BorderRadius.circular(3),
                       border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.5)),
                     ),
                     child: Text(
@@ -2551,7 +2579,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     disabledBackgroundColor: const Color(0xFF21262D),
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     minimumSize: Size.zero,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
                     elevation: 0,
                   ),
                   onPressed: selectedApks.isEmpty
@@ -2574,27 +2602,31 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           )
         else
           Container(
-            padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
+            padding: const EdgeInsets.fromLTRB(12, 5, 10, 4),
+            decoration: const BoxDecoration(
+              color: Color(0xFF09090B),
+              border: Border(bottom: BorderSide(color: Color(0xFF27272A), width: 0.8)),
+            ),
             child: Row(
               children: [
-                const Icon(Icons.video_library_rounded, color: Color(0xFF00E676), size: 22),
-                const SizedBox(width: 8),
+                const Icon(Icons.video_library_rounded, color: Color(0xFF38BDF8), size: 20),
+                const SizedBox(width: 7),
                 const Text(
                   "ကြည့်မည်",
-                  style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                  style: TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w800),
                 ),
                 if (allFinishedCount > 0) ...[
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 7),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF238636).withOpacity(0.25),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
+                      color: const Color(0xFF38BDF8).withOpacity(0.16),
+                      borderRadius: BorderRadius.circular(2),
+                      border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.6)),
                     ),
                     child: Text(
                       "$allFinishedCount",
-                      style: const TextStyle(color: Color(0xFF00E676), fontSize: 11.5, fontWeight: FontWeight.bold),
+                      style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.w800),
                     ),
                   ),
                 ],
@@ -2663,15 +2695,15 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
                         // 2. Section Header
                         Padding(
-                          padding: const EdgeInsets.fromLTRB(2, 2, 2, 10),
+                          padding: const EdgeInsets.fromLTRB(2, 0, 2, 7),
                           child: Row(
                             children: [
                               Container(
-                                width: 3.5,
-                                height: 15,
+                                width: 3,
+                                height: 14,
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFF00E676),
-                                  borderRadius: BorderRadius.circular(2),
+                                  color: const Color(0xFFF59E0B),
+                                  borderRadius: BorderRadius.circular(1),
                                 ),
                               ),
                               const SizedBox(width: 7),
@@ -2699,7 +2731,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                   posterRel: "MOVIES/folder.jpg",
                                   hasFiles: movieGroups.isNotEmpty,
                                   fallbackIcon: Icons.movie_creation_rounded,
-                                  accentColor: const Color(0xFF38BDF8),
+                                  accentColor: const Color(0xFFF59E0B),
                                   onTap: () {
                                     if (_isApkSelectionMode) {
                                       _exitApkSelectionMode();
@@ -2714,7 +2746,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                     });
                                   },
                                 ),
-                                const SizedBox(height: 14),
+                                const SizedBox(height: 10),
                                 _buildCategoryHeroCard(
                                   title: "SERIES",
                                   subtitle: totalSeriesEpisodes > 0
@@ -2723,7 +2755,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                   posterRel: "SERIES/folder.jpg",
                                   hasFiles: seriesGroups.isNotEmpty && totalSeriesEpisodes > 0,
                                   fallbackIcon: Icons.live_tv_rounded,
-                                  accentColor: const Color(0xFF00E676),
+                                  accentColor: const Color(0xFF10B981),
                                   onTap: () {
                                     if (_isApkSelectionMode) {
                                       _exitApkSelectionMode();
@@ -2809,25 +2841,18 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final pct = (wp.ratio * 100).toStringAsFixed(0);
     final remMs = (wp.durMs - wp.posMs).clamp(0, wp.durMs);
     return Container(
-      margin: const EdgeInsets.fromLTRB(0, 2, 0, 14),
+      margin: const EdgeInsets.fromLTRB(0, 2, 0, 10),
       decoration: BoxDecoration(
         gradient: const LinearGradient(
-          colors: [Color(0xFF18263C), Color(0xFF101928)],
+          colors: [Color(0xFF181A24), Color(0xFF101014)],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(
-          color: const Color(0xFF38BDF8).withOpacity(0.65),
-          width: 1.3,
+          color: const Color(0xFF38BDF8).withOpacity(0.75),
+          width: 1.1,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF38BDF8).withOpacity(0.12),
-            blurRadius: 14,
-            offset: const Offset(0, 4),
-          ),
-        ],
       ),
       child: InkWell(
         onTap: () {
@@ -2837,21 +2862,21 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           }
           _openDownloadedFile(cw, playlistItems: group?.files);
         },
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(3),
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.all(9),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF38BDF8).withOpacity(0.18),
-                      borderRadius: BorderRadius.circular(20),
+                      color: const Color(0xFF38BDF8).withOpacity(0.16),
+                      borderRadius: BorderRadius.circular(2),
                       border: Border.all(
-                        color: const Color(0xFF38BDF8).withOpacity(0.55),
+                        color: const Color(0xFF38BDF8).withOpacity(0.6),
                         width: 0.9,
                       ),
                     ),
@@ -2873,10 +2898,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   ),
                   const Spacer(),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                     decoration: BoxDecoration(
-                      color: Colors.black.withOpacity(0.32),
-                      borderRadius: BorderRadius.circular(12),
+                      color: const Color(0xFF09090B),
+                      borderRadius: BorderRadius.circular(2),
+                      border: Border.all(color: const Color(0xFF27272A)),
                     ),
                     child: Text(
                       "ကျန်ချိန် ${_formatDurationMs(remMs)}",
@@ -2947,26 +2973,15 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   ),
                   const SizedBox(width: 10),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
                     decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF00E676), Color(0xFF10B981)],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(22),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF00E676).withOpacity(0.32),
-                          blurRadius: 8,
-                          offset: const Offset(0, 2),
-                        ),
-                      ],
+                      color: const Color(0xFF10B981),
+                      borderRadius: BorderRadius.circular(2),
                     ),
                     child: const Icon(
                       Icons.play_arrow_rounded,
-                      color: Colors.black,
-                      size: 22,
+                      color: Color(0xFF09090B),
+                      size: 20,
                     ),
                   ),
                 ],
@@ -2994,22 +3009,22 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
-        color: const Color(0xFF14141E),
-        borderRadius: BorderRadius.circular(14),
+        color: const Color(0xFF141419),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(
-          color: hasFiles ? Colors.white.withOpacity(0.88) : Colors.white.withOpacity(0.24),
-          width: hasFiles ? 1.5 : 1.0,
+          color: hasFiles ? const Color(0xFF3F3F46) : const Color(0xFF27272A),
+          width: hasFiles ? 1.2 : 1.0,
         ),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(hasFiles ? 0.65 : 0.35),
-            blurRadius: hasFiles ? 14 : 8,
-            offset: const Offset(0, 4),
+            color: Colors.black.withOpacity(hasFiles ? 0.55 : 0.3),
+            blurRadius: hasFiles ? 10 : 6,
+            offset: const Offset(0, 3),
           ),
         ],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(12.5),
+        borderRadius: BorderRadius.circular(2),
         child: InkWell(
           onTap: onTap,
           child: Column(
@@ -3034,13 +3049,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
                       ),
               Container(
-                padding: EdgeInsets.symmetric(horizontal: 14, vertical: hasFiles ? 10 : 13),
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: hasFiles ? 7 : 10),
                 decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Color(0xFF1C1C2B), Color(0xFF12121C)],
-                  ),
+                  color: Color(0xFF101014),
+                  border: Border(top: BorderSide(color: Color(0xFF27272A), width: 0.8)),
                 ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -3066,10 +3078,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       ],
                     ),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                       decoration: BoxDecoration(
-                        color: (hasFiles ? accentColor : const Color(0xFF64748B)).withOpacity(0.16),
-                        borderRadius: BorderRadius.circular(12),
+                        color: (hasFiles ? accentColor : const Color(0xFF71717A)).withOpacity(0.14),
+                        borderRadius: BorderRadius.circular(2),
                         border: Border.all(
                           color: (hasFiles ? accentColor : const Color(0xFF64748B)).withOpacity(0.5),
                           width: 0.9,
@@ -3166,12 +3178,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       }
                     });
                   },
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(3),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
                       color: const Color(0xFF21262D),
-                      borderRadius: BorderRadius.circular(16),
+                      borderRadius: BorderRadius.circular(3),
                       border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.5)),
                     ),
                     child: Text(
@@ -3190,7 +3202,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     disabledBackgroundColor: const Color(0xFF21262D),
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     minimumSize: Size.zero,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
                     elevation: 0,
                   ),
                   onPressed: _selectedFolderRels.isEmpty
@@ -3253,7 +3265,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   decoration: BoxDecoration(
                     color: const Color(0xFF238636).withOpacity(0.25),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
                   ),
                   child: Text(
@@ -3374,24 +3386,24 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
         return Container(
           decoration: BoxDecoration(
-            color: const Color(0xFF181C26),
-            borderRadius: BorderRadius.circular(13),
+            color: const Color(0xFF141419),
+            borderRadius: BorderRadius.circular(3),
             border: Border.all(
               color: isSelected
-                  ? const Color(0xFF00E676)
-                  : Colors.white.withOpacity(0.85),
-              width: isSelected ? 2.0 : 1.4,
+                  ? const Color(0xFFF59E0B)
+                  : const Color(0xFF3F3F46),
+              width: isSelected ? 1.8 : 1.1,
             ),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withOpacity(0.45),
-                blurRadius: 8,
-                offset: const Offset(0, 3),
+                color: Colors.black.withOpacity(0.4),
+                blurRadius: 6,
+                offset: const Offset(0, 2),
               ),
             ],
           ),
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(11.5),
+            borderRadius: BorderRadius.circular(2),
             child: InkWell(
               onTap: () {
                 if (isSelectionMode) {
@@ -3446,10 +3458,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                               color: allCompleted
                                   ? const Color(0xFF166534).withOpacity(0.92)
                                   : Colors.black.withOpacity(0.78),
-                              borderRadius: BorderRadius.circular(8),
+                              borderRadius: BorderRadius.circular(2),
                               border: Border.all(
                                 color: allCompleted
-                                    ? const Color(0xFF00E676)
+                                    ? const Color(0xFF10B981)
                                     : Colors.white.withOpacity(0.22),
                                 width: 0.8,
                               ),
@@ -3555,23 +3567,23 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             });
           }
         },
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(2),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+          padding: const EdgeInsets.symmetric(vertical: 6.5, horizontal: 8),
           decoration: BoxDecoration(
             gradient: isSelected
                 ? LinearGradient(
                     colors: [
-                      accentColor.withOpacity(0.24),
-                      accentColor.withOpacity(0.10),
+                      accentColor.withOpacity(0.20),
+                      accentColor.withOpacity(0.06),
                     ],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
                   )
                 : null,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(2),
             border: Border.all(
               color: isSelected ? accentColor.withOpacity(0.75) : Colors.transparent,
               width: 1.1,
@@ -3658,12 +3670,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       }
                     });
                   },
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(3),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
                       color: const Color(0xFF21262D),
-                      borderRadius: BorderRadius.circular(16),
+                      borderRadius: BorderRadius.circular(3),
                       border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.5)),
                     ),
                     child: Text(
@@ -3679,7 +3691,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     disabledBackgroundColor: const Color(0xFF21262D),
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     minimumSize: Size.zero,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
                     elevation: 0,
                   ),
                   onPressed: selectedItems.isEmpty
@@ -3751,12 +3763,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         // Top 2-Tab Bar: [ PLAY ] [ ဇာတ်လမ်းအညွှန်း ]
         if (!_isWatchSelectionMode)
           Container(
-            margin: const EdgeInsets.fromLTRB(12, 2, 12, 8),
-            padding: const EdgeInsets.all(4),
+            margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
+            padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(
-              color: const Color(0xFF141923),
-              borderRadius: BorderRadius.circular(13),
-              border: Border.all(color: const Color(0xFF263247), width: 1.0),
+              color: const Color(0xFF141419),
+              borderRadius: BorderRadius.circular(3),
+              border: Border.all(color: const Color(0xFF27272A), width: 1.0),
             ),
             child: Row(
               children: [
@@ -3788,15 +3800,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   children: [
                     // 1. TOP: Large Movie / Series Poster (folder.jpg) + Title + Stats Card
                     Container(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFF171E2E), Color(0xFF111622)],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                        ),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFF2B3A4F), width: 1.1),
+                        color: const Color(0xFF141419),
+                        borderRadius: BorderRadius.circular(3),
+                        border: Border.all(color: const Color(0xFF27272A), width: 1.0),
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.center,
@@ -3808,21 +3816,21 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                 aspectRatio: 0.72,
                                 child: Container(
                                   decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(14),
+                                    borderRadius: BorderRadius.circular(3),
                                     border: Border.all(
-                                      color: Colors.white.withOpacity(0.28),
-                                      width: 1.2,
+                                      color: const Color(0xFF3F3F46),
+                                      width: 1.1,
                                     ),
                                     boxShadow: [
                                       BoxShadow(
-                                        color: Colors.black.withOpacity(0.55),
-                                        blurRadius: 16,
-                                        offset: const Offset(0, 6),
+                                        color: Colors.black.withOpacity(0.5),
+                                        blurRadius: 12,
+                                        offset: const Offset(0, 4),
                                       ),
                                     ],
                                   ),
                                   child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(13),
+                                    borderRadius: BorderRadius.circular(2),
                                     child: posterFile != null
                                         ? Image.file(
                                             posterFile,
@@ -3899,13 +3907,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     ),
 
                     // 2. BOTTOM: Files List with Thumbnail + Play Button
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 10),
                     Container(
-                      padding: const EdgeInsets.all(12),
+                      padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF151A24),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFF3A6EA5).withOpacity(0.65), width: 1),
+                        color: const Color(0xFF141419),
+                        borderRadius: BorderRadius.circular(3),
+                        border: Border.all(color: const Color(0xFF27272A), width: 1),
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3960,7 +3968,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 16),
                         decoration: BoxDecoration(
                           color: const Color(0xFF151A24),
-                          borderRadius: BorderRadius.circular(16),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFF263247), width: 1),
                         ),
                         child: const Column(
@@ -3987,7 +3995,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         padding: const EdgeInsets.all(15),
                         decoration: BoxDecoration(
                           color: const Color(0xFF1A1A2A),
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(4),
                           border: const Border(
                             left: BorderSide(color: Color(0xFF4A9EFF), width: 4),
                           ),
@@ -4027,7 +4035,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                         padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
                         decoration: BoxDecoration(
                           color: const Color(0xFF151A24),
-                          borderRadius: BorderRadius.circular(16),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFF263247), width: 1),
                         ),
                         child: Column(
@@ -4072,13 +4080,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final wp = isApk ? null : watchHistory.getProgress(item.name);
 
     return Container(
-      margin: const EdgeInsets.symmetric(vertical: 4),
+      margin: const EdgeInsets.symmetric(vertical: 3.5),
       decoration: BoxDecoration(
-        color: item.isSelected ? const Color(0xFF172821) : const Color(0xFF1E2430),
-        borderRadius: BorderRadius.circular(12),
+        color: item.isSelected ? const Color(0xFF1E1A12) : const Color(0xFF141419),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(
-          color: item.isSelected ? const Color(0xFF00E676) : const Color(0xFF2A3444),
-          width: item.isSelected ? 1.4 : 1,
+          color: item.isSelected ? const Color(0xFFF59E0B) : const Color(0xFF27272A),
+          width: item.isSelected ? 1.3 : 1,
         ),
       ),
       child: InkWell(
@@ -4104,9 +4112,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
             });
           }
         },
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(3),
         child: Padding(
-          padding: EdgeInsets.fromLTRB(isSelectionMode ? 4 : 9, 8, 9, 8),
+          padding: EdgeInsets.fromLTRB(isSelectionMode ? 4 : 8, 6, 8, 6),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
@@ -4199,12 +4207,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   color: Colors.transparent,
                   child: InkWell(
                     onTap: () => _openDownloadedFile(item, playlistItems: folderPlaylist),
-                    borderRadius: BorderRadius.circular(20),
+                    borderRadius: BorderRadius.circular(2),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                       decoration: BoxDecoration(
-                        color: isApk ? const Color(0xFF1F6FEB) : const Color(0xFF238636),
-                        borderRadius: BorderRadius.circular(20),
+                        color: isApk ? const Color(0xFF1D4ED8) : const Color(0xFF10B981),
+                        borderRadius: BorderRadius.circular(2),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
