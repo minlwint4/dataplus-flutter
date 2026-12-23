@@ -69,6 +69,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
   int _detailTabIndex = 0; // 0 = PLAY, 1 = ဇာတ်လမ်းအညွှန်း
 
   bool _isWatchSelectionMode = false;
+  bool _isApkSelectionMode = false;
   bool _isWatchSearching = false;
   final TextEditingController _watchSearchController = TextEditingController();
   String _watchSearchQuery = '';
@@ -112,6 +113,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     }
     if (!widget.isActiveTab && oldWidget.isActiveTab) {
       if (_isWatchSelectionMode) _exitWatchSelectionMode();
+      if (_isApkSelectionMode) _exitApkSelectionMode();
       if (_isFolderSelectionMode) _exitFolderSelectionMode();
     }
   }
@@ -176,9 +178,41 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     });
   }
 
+  void _enterApkSelectionMode([DownloadItem? initialItem]) {
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _isApkSelectionMode = true;
+      for (final d in engine.downloads) {
+        if (d.status == 'finished' && d.name.toLowerCase().endsWith('.apk')) {
+          d.isSelected = false;
+        }
+      }
+      if (initialItem != null) {
+        initialItem.isSelected = true;
+      }
+    });
+  }
+
+  void _exitApkSelectionMode() {
+    setState(() {
+      _isApkSelectionMode = false;
+      for (final d in engine.downloads) {
+        if (d.status == 'finished' && d.name.toLowerCase().endsWith('.apk')) {
+          d.isSelected = false;
+        }
+      }
+    });
+  }
+
   void _enterFolderSelectionMode([String? initialFolderRel]) {
     HapticFeedback.mediumImpact();
     setState(() {
+      _isApkSelectionMode = false;
+      for (final d in engine.downloads) {
+        if (d.status == 'finished' && d.name.toLowerCase().endsWith('.apk')) {
+          d.isSelected = false;
+        }
+      }
       _isFolderSelectionMode = true;
       _selectedFolderRels.clear();
       if (initialFolderRel != null && initialFolderRel.isNotEmpty) {
@@ -202,6 +236,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       _detailTabIndex = 0;
       _isLoadingDetailReview = false;
       _isWatchSelectionMode = false;
+      _isApkSelectionMode = false;
       _isFolderSelectionMode = false;
       _selectedFolderRels.clear();
       _isWatchSearching = false;
@@ -219,6 +254,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       _selectedWatchFolderRel = folderRel;
       _detailTabIndex = 0;
       _isWatchSelectionMode = false;
+      _isApkSelectionMode = false;
       _isFolderSelectionMode = false;
       _selectedFolderRels.clear();
       for (final d in engine.downloads) {
@@ -1334,6 +1370,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     required bool isFinishedTab,
   }) async {
     if (isFinishedTab) {
+      final bool isAllApk =
+          items.isNotEmpty && items.every((e) => e.name.toLowerCase().endsWith('.apk'));
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -1362,9 +1400,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                 style: const TextStyle(color: Color(0xFFC9D1D9), fontSize: 13.5),
               ),
               const SizedBox(height: 8),
-              const Text(
-                "⚠️ ဖျက်လိုက်ပါက ဖုန်း/SD ကတ်ထဲမှ မူရင်းဗီဒီယိုဖိုင်ပါ တစ်ပါတည်း ပျက်သွားပါမည်။",
-                style: TextStyle(color: Color(0xFFF85149), fontSize: 11.5),
+              Text(
+                isAllApk
+                    ? "⚠️ ဖျက်လိုက်ပါက ဖုန်း/SD ကတ်ထဲမှ APK ဖိုင်ပါ တစ်ပါတည်း ပျက်သွားပါမည်။"
+                    : "⚠️ ဖျက်လိုက်ပါက ဖုန်း/SD ကတ်ထဲမှ မူရင်းဗီဒီယိုဖိုင်ပါ တစ်ပါတည်း ပျက်သွားပါမည်။",
+                style: const TextStyle(color: Color(0xFFF85149), fontSize: 11.5),
               ),
             ],
           ),
@@ -1389,6 +1429,14 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         engine.deleteFinishedItems(items, deleteActualFile: true);
         if (_isWatchSelectionMode) {
           _isWatchSelectionMode = false;
+        }
+        if (_isApkSelectionMode) {
+          _isApkSelectionMode = false;
+          for (final d in engine.downloads) {
+            if (d.status == 'finished' && d.name.toLowerCase().endsWith('.apk')) {
+              d.isSelected = false;
+            }
+          }
         }
         setState(() {});
       }
@@ -2228,6 +2276,16 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final videoItems = allFinished.where((d) => !d.name.toLowerCase().endsWith('.apk')).toList();
     final apkItems = allFinished.where((d) => d.name.toLowerCase().endsWith('.apk')).toList();
 
+    if (_isApkSelectionMode && apkItems.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isApkSelectionMode) {
+          setState(() {
+            _isApkSelectionMode = false;
+          });
+        }
+      });
+    }
+
     // Group all finished videos into MOVIES and SERIES folders using OfflineCacheService
     final Map<String, _WatchFolderGroup> folderGroupsMap = {};
     for (final item in videoItems) {
@@ -2308,6 +2366,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final queryLower = _watchSearchQuery.trim().toLowerCase();
     final bool canPopToRoot =
         !_isWatchSelectionMode &&
+        !_isApkSelectionMode &&
         !_isFolderSelectionMode &&
         !_isWatchSearching &&
         _selectedWatchFolderRel == null &&
@@ -2319,6 +2378,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         if (didPop) return;
         if (_isWatchSelectionMode) {
           _exitWatchSelectionMode();
+        } else if (_isApkSelectionMode) {
+          _exitApkSelectionMode();
         } else if (_isFolderSelectionMode) {
           _exitFolderSelectionMode();
         } else if (_isWatchSearching) {
@@ -2426,6 +2487,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     final int totalSeriesEpisodes = seriesGroups.fold<int>(0, (s, g) => s + g.files.length);
     final bool showContinueCard =
         queryLower.isEmpty && continueItem != null && continueProgress != null;
+    final bool showApkSelectionBar = _isApkSelectionMode && apkItems.isNotEmpty;
+    final List<DownloadItem> selectedApks = apkItems.where((d) => d.isSelected).toList();
 
     final List<_WatchFolderGroup> searchMatchedGroups = queryLower.isEmpty
         ? const []
@@ -2436,56 +2499,129 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
     return Column(
       children: [
-        // Top AppBar
-        Container(
-          padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
-          child: Row(
-            children: [
-              const Icon(Icons.video_library_rounded, color: Color(0xFF00E676), size: 22),
-              const SizedBox(width: 8),
-              const Text(
-                "ကြည့်မည်",
-                style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
-              ),
-              if (allFinishedCount > 0) ...[
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF238636).withOpacity(0.25),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
-                  ),
-                  child: Text(
-                    "$allFinishedCount",
-                    style: const TextStyle(color: Color(0xFF00E676), fontSize: 11.5, fontWeight: FontWeight.bold),
-                  ),
-                ),
-              ],
-              const Spacer(),
-              if (allFinishedCount > 0)
+        // Top AppBar (switches to APK selection bar when selecting .apk files to delete)
+        if (showApkSelectionBar)
+          Container(
+            padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
+            decoration: const BoxDecoration(
+              color: Color(0xFF161B22),
+              border: Border(bottom: BorderSide(color: Color(0xFF30363D), width: 0.8)),
+            ),
+            child: Row(
+              children: [
                 IconButton(
-                  icon: Icon(
-                    _isWatchSearching ? Icons.search_off_rounded : Icons.search_rounded,
-                    color: _isWatchSearching ? const Color(0xFF00E676) : const Color(0xFFC9D1D9),
-                    size: 22,
-                  ),
-                  onPressed: () {
-                    setState(() {
-                      _isWatchSearching = !_isWatchSearching;
-                      if (!_isWatchSearching) {
-                        _watchSearchQuery = '';
-                        _watchSearchController.clear();
-                      }
-                    });
-                  },
-                  tooltip: "ဇာတ်ကား ရှာရန်",
+                  icon: const Icon(Icons.close_rounded, color: Colors.white, size: 22),
+                  onPressed: _exitApkSelectionMode,
                   padding: const EdgeInsets.all(6),
                   constraints: const BoxConstraints(),
                 ),
-            ],
+                const SizedBox(width: 6),
+                Text(
+                  "ရွေးထားသည် (${selectedApks.length})",
+                  style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
+                ),
+                const Spacer(),
+                InkWell(
+                  onTap: () {
+                    setState(() {
+                      final allSel = apkItems.isNotEmpty && apkItems.every((d) => d.isSelected);
+                      for (final d in apkItems) {
+                        d.isSelected = !allSel;
+                      }
+                    });
+                  },
+                  borderRadius: BorderRadius.circular(16),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF21262D),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.5)),
+                    ),
+                    child: Text(
+                      apkItems.isNotEmpty && apkItems.every((d) => d.isSelected) ? "Unselect" : "Select All",
+                      style: const TextStyle(color: Color(0xFF58A6FF), fontSize: 11.5, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFFB91C1C),
+                    disabledBackgroundColor: const Color(0xFF21262D),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    minimumSize: Size.zero,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    elevation: 0,
+                  ),
+                  onPressed: selectedApks.isEmpty
+                      ? null
+                      : () => _confirmDelete(
+                            items: selectedApks,
+                            title: selectedApks.length == 1
+                                ? "APK ဖိုင် ဖျက်မည်"
+                                : "APK ဖိုင်များ ဖျက်မည် (${selectedApks.length})",
+                            isFinishedTab: true,
+                          ),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 16, color: Colors.white),
+                  label: const Text(
+                    "ဖျက်မည်",
+                    style: TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Container(
+            padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
+            child: Row(
+              children: [
+                const Icon(Icons.video_library_rounded, color: Color(0xFF00E676), size: 22),
+                const SizedBox(width: 8),
+                const Text(
+                  "ကြည့်မည်",
+                  style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                ),
+                if (allFinishedCount > 0) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF238636).withOpacity(0.25),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
+                    ),
+                    child: Text(
+                      "$allFinishedCount",
+                      style: const TextStyle(color: Color(0xFF00E676), fontSize: 11.5, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                if (allFinishedCount > 0)
+                  IconButton(
+                    icon: Icon(
+                      _isWatchSearching ? Icons.search_off_rounded : Icons.search_rounded,
+                      color: _isWatchSearching ? const Color(0xFF00E676) : const Color(0xFFC9D1D9),
+                      size: 22,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        _isWatchSearching = !_isWatchSearching;
+                        if (!_isWatchSearching) {
+                          _watchSearchQuery = '';
+                          _watchSearchController.clear();
+                        }
+                      });
+                    },
+                    tooltip: "ဇာတ်ကား ရှာရန်",
+                    padding: const EdgeInsets.all(6),
+                    constraints: const BoxConstraints(),
+                  ),
+              ],
+            ),
           ),
-        ),
 
         if (_isWatchSearching)
           _buildWatchSearchBar("ကူးထားသော Movie / Series ရှာရန်..."),
@@ -2565,6 +2701,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                   fallbackIcon: Icons.movie_creation_rounded,
                                   accentColor: const Color(0xFF38BDF8),
                                   onTap: () {
+                                    if (_isApkSelectionMode) {
+                                      _exitApkSelectionMode();
+                                      return;
+                                    }
                                     setState(() {
                                       _selectedWatchCategory = 'MOVIES';
                                       _selectedWatchFolderRel = null;
@@ -2585,6 +2725,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                   fallbackIcon: Icons.live_tv_rounded,
                                   accentColor: const Color(0xFF00E676),
                                   onTap: () {
+                                    if (_isApkSelectionMode) {
+                                      _exitApkSelectionMode();
+                                      return;
+                                    }
                                     setState(() {
                                       _selectedWatchCategory = 'SERIES';
                                       _selectedWatchFolderRel = null;
@@ -2623,6 +2767,23 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
+                                const Spacer(),
+                                if (!showApkSelectionBar)
+                                  InkWell(
+                                    onTap: () => _enterApkSelectionMode(),
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: const Padding(
+                                      padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      child: Text(
+                                        "ရွေးဖျက်မည်",
+                                        style: TextStyle(
+                                          color: Color(0xFFF85149),
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
@@ -2630,7 +2791,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                                 apk,
                                 isApk: true,
                                 folderPlaylist: null,
-                                isSelectionMode: false,
+                                isSelectionMode: showApkSelectionBar,
                               )),
                         ],
                       ],
@@ -2669,7 +2830,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         ],
       ),
       child: InkWell(
-        onTap: () => _openDownloadedFile(cw, playlistItems: group?.files),
+        onTap: () {
+          if (_isApkSelectionMode) {
+            _exitApkSelectionMode();
+            return;
+          }
+          _openDownloadedFile(cw, playlistItems: group?.files);
+        },
         borderRadius: BorderRadius.circular(16),
         child: Padding(
           padding: const EdgeInsets.all(12),
@@ -3926,7 +4093,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         },
         onLongPress: () {
           if (!isSelectionMode) {
-            _enterWatchSelectionMode(item);
+            if (isApk) {
+              _enterApkSelectionMode(item);
+            } else {
+              _enterWatchSelectionMode(item);
+            }
           } else {
             setState(() {
               item.isSelected = !item.isSelected;
