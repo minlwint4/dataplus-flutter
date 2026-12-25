@@ -66,6 +66,10 @@ class OfflineCacheService {
   int _syncTotalCount = 0;
   DateTime _lastCatalogSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastKnownCacheBytes = -1;
+  double _lastReportedCacheMb = -1.0;
+  bool _needsFinalCacheReport = false;
+  DateTime _lastCacheCheckReportAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Future<void>? _activeProgressPost;
   DateTime _lastUserActivity = DateTime.fromMillisecondsSinceEpoch(0);
   String _lastReportedActivitySig = '';
   DateTime _lastReportedActivityAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -1052,6 +1056,16 @@ class OfflineCacheService {
         return id;
       }
     } catch (_) {}
+    try {
+      final f = File('$_hiddenSystemDir/device_id.txt');
+      if (await f.exists()) {
+        final fId = (await f.readAsString()).trim();
+        if (fId.isNotEmpty) {
+          _cachedDeviceId = fId;
+          return fId;
+        }
+      }
+    } catch (_) {}
     return '';
   }
 
@@ -1132,12 +1146,42 @@ class OfflineCacheService {
           onlineNotifier.value = true;
         }
         if (!wasOnline) {
+          _needsFinalCacheReport = true;
           unawaited(() async {
-            try {
-              final prefs = await SharedPreferences.getInstance();
-              final devId = prefs.getString('device_id') ?? '';
-              await _reportCacheProgress(liveHost, devId, done: 0, total: 0, syncing: false);
-            } catch (_) {}
+            final devId = await _getDeviceIdFast();
+            await _reportCacheProgress(
+              liveHost,
+              devId,
+              done: _syncDoneCount,
+              total: _syncTotalCount,
+              syncing: false,
+            );
+          }());
+        } else if (!_isSyncing &&
+            (_needsFinalCacheReport ||
+                DateTime.now().difference(_lastCacheCheckReportAt) >=
+                    const Duration(seconds: 24))) {
+          _lastCacheCheckReportAt = DateTime.now();
+          unawaited(() async {
+            final devId = await _getDeviceIdFast();
+            if (devId.isEmpty) {
+              _needsFinalCacheReport = true;
+              return;
+            }
+            final int bytes = await getCacheSizeBytes();
+            final double mb = double.parse((bytes / (1024 * 1024)).toStringAsFixed(1));
+            if (_needsFinalCacheReport ||
+                _lastReportedCacheMb < 0 ||
+                (mb - _lastReportedCacheMb).abs() >= 0.5) {
+              await _reportCacheProgress(
+                liveHost,
+                devId,
+                done: _syncDoneCount,
+                total: _syncTotalCount,
+                syncing: false,
+                precomputedBytes: bytes,
+              );
+            }
           }());
         }
         if (!wasOnline || forceSync || (_needsPackRetry && !_isSyncing)) {
@@ -2296,6 +2340,13 @@ class OfflineCacheService {
         }
         if (packInstalled) {
           _needsPackRetry = false;
+          unawaited(_reportCacheProgress(
+            host,
+            await _getDeviceIdFast(),
+            done: 90,
+            total: 100,
+            syncing: true,
+          ));
           if (await manifestFile.exists()) {
             try {
               final parsedAfter = jsonDecode(await manifestFile.readAsString());
@@ -2609,7 +2660,8 @@ class OfflineCacheService {
           syncUiNotifier.value = const CacheSyncUiState.idle();
           catalogSyncCompletedVersion.value++;
         }
-        if (reportedCacheSync) {
+        _needsFinalCacheReport = true;
+        if (_isOnline && (reportedCacheSync || _lastReportedCacheMb <= 0 || _dpkPageIndex.isNotEmpty)) {
           unawaited(_reportCacheProgress(
             host,
             activeDevId,
@@ -2622,48 +2674,135 @@ class OfflineCacheService {
     }
   }
 
+  Future<int> _estimateCacheBytesFast() async {
+    int total = 0;
+    try {
+      final dpk = _dpkFile;
+      if (await dpk.exists()) {
+        total += await dpk.length();
+      }
+    } catch (_) {}
+    try {
+      final dl = File('${_dpkFile.path}.download');
+      if (await dl.exists()) {
+        total += await dl.length();
+      }
+    } catch (_) {}
+    if (_lastKnownCacheBytes > total) {
+      total = _lastKnownCacheBytes;
+    }
+    return total;
+  }
+
   Future<void> _reportCacheProgress(
     String host,
     String devId, {
     required int done,
     required int total,
     required bool syncing,
+    int? precomputedBytes,
   }) async {
-    HttpClient? client;
+    // Intermediate progress ticks skip if another report is already in flight
+    // to prevent isolate storms and out-of-order HTTP overwrites on the server.
+    if (syncing && _activeProgressPost != null) return;
+
+    final Future<void>? prev = _activeProgressPost;
+    final Completer<void> myCompleter = Completer<void>();
+    _activeProgressPost = myCompleter.future;
+
     try {
-      final int cacheBytes = syncing ? 0 : await getCacheSizeBytes();
+      if (!syncing && prev != null) {
+        try {
+          await prev.timeout(const Duration(seconds: 4));
+        } catch (_) {}
+      }
+
+      String effectiveDevId = devId.trim();
+      if (effectiveDevId.isEmpty) {
+        effectiveDevId = await _getDeviceIdFast();
+      }
+      if (effectiveDevId.isEmpty) {
+        // Wait for main.dart to initialize device_id; the 8s timer will retry automatically.
+        if (!syncing) _needsFinalCacheReport = true;
+        return;
+      }
+      _cachedDeviceId = effectiveDevId;
+
+      int cacheBytes;
+      if (!syncing) {
+        cacheBytes = precomputedBytes ?? await getCacheSizeBytes();
+        if (cacheBytes <= 0 && _lastKnownCacheBytes > 0) {
+          cacheBytes = _lastKnownCacheBytes;
+        }
+        if (cacheBytes <= 0) {
+          cacheBytes = await _estimateCacheBytesFast();
+        }
+      } else {
+        cacheBytes = precomputedBytes ?? await _estimateCacheBytesFast();
+      }
       final double cacheMb = double.parse((cacheBytes / (1024 * 1024)).toStringAsFixed(1));
-      client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
-      final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
-      req.headers.contentType = ContentType.json;
-      if (devId.isNotEmpty) {
-        _cachedDeviceId = devId;
-        req.headers.set('X-DP-Device-ID', devId);
+
+      final int maxAttempts = syncing ? 1 : 3;
+      final int connMs = syncing ? 1200 : 2500;
+      final int respMs = syncing ? 1500 : 3000;
+      bool delivered = false;
+
+      for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+        HttpClient? client;
+        try {
+          client = HttpClient()..connectionTimeout = Duration(milliseconds: connMs);
+          final req = await client.postUrl(Uri.parse('http://$host:1000/api/user/cache_progress'));
+          req.headers.contentType = ContentType.json;
+          req.headers.set('X-DP-Device-ID', effectiveDevId);
+          if (_pendingClearAckCmd.isNotEmpty) {
+            req.headers.set('X-DP-Clear-Cache-Ack', _pendingClearAckCmd);
+          }
+          req.add(utf8.encode(jsonEncode({
+            'device_id': effectiveDevId,
+            'done': done,
+            'total': total,
+            'syncing': syncing,
+            'cache_mb': cacheMb,
+          })));
+          final resp = await req.close().timeout(Duration(milliseconds: respMs));
+          final remoteCmd = resp.headers.value('x-dp-clear-cache-cmd');
+          if (resp.statusCode == 200 && _pendingClearAckCmd.isNotEmpty && (remoteCmd ?? '').isEmpty) {
+            _pendingClearAckCmd = '';
+          }
+          await resp.drain().timeout(const Duration(milliseconds: 800));
+          client.close();
+          if (resp.statusCode == 200) {
+            delivered = true;
+            _lastReportedCacheMb = cacheMb;
+            _lastCacheCheckReportAt = DateTime.now();
+            if (!syncing && !_isSyncing) {
+              _needsFinalCacheReport = false;
+            }
+            if (remoteCmd != null && remoteCmd.trim().isNotEmpty) {
+              unawaited(_handleRemoteClearCacheHeader(remoteCmd));
+            }
+            break;
+          }
+        } catch (_) {
+          try {
+            client?.close(force: true);
+          } catch (_) {}
+        }
+        if (attempt < maxAttempts) {
+          await Future.delayed(Duration(milliseconds: 400 * attempt));
+        }
       }
-      if (_pendingClearAckCmd.isNotEmpty) {
-        req.headers.set('X-DP-Clear-Cache-Ack', _pendingClearAckCmd);
+
+      if (!syncing && !delivered) {
+        _needsFinalCacheReport = true;
       }
-      req.add(utf8.encode(jsonEncode({
-        'device_id': devId,
-        'done': done,
-        'total': total,
-        'syncing': syncing,
-        if (!syncing) 'cache_mb': cacheMb,
-      })));
-      final resp = await req.close().timeout(const Duration(milliseconds: 1500));
-      final remoteCmd = resp.headers.value('x-dp-clear-cache-cmd');
-      if (resp.statusCode == 200 && _pendingClearAckCmd.isNotEmpty && (remoteCmd ?? '').isEmpty) {
-        _pendingClearAckCmd = '';
+    } finally {
+      if (!myCompleter.isCompleted) {
+        myCompleter.complete();
       }
-      await resp.drain();
-      client.close();
-      if (resp.statusCode == 200 && remoteCmd != null && remoteCmd.trim().isNotEmpty) {
-        unawaited(_handleRemoteClearCacheHeader(remoteCmd));
+      if (_activeProgressPost == myCompleter.future) {
+        _activeProgressPost = null;
       }
-    } catch (_) {
-      try {
-        client?.close();
-      } catch (_) {}
     }
   }
 
@@ -2990,6 +3129,8 @@ class OfflineCacheService {
     _dpkBuiltAt = 0;
     _lastRouteRefreshAt.clear();
     _lastKnownCacheBytes = 0;
+    _lastReportedCacheMb = -1.0;
+    _needsFinalCacheReport = true;
     _thumbMap.clear();
     _copiedPathPosterMap.clear();
     _manifestPosterEntries.clear();
@@ -3059,11 +3200,8 @@ class OfflineCacheService {
       } else if (_isOnline && _activeUpstreamHost != null) {
         final host = _activeUpstreamHost!;
         unawaited(() async {
-          try {
-            final prefs = await SharedPreferences.getInstance();
-            final devId = prefs.getString('device_id') ?? '';
-            await _reportCacheProgress(host, devId, done: 0, total: 0, syncing: false);
-          } catch (_) {}
+          final devId = await _getDeviceIdFast();
+          await _reportCacheProgress(host, devId, done: 0, total: 0, syncing: false, precomputedBytes: 0);
         }());
       }
 
