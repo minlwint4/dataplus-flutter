@@ -7,6 +7,7 @@ import 'watch_history_service.dart';
 import 'offline_cache_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class DownloadItem {
   final String url;
@@ -53,6 +54,7 @@ class DownloadEngine extends ChangeNotifier {
   static final DownloadEngine _instance = DownloadEngine._internal();
   factory DownloadEngine() => _instance;
   DownloadEngine._internal() {
+    _loadPersistedThreads();
     updateStorageInfo();
   }
 
@@ -87,7 +89,144 @@ class DownloadEngine extends ChangeNotifier {
     '.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.ts',
     '.wmv', '.m4v', '.3gp', '.mpg', '.mpeg', '.mp3', '.m4a', '.apk',
   };
-  static const int fixedDownloadThreads = 8; // 8T အသေဖြင့် တစ်ဖြောင့်တည်း ဒေါင်းမည်
+  static const int defaultDownloadThreads = 8;
+  static const int minDownloadThreads = 1;
+  static const int maxDownloadThreads = 16;
+  static const String _prefDownloadThreadsKey = 'server_download_threads';
+  static const String _headerDownloadThreads = 'x-dp-download-threads';
+
+  int activeDownloadThreads = defaultDownloadThreads;
+  bool _threadsLoadedFromPrefs = false;
+  static int get fixedDownloadThreads => _instance.activeDownloadThreads;
+
+  int _clampThreads(int value) {
+    if (value < minDownloadThreads) return minDownloadThreads;
+    if (value > maxDownloadThreads) return maxDownloadThreads;
+    return value;
+  }
+
+  Future<void> _loadPersistedThreads() async {
+    if (_threadsLoadedFromPrefs) return;
+    _threadsLoadedFromPrefs = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getInt(_prefDownloadThreadsKey);
+      if (saved != null && saved >= minDownloadThreads && saved <= maxDownloadThreads) {
+        activeDownloadThreads = saved;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _applyServerThreads(int rawThreads, {bool notify = false}) async {
+    if (rawThreads < minDownloadThreads || rawThreads > maxDownloadThreads) {
+      rawThreads = _clampThreads(rawThreads);
+    }
+    final changed = activeDownloadThreads != rawThreads;
+    activeDownloadThreads = rawThreads;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_prefDownloadThreadsKey, rawThreads);
+    } catch (_) {}
+    if (changed && notify) {
+      notifyListeners();
+    }
+  }
+
+  int? _parseThreadsFromHeaders(HttpHeaders headers) {
+    final raw = headers.value(_headerDownloadThreads)?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    final parsed = int.tryParse(raw);
+    if (parsed == null || parsed <= 0) return null;
+    return _clampThreads(parsed);
+  }
+
+  Future<void> refreshDownloadThreads({String? itemUrl}) =>
+      _refreshDownloadThreadsFromServer(itemUrl);
+
+  Future<int> _refreshDownloadThreadsFromServer(String? itemUrl) async {
+    await _loadPersistedThreads();
+
+    final candidates = <String>[];
+    void addOrigin(String origin) {
+      final clean = origin.trim();
+      if (clean.isNotEmpty && !candidates.contains(clean)) {
+        candidates.add(clean);
+      }
+    }
+
+    if (itemUrl != null && itemUrl.trim().isNotEmpty) {
+      final uri = Uri.tryParse(itemUrl.trim());
+      if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
+        final origin = uri.hasPort
+            ? '${uri.scheme}://${uri.host}:${uri.port}'
+            : '${uri.scheme}://${uri.host}';
+        addOrigin(origin);
+        if (uri.port != 1000) {
+          addOrigin('http://${uri.host}:1000');
+        }
+      }
+    }
+
+    final activeHost = OfflineCacheService.instance.activeUpstreamHost?.trim() ?? '';
+    if (activeHost.isNotEmpty) {
+      addOrigin('http://$activeHost:1000');
+    }
+
+    for (final origin in candidates) {
+      HttpClient? client;
+      try {
+        client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1500);
+        final req = await client
+            .getUrl(Uri.parse('$origin/api/download_config'))
+            .timeout(const Duration(milliseconds: 1800));
+        if (_activeDeviceId.isNotEmpty) {
+          req.headers.add('X-DP-Device-ID', _activeDeviceId);
+        }
+        final resp = await req.close().timeout(const Duration(milliseconds: 2000));
+        final headerThreads = _parseThreadsFromHeaders(resp.headers);
+
+        if (resp.statusCode == HttpStatus.ok) {
+          final body = await resp.transform(utf8.decoder).join().timeout(const Duration(milliseconds: 1500));
+          client.close();
+
+          int? serverThreads = headerThreads;
+          try {
+            final decoded = jsonDecode(body);
+            if (decoded is Map) {
+              final raw = decoded['download_threads'] ?? decoded['threads'];
+              if (raw is int) {
+                serverThreads = _clampThreads(raw);
+              } else if (raw is num) {
+                serverThreads = _clampThreads(raw.toInt());
+              } else if (raw is String) {
+                final p = int.tryParse(raw.trim());
+                if (p != null && p > 0) serverThreads = _clampThreads(p);
+              }
+            }
+          } catch (_) {}
+
+          if (serverThreads != null) {
+            await _applyServerThreads(serverThreads);
+            return activeDownloadThreads;
+          }
+          break;
+        }
+
+        await resp.drain().timeout(const Duration(milliseconds: 600));
+        client.close();
+        if (headerThreads != null) {
+          await _applyServerThreads(headerThreads);
+          return activeDownloadThreads;
+        }
+      } catch (_) {
+        try {
+          client?.close(force: true);
+        } catch (_) {}
+      }
+    }
+
+    return activeDownloadThreads;
+  }
 
   // 🔒 4KB Header XOR Scrambling bound to the phone's device_id
   static const int _scrambleHeaderSize = 4096;
@@ -781,6 +920,10 @@ class DownloadEngine extends ChangeNotifier {
         req.headers.add('X-DP-Device-ID', _activeDeviceId);
       }
       final resp = await req.close().timeout(const Duration(seconds: 4));
+      final headerThreads = _parseThreadsFromHeaders(resp.headers);
+      if (headerThreads != null) {
+        await _applyServerThreads(headerThreads);
+      }
       final len = resp.contentLength > 0 ? resp.contentLength : 0;
       await resp.drain();
       client.close();
@@ -921,6 +1064,7 @@ class DownloadEngine extends ChangeNotifier {
 
   Future<void> _downloadSmartEngine(DownloadItem item) async {
     await _ensureDeviceKeyReady();
+    final int configuredThreads = await _refreshDownloadThreadsFromServer(item.url);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     int totalBytes = item.sizeBytes;
     final bool isApk = item.name.toLowerCase().endsWith('.apk');
@@ -933,6 +1077,10 @@ class DownloadEngine extends ChangeNotifier {
           probeReq.headers.add('X-DP-Device-ID', _activeDeviceId);
         }
         final probeResp = await probeReq.close().timeout(const Duration(seconds: 5));
+        final headerThreads = _parseThreadsFromHeaders(probeResp.headers);
+        if (headerThreads != null) {
+          await _applyServerThreads(headerThreads);
+        }
         if (probeResp.headers.value('accept-ranges') == 'bytes') {
           canMultiThread = !isApk;
         }
@@ -945,21 +1093,26 @@ class DownloadEngine extends ChangeNotifier {
       canMultiThread = true;
     }
 
-    if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || isApk) {
+    final int threadsToUse = _clampThreads(
+      activeDownloadThreads > 0 ? activeDownloadThreads : configuredThreads,
+    );
+
+    if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || isApk || threadsToUse <= 1) {
       await _downloadSingleStream(item, client, totalBytes);
     } else {
-      await _downloadMultiPartFixed8T(item, totalBytes);
+      await _downloadMultiPartDynamic(item, totalBytes, threadsToUse);
     }
     client.close();
   }
 
-  /// Downloads the file straight through using 8 continuous parallel Range streams
-  /// (fixed 8T, no adaptive 4T downscaling, no per-4MB chunk stop/start gaps).
-  Future<void> _downloadMultiPartFixed8T(
+  /// Downloads the file straight through using server-configured parallel Range streams
+  /// (1T-16T dynamic via Admin Panel /api/download_config or X-DP-Download-Threads header).
+  Future<void> _downloadMultiPartDynamic(
     DownloadItem item,
     int totalBytes,
+    int configuredThreads,
   ) async {
-    const int threads = fixedDownloadThreads;
+    final int threads = _clampThreads(configuredThreads);
     const int writeBufLimit = 512 * 1024; // 512KB write buffer for smooth continuous disk writes
     const int maxRetriesPerPart = 3;
 
@@ -1028,6 +1181,11 @@ class DownloadEngine extends ChangeNotifier {
             req.headers.add('X-DP-Device-ID', _activeDeviceId);
           }
           final resp = await req.close().timeout(const Duration(seconds: 10));
+
+          final headerThreads = _parseThreadsFromHeaders(resp.headers);
+          if (headerThreads != null && headerThreads != activeDownloadThreads) {
+            unawaited(_applyServerThreads(headerThreads));
+          }
 
           final bool okStatus = resp.statusCode == HttpStatus.partialContent ||
               (bufStartPos == 0 && resp.statusCode == HttpStatus.ok);
@@ -1158,6 +1316,10 @@ class DownloadEngine extends ChangeNotifier {
       req.headers.add('X-DP-Device-ID', _activeDeviceId);
     }
     final resp = await req.close();
+    final headerThreads = _parseThreadsFromHeaders(resp.headers);
+    if (headerThreads != null && headerThreads != activeDownloadThreads) {
+      unawaited(_applyServerThreads(headerThreads));
+    }
     if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
       throw HttpException('Failed: ${resp.statusCode}');
     }
