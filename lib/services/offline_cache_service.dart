@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show FileImage, PaintingBinding;
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -303,6 +304,31 @@ class OfflineCacheService {
               }
             }
           } catch (_) {}
+        }
+      }
+
+      // Eagerly materialize dedicated Watch-tab banners so "ကြည့်မည်" shows them at 0ms offline
+      if (_postersDir != null) {
+        for (final wp in const ['/static/watch_movies.jpg', '/static/watch_series.jpg']) {
+          final entry = _dpkBinaryIndex[wp];
+          if (entry != null) {
+            final key = _hashKey(wp);
+            final outFile = File('${_postersDir!.path}/$key.bin');
+            bool needExtract = true;
+            if (await outFile.exists()) {
+              try {
+                if (await outFile.length() > 0) needExtract = false;
+              } catch (_) {}
+            }
+            if (needExtract) {
+              try {
+                final b = await _readDpkSlice(entry);
+                if (b != null && b.isNotEmpty) {
+                  await outFile.writeAsBytes(b);
+                }
+              } catch (_) {}
+            }
+          }
         }
       }
 
@@ -627,6 +653,11 @@ class OfflineCacheService {
     final relP = canonNorm.substring(qIdx + 6);
     if (relP.isEmpty) return false;
     return '/'.allMatches(relP).length <= 1;
+  }
+
+  bool _isWatchBannerKey(String canonNorm) {
+    return canonNorm == '/static/watch_movies.jpg' ||
+        canonNorm == '/static/watch_series.jpg';
   }
 
   String _normalizeCanonicalBinaryKey(Uri uri) {
@@ -1701,7 +1732,7 @@ class OfflineCacheService {
       return;
     }
 
-    final bool isCategoryBanner = _isCategoryBannerKey(canonNorm);
+    final bool isCategoryBanner = _isCategoryBannerKey(canonNorm) || _isWatchBannerKey(canonNorm);
     final bool dpkFresh = !isCategoryBanner &&
         dpkEntry != null &&
         (incomingV.isEmpty ||
@@ -1994,6 +2025,14 @@ class OfflineCacheService {
     final defaultMime = assetUri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
 
     final bool exists = await binFile.exists() && await binFile.length() > 0;
+    DateTime? prevMod;
+    int prevLen = 0;
+    if (exists) {
+      try {
+        prevMod = await binFile.lastModified();
+        prevLen = await binFile.length();
+      } catch (_) {}
+    }
     Map<String, String> meta = {'mime': defaultMime, 'v': '', 'last_modified': '', 'etag': ''};
     if (await metaFile.exists()) {
       try {
@@ -2012,6 +2051,19 @@ class OfflineCacheService {
       existingMeta: meta,
       timeoutMs: 4000,
     );
+
+    if (_isWatchBannerKey(_normalizeCanonicalBinaryKey(assetUri)) && await binFile.exists()) {
+      try {
+        final newMod = await binFile.lastModified();
+        final newLen = await binFile.length();
+        if (!exists || newLen != prevLen || (prevMod != null && newMod.isAfter(prevMod))) {
+          try {
+            PaintingBinding.instance.imageCache.evict(FileImage(binFile));
+          } catch (_) {}
+          posterIndexVersion.value = posterIndexVersion.value + 1;
+        }
+      } catch (_) {}
+    }
   }
 
   /// Refreshes cached user copied_movies & history data from the live server
@@ -2402,11 +2454,15 @@ class OfflineCacheService {
         '/static/welcome.jpg',
         '/static/animation/folder.jpg',
         '/static/folder.jpg',
+        '/static/watch_movies.jpg',
+        '/static/watch_series.jpg',
       ];
       for (final staticPath in staticAssets) {
         if (!_isOnline || _syncGeneration != myGen) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
-        if (_dpkBinaryIndex.containsKey(_normalizeCanonicalBinaryKey(sUri))) continue;
+        final cKey = _normalizeCanonicalBinaryKey(sUri);
+        // Always check conditional update (ETag/Last-Modified) for Watch banners so server edits sync automatically
+        if (!_isWatchBannerKey(cKey) && _dpkBinaryIndex.containsKey(cKey)) continue;
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
@@ -2952,7 +3008,7 @@ class OfflineCacheService {
       if (_postersDir != null && await _postersDir!.exists() && _dpkBinaryIndex.isNotEmpty) {
         final Map<String, String> packedHashToCanon = {};
         for (final canonKey in _dpkBinaryIndex.keys) {
-          if (_isCategoryBannerKey(canonKey)) continue;
+          if (_isCategoryBannerKey(canonKey) || _isWatchBannerKey(canonKey)) continue;
           packedHashToCanon[_hashKey(canonKey)] = canonKey;
         }
 
@@ -3584,9 +3640,73 @@ class OfflineCacheService {
     return found;
   }
 
+  File? _getCachedStaticAssetFileSync(String staticPath) {
+    if (_postersDir == null || staticPath.isEmpty) return null;
+    String clean = staticPath.replaceAll('\\', '/').trim();
+    if (!clean.startsWith('/')) {
+      clean = '/$clean';
+    }
+    final canonKey = _normalizeCanonicalBinaryKey(Uri(path: clean));
+    final key = _hashKey(canonKey);
+    final f = File('${_postersDir!.path}/$key.bin');
+    if (f.existsSync()) {
+      try {
+        if (f.lengthSync() > 0) return f;
+      } catch (_) {}
+    }
+    final dpkEntry = _dpkBinaryIndex[canonKey];
+    if (dpkEntry != null && !_dpkExtractingKeys.contains(key)) {
+      _dpkExtractingKeys.add(key);
+      unawaited(() async {
+        try {
+          final bytes = await _readDpkSlice(dpkEntry);
+          if (bytes != null && bytes.isNotEmpty) {
+            await f.writeAsBytes(bytes);
+            _resolvedPosterCache.clear();
+            posterIndexVersion.value = posterIndexVersion.value + 1;
+          }
+        } catch (_) {
+        } finally {
+          _dpkExtractingKeys.remove(key);
+        }
+      }());
+    }
+    return null;
+  }
+
+  /// Dedicated lookup for the Watch ("ကြည့်မည်") tab category banners:
+  /// Uses `/static/watch_movies.jpg` and `/static/watch_series.jpg` so they remain
+  /// visually distinct from the HOME tab's `MOVIES/folder.jpg` and `SERIES/folder.jpg`,
+  /// falling back to `folder.jpg` only if the dedicated watch banner is not cached yet.
+  File? getCachedWatchBannerFileSync(String category) {
+    final upper = category.trim().toUpperCase();
+    final staticPath = upper == 'SERIES'
+        ? '/static/watch_series.jpg'
+        : '/static/watch_movies.jpg';
+    final watchBanner = _getCachedStaticAssetFileSync(staticPath);
+    if (watchBanner != null) return watchBanner;
+    return _getCachedPosterFileByRel(
+      upper == 'SERIES' ? 'SERIES/folder.jpg' : 'MOVIES/folder.jpg',
+    );
+  }
+
   /// Public wrapper to retrieve any cached poster/banner file by relative path
-  /// (e.g. "MOVIES/folder.jpg", "SERIES/folder.jpg", or "MOVIES/Movie/folder.jpg").
+  /// (e.g. "MOVIES/folder.jpg", "SERIES/folder.jpg", "/static/watch_movies.jpg", or "MOVIES/Movie/folder.jpg").
+  /// For top-level Watch-tab category banners ("MOVIES/folder.jpg" / "SERIES/folder.jpg"),
+  /// automatically prefers `/static/watch_movies.jpg` and `/static/watch_series.jpg`.
   File? getCachedPosterFileByRelSync(String posterRel) {
+    final norm = posterRel.replaceAll('\\', '/').trim().toLowerCase();
+    final stripped = norm.startsWith('/') ? norm.substring(1) : norm;
+    if (stripped.startsWith('static/')) {
+      return _getCachedStaticAssetFileSync('/$stripped');
+    }
+    if (stripped == 'movies/folder.jpg') {
+      final watchBanner = _getCachedStaticAssetFileSync('/static/watch_movies.jpg');
+      if (watchBanner != null) return watchBanner;
+    } else if (stripped == 'series/folder.jpg') {
+      final watchBanner = _getCachedStaticAssetFileSync('/static/watch_series.jpg');
+      if (watchBanner != null) return watchBanner;
+    }
     return _getCachedPosterFileByRel(posterRel);
   }
 
