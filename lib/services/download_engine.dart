@@ -1105,15 +1105,34 @@ class DownloadEngine extends ChangeNotifier {
     client.close();
   }
 
+  /// Computes an adaptive per-thread write buffer (1 MB–4 MB, 256 KB steps)
+  /// capped by a ~32 MB filling-buffer RAM budget to cut random disk seeks
+  /// without risking OOM on lower-RAM customer phones.
+  int _computeAdaptiveWriteBuffer(int threads) {
+    const int totalFillBudget = 32 * 1024 * 1024; // 32 MB across active fill buffers
+    const int minPerThread = 1 * 1024 * 1024;     // 1 MB floor
+    const int maxPerThread = 4 * 1024 * 1024;     // 4 MB cap
+    const int alignStep = 256 * 1024;             // 256 KB alignment
+
+    int raw = totalFillBudget ~/ (threads > 0 ? threads : 1);
+    if (raw < minPerThread) raw = minPerThread;
+    if (raw > maxPerThread) raw = maxPerThread;
+    return (raw ~/ alignStep) * alignStep;
+  }
+
   /// Downloads the file straight through using server-configured parallel Range streams
-  /// (1T-16T dynamic via Admin Panel /api/download_config or X-DP-Download-Threads header).
+  /// (1T-16T dynamic via Admin Panel /api/download_config or X-DP-Download-Threads header)
+  /// with adaptive 1–4 MB buffered writes, 64 KB aligned part boundaries, and a
+  /// serialized non-blocking disk write queue capped at 8 MB in-flight.
   Future<void> _downloadMultiPartDynamic(
     DownloadItem item,
     int totalBytes,
     int configuredThreads,
   ) async {
     final int threads = _clampThreads(configuredThreads);
-    const int writeBufLimit = 512 * 1024; // 512KB write buffer for smooth continuous disk writes
+    final int writeBufLimit = _computeAdaptiveWriteBuffer(threads);
+    const int maxPendingFlushBytes = 8 * 1024 * 1024; // 8 MB in-flight IO backpressure cap
+    const int partAlign = 64 * 1024;                  // 64 KB boundary alignment for flash/SD writes
     const int maxRetriesPerPart = 3;
 
     item.sizeBytes = totalBytes;
@@ -1133,7 +1152,10 @@ class DownloadEngine extends ChangeNotifier {
       raf.truncateSync(totalBytes);
     } catch (_) {}
 
-    final int partSize = (totalBytes + threads - 1) ~/ threads;
+    int partSize = (totalBytes + threads - 1) ~/ threads;
+    if (totalBytes >= threads * 1024 * 1024) {
+      partSize = ((partSize + partAlign - 1) ~/ partAlign) * partAlign;
+    }
     final List<Map<String, int>> parts = [];
     for (int i = 0; i < threads; i++) {
       final int start = i * partSize;
@@ -1143,6 +1165,7 @@ class DownloadEngine extends ChangeNotifier {
           : (totalBytes - 1);
       parts.add({'start': start, 'end': end});
     }
+    final int activePartCount = parts.length;
 
     int totalDownloaded = 0;
     int lastDownloaded = 0;
@@ -1152,30 +1175,75 @@ class DownloadEngine extends ChangeNotifier {
     Object? workerError;
     bool aborted = false;
 
+    // Serialized async disk writer so network reads overlap with OS IO without interleaving seeks.
+    Future<void> writeChain = Future<void>.value();
+    final List<Future<void>> activeFlushes = [];
+    int pendingFlushBytes = 0;
+    int lastRafOffset = -1;
+
+    Future<void> enqueueWrite(int offset, Uint8List bytes) {
+      if (bytes.isEmpty || aborted) return Future<void>.value();
+      final int len = bytes.length;
+      final List<int> toWrite = _scrambleChunkIfNeeded(bytes, offset, useScramble);
+      pendingFlushBytes += len;
+      final prev = writeChain;
+      final completer = Completer<void>();
+      writeChain = completer.future;
+      activeFlushes.add(completer.future);
+
+      () async {
+        try {
+          await prev;
+          if (!aborted) {
+            if (lastRafOffset != offset) {
+              await raf.setPosition(offset);
+            }
+            await raf.writeFrom(toWrite);
+            lastRafOffset = offset + len;
+          }
+        } catch (e) {
+          if (!aborted) {
+            workerError ??= e;
+            aborted = true;
+          }
+        } finally {
+          pendingFlushBytes -= len;
+          if (pendingFlushBytes < 0) pendingFlushBytes = 0;
+          activeFlushes.remove(completer.future);
+          if (!completer.isCompleted) {
+            completer.complete();
+          }
+        }
+      }();
+
+      return completer.future;
+    }
+
     final pClient = HttpClient()
-      ..maxConnectionsPerHost = threads + 4
+      ..maxConnectionsPerHost = activePartCount + 4
       ..connectionTimeout = const Duration(seconds: 6)
       ..idleTimeout = const Duration(seconds: 20);
 
     Future<void> runPart(int partStart, int partEnd) async {
       int bufStartPos = partStart;
       int attempt = 0;
+      Future<void>? lastPartFlush;
 
       while (!item.isPaused && !item.isCanceled && !aborted && bufStartPos <= partEnd) {
         final writeBuf = BytesBuilder(copy: false);
-        void flushWriteBuf() {
-          if (writeBuf.isEmpty) return;
-          final bytes = writeBuf.takeBytes();
-          final toWrite = _scrambleChunkIfNeeded(bytes, bufStartPos, useScramble);
-          raf.setPositionSync(bufStartPos);
-          raf.writeFromSync(toWrite);
+        Future<void>? flushWriteBuf() {
+          if (writeBuf.isEmpty) return lastPartFlush;
+          final Uint8List bytes = writeBuf.takeBytes();
+          final int writeOffset = bufStartPos;
           bufStartPos += bytes.length;
+          lastPartFlush = enqueueWrite(writeOffset, bytes);
+          return lastPartFlush;
         }
 
         try {
           final req = await pClient.getUrl(Uri.parse(item.url));
           req.headers.add(HttpHeaders.rangeHeader, 'bytes=$bufStartPos-$partEnd');
-          req.headers.add('X-Threads', '$threads');
+          req.headers.add('X-Threads', '$activePartCount');
           req.headers.add('Connection', 'keep-alive');
           if (_activeDeviceId.isNotEmpty) {
             req.headers.add('X-DP-Device-ID', _activeDeviceId);
@@ -1208,13 +1276,27 @@ class DownloadEngine extends ChangeNotifier {
             writeBuf.add(slice);
             receivedInAttempt += slice.length;
             totalDownloaded += slice.length;
+
             if (writeBuf.length >= writeBufLimit) {
+              // Backpressure: pause reading only when global in-flight writes reach 8 MB.
+              while (!aborted &&
+                  !item.isPaused &&
+                  !item.isCanceled &&
+                  pendingFlushBytes >= maxPendingFlushBytes &&
+                  activeFlushes.isNotEmpty) {
+                await activeFlushes.first;
+              }
+              if (item.isPaused || item.isCanceled || aborted) break;
               flushWriteBuf();
             }
           }
 
-          if (!item.isPaused && !item.isCanceled && !aborted) {
+          if (!item.isPaused && !item.isCanceled && !aborted && writeBuf.isNotEmpty) {
             flushWriteBuf();
+          }
+          final pendingFlush = lastPartFlush;
+          if (pendingFlush != null) {
+            await pendingFlush;
           }
 
           if (bufStartPos > partEnd) {
@@ -1231,9 +1313,13 @@ class DownloadEngine extends ChangeNotifier {
           }
           await Future.delayed(Duration(milliseconds: 250 * attempt));
         } catch (e) {
-          try {
+          if (!item.isPaused && !item.isCanceled && !aborted && writeBuf.isNotEmpty) {
             flushWriteBuf();
-          } catch (_) {}
+          }
+          final pendingFlush = lastPartFlush;
+          if (pendingFlush != null) {
+            await pendingFlush;
+          }
           if (item.isPaused || item.isCanceled || aborted) return;
           attempt++;
           if (attempt > maxRetriesPerPart) {
@@ -1258,7 +1344,7 @@ class DownloadEngine extends ChangeNotifier {
         }
         final speedMb = smoothSpeedBps / (1024 * 1024);
 
-        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${threads}T)";
+        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${activePartCount}T)";
         item.progress = (totalDownloaded / totalBytes).clamp(0.0, 0.99);
 
         if (smoothSpeedBps > 0) {
@@ -1275,13 +1361,17 @@ class DownloadEngine extends ChangeNotifier {
       await Future.wait(
         parts.map((p) => runPart(p['start']!, p['end']!)),
       );
+      await writeChain;
       if (workerError != null && !item.isPaused && !item.isCanceled) {
         throw workerError!;
       }
-      await raf.flush();
+      if (!item.isPaused && !item.isCanceled) {
+        await raf.flush();
+      }
     } finally {
       timer.cancel();
       pClient.close(force: true);
+      await writeChain;
       try {
         raf.closeSync();
       } catch (_) {}
@@ -1305,6 +1395,7 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   Future<void> _downloadSingleStream(DownloadItem item, HttpClient client, int totalBytes) async {
+    const int singleBufLimit = 4 * 1024 * 1024; // 4 MB sequential write buffer for 1T
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
     final finalFile = File('$folder/${item.name}');
@@ -1327,22 +1418,30 @@ class DownloadEngine extends ChangeNotifier {
     final totalLen = (totalBytes > 0) ? totalBytes : (resp.contentLength > 0 ? resp.contentLength : 0);
     item.sizeBytes = totalLen;
 
-    final sink = tempFile.openWrite(mode: FileMode.write);
+    final raf = await tempFile.open(mode: FileMode.write);
+    final writeBuf = BytesBuilder(copy: false);
+    int bufStartOffset = 0;
     int downloaded = 0;
     int lastDownloaded = 0;
+    double smoothSpeedBps = 0.0;
     int lastTime = DateTime.now().millisecondsSinceEpoch;
 
     final timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       final now = DateTime.now().millisecondsSinceEpoch;
       final dt = (now - lastTime) / 1000.0;
       if (dt > 0) {
-        final speedBytes = (downloaded - lastDownloaded) / dt;
-        final speedMb = speedBytes / (1024 * 1024);
+        final instantBps = (downloaded - lastDownloaded) / dt;
+        if (smoothSpeedBps <= 0) {
+          smoothSpeedBps = instantBps;
+        } else {
+          smoothSpeedBps = smoothSpeedBps * 0.45 + instantBps * 0.55;
+        }
+        final speedMb = smoothSpeedBps / (1024 * 1024);
         item.speed = "${speedMb.toStringAsFixed(1)} MB/s (1T)";
         if (totalLen > 0) {
           item.progress = (downloaded / totalLen).clamp(0.0, 0.99);
-          if (speedBytes > 0) {
-            final remSec = ((totalLen - downloaded) / speedBytes).round();
+          if (smoothSpeedBps > 0) {
+            final remSec = ((totalLen - downloaded) / smoothSpeedBps).round();
             item.eta = "${remSec ~/ 60}:${(remSec % 60).toString().padLeft(2, '0')}";
           }
         }
@@ -1355,14 +1454,29 @@ class DownloadEngine extends ChangeNotifier {
     try {
       await for (var chunk in resp) {
         if (item.isPaused || item.isCanceled) break;
-        final toWrite = _scrambleChunkIfNeeded(chunk, downloaded, useScramble);
-        sink.add(toWrite);
+        writeBuf.add(chunk);
         downloaded += chunk.length;
+        if (writeBuf.length >= singleBufLimit) {
+          final bytes = writeBuf.takeBytes();
+          final toWrite = _scrambleChunkIfNeeded(bytes, bufStartOffset, useScramble);
+          await raf.writeFrom(toWrite);
+          bufStartOffset += bytes.length;
+        }
       }
-      await sink.flush();
+      if (!item.isPaused && !item.isCanceled) {
+        if (writeBuf.isNotEmpty) {
+          final bytes = writeBuf.takeBytes();
+          final toWrite = _scrambleChunkIfNeeded(bytes, bufStartOffset, useScramble);
+          await raf.writeFrom(toWrite);
+          bufStartOffset += bytes.length;
+        }
+        await raf.flush();
+      }
     } finally {
       timer.cancel();
-      await sink.close();
+      try {
+        raf.closeSync();
+      } catch (_) {}
     }
 
     if (item.isCanceled || item.isPaused) return;
