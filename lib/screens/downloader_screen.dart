@@ -2387,6 +2387,22 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
       }
     }
 
+    // Auto-clear selected category if all files inside it were deleted
+    String? effectiveWatchCategory = _selectedWatchCategory;
+    if ((effectiveWatchCategory == 'MOVIES' && movieGroups.isEmpty) ||
+        (effectiveWatchCategory == 'SERIES' && seriesGroups.isEmpty)) {
+      effectiveWatchCategory = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _selectedWatchCategory != null) {
+          setState(() {
+            _selectedWatchCategory = null;
+            _isFolderSelectionMode = false;
+            _selectedFolderRels.clear();
+          });
+        }
+      });
+    }
+
     final queryLower = _watchSearchQuery.trim().toLowerCase();
     final bool canPopToRoot =
         !_isWatchSelectionMode &&
@@ -2394,7 +2410,7 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         !_isFolderSelectionMode &&
         !_isWatchSearching &&
         _selectedWatchFolderRel == null &&
-        _selectedWatchCategory == null;
+        effectiveWatchCategory == null;
 
     return PopScope(
       canPop: canPopToRoot,
@@ -2429,11 +2445,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         body: SafeArea(
           child: activeDetailGroup != null
               ? _buildFolderDetailView(context, activeDetailGroup)
-              : (_selectedWatchCategory != null
+              : (effectiveWatchCategory != null
                   ? _buildCategoryGridView(
                       context,
-                      category: _selectedWatchCategory!,
-                      groups: _selectedWatchCategory == 'SERIES' ? seriesGroups : movieGroups,
+                      category: effectiveWatchCategory,
+                      groups: effectiveWatchCategory == 'SERIES' ? seriesGroups : movieGroups,
                       queryLower: queryLower,
                     )
                   : _buildWatchRootView(
@@ -2513,6 +2529,9 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     required String queryLower,
   }) {
     final int totalSeriesEpisodes = seriesGroups.fold<int>(0, (s, g) => s + g.files.length);
+    final bool hasMovies = movieGroups.isNotEmpty;
+    final bool hasSeries = seriesGroups.isNotEmpty && totalSeriesEpisodes > 0;
+    final bool hasAnyVideoCategory = hasMovies || hasSeries;
     final bool showContinueCard =
         queryLower.isEmpty && continueItem != null && continueProgress != null;
     final bool showApkSelectionBar = _isApkSelectionMode && apkItems.isNotEmpty;
@@ -2693,91 +2712,91 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                             continueGroup,
                           ),
 
-                        // 2. Section Header
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(2, 0, 2, 7),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 3,
-                                height: 14,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFFF59E0B),
-                                  borderRadius: BorderRadius.circular(1),
-                                ),
-                              ),
-                              const SizedBox(width: 7),
-                              const Text(
-                                "ဇာတ်ကားအမျိုးအစား ရွေးချယ်ပါ",
-                                style: TextStyle(
-                                  color: Color(0xFFC9D1D9),
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-
-                        // 3. Stacked Vertical (Top / Bottom) MOVIES & SERIES Banner Cards
-                        Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 520),
-                            child: Column(
+                        // 2 & 3. Only show MOVIES / SERIES cards that actually have downloaded videos
+                        if (hasAnyVideoCategory) ...[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(2, 0, 2, 7),
+                            child: Row(
                               children: [
-                                _buildCategoryHeroCard(
-                                  title: "MOVIES",
-                                  subtitle: "${movieGroups.length} ကား",
-                                  posterRel: "MOVIES/folder.jpg",
-                                  hasFiles: movieGroups.isNotEmpty,
-                                  fallbackIcon: Icons.movie_creation_rounded,
-                                  accentColor: const Color(0xFFF59E0B),
-                                  onTap: () {
-                                    if (_isApkSelectionMode) {
-                                      _exitApkSelectionMode();
-                                      return;
-                                    }
-                                    setState(() {
-                                      _selectedWatchCategory = 'MOVIES';
-                                      _selectedWatchFolderRel = null;
-                                      _isWatchSearching = false;
-                                      _watchSearchQuery = '';
-                                      _watchSearchController.clear();
-                                    });
-                                  },
+                                Container(
+                                  width: 3,
+                                  height: 14,
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFF59E0B),
+                                    borderRadius: BorderRadius.circular(1),
+                                  ),
                                 ),
-                                const SizedBox(height: 10),
-                                _buildCategoryHeroCard(
-                                  title: "SERIES",
-                                  subtitle: totalSeriesEpisodes > 0
-                                      ? "${seriesGroups.length} စီးရီး • $totalSeriesEpisodes ပိုင်း"
-                                      : "0 စီးရီး",
-                                  posterRel: "SERIES/folder.jpg",
-                                  hasFiles: seriesGroups.isNotEmpty && totalSeriesEpisodes > 0,
-                                  fallbackIcon: Icons.live_tv_rounded,
-                                  accentColor: const Color(0xFF10B981),
-                                  onTap: () {
-                                    if (_isApkSelectionMode) {
-                                      _exitApkSelectionMode();
-                                      return;
-                                    }
-                                    setState(() {
-                                      _selectedWatchCategory = 'SERIES';
-                                      _selectedWatchFolderRel = null;
-                                      _isWatchSearching = false;
-                                      _watchSearchQuery = '';
-                                      _watchSearchController.clear();
-                                    });
-                                  },
+                                const SizedBox(width: 7),
+                                const Text(
+                                  "ဇာတ်ကားအမျိုးအစား ရွေးချယ်ပါ",
+                                  style: TextStyle(
+                                    color: Color(0xFFC9D1D9),
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.bold,
+                                  ),
                                 ),
                               ],
                             ),
                           ),
-                        ),
+                          Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 520),
+                              child: Column(
+                                children: [
+                                  if (hasMovies)
+                                    _buildCategoryHeroCard(
+                                      title: "MOVIES",
+                                      subtitle: "${movieGroups.length} ကား",
+                                      posterRel: "/static/watch_movies.jpg",
+                                      hasFiles: true,
+                                      fallbackIcon: Icons.movie_creation_rounded,
+                                      accentColor: const Color(0xFFF59E0B),
+                                      onTap: () {
+                                        if (_isApkSelectionMode) {
+                                          _exitApkSelectionMode();
+                                          return;
+                                        }
+                                        setState(() {
+                                          _selectedWatchCategory = 'MOVIES';
+                                          _selectedWatchFolderRel = null;
+                                          _isWatchSearching = false;
+                                          _watchSearchQuery = '';
+                                          _watchSearchController.clear();
+                                        });
+                                      },
+                                    ),
+                                  if (hasMovies && hasSeries) const SizedBox(height: 10),
+                                  if (hasSeries)
+                                    _buildCategoryHeroCard(
+                                      title: "SERIES",
+                                      subtitle: "${seriesGroups.length} စီးရီး • $totalSeriesEpisodes ပိုင်း",
+                                      posterRel: "/static/watch_series.jpg",
+                                      hasFiles: true,
+                                      fallbackIcon: Icons.live_tv_rounded,
+                                      accentColor: const Color(0xFF10B981),
+                                      onTap: () {
+                                        if (_isApkSelectionMode) {
+                                          _exitApkSelectionMode();
+                                          return;
+                                        }
+                                        setState(() {
+                                          _selectedWatchCategory = 'SERIES';
+                                          _selectedWatchFolderRel = null;
+                                          _isWatchSearching = false;
+                                          _watchSearchQuery = '';
+                                          _watchSearchController.clear();
+                                        });
+                                      },
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
 
                         // 4. Optional APK Installers section if any .apk files exist
                         if (apkItems.isNotEmpty) ...[
-                          const SizedBox(height: 18),
+                          SizedBox(height: hasAnyVideoCategory ? 18 : 6),
                           Padding(
                             padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
                             child: Row(
@@ -3003,8 +3022,10 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
     required VoidCallback onTap,
   }) {
     final File? bannerFile = hasFiles
-        ? OfflineCacheService.instance.getCachedPosterFileByRelSync(posterRel)
+        ? OfflineCacheService.instance.getCachedWatchBannerFileSync(title)
         : null;
+    final String watchStaticPath =
+        title.toUpperCase() == 'SERIES' ? '/static/watch_series.jpg' : '/static/watch_movies.jpg';
 
     return Container(
       width: double.infinity,
@@ -3043,11 +3064,23 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                           child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
                         ),
                       )
-                    : SizedBox(
-                        height: 140,
-                        width: double.infinity,
-                        child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
-                      ),
+                    : (OfflineCacheService.instance.isOnline
+                        ? Image.network(
+                            '${OfflineCacheService.instance.localBaseUrl}$watchStaticPath',
+                            width: double.infinity,
+                            fit: BoxFit.fitWidth,
+                            gaplessPlayback: true,
+                            errorBuilder: (_, __, ___) => SizedBox(
+                              height: 140,
+                              width: double.infinity,
+                              child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                            ),
+                          )
+                        : SizedBox(
+                            height: 140,
+                            width: double.infinity,
+                            child: _buildCategoryBannerFallback(fallbackIcon, accentColor),
+                          )),
               Container(
                 padding: EdgeInsets.symmetric(horizontal: 12, vertical: hasFiles ? 7 : 10),
                 decoration: const BoxDecoration(
