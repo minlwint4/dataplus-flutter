@@ -1469,6 +1469,11 @@ class OfflineCacheService {
       }
 
       final upResp = await upReq.close();
+      if (request.method == 'GET' &&
+          upResp.statusCode == 200 &&
+          upResp.headers.value('x-dp-cart-cleared') == '1') {
+        await _writeOfflineCart(List<String>.empty());
+      }
       request.response.statusCode = upResp.statusCode;
 
       upResp.headers.forEach((name, values) {
@@ -1549,7 +1554,17 @@ class OfflineCacheService {
           } catch (_) {}
         }
 
-        if (path == '/api/cart/clear') {
+        bool shouldClearOfflineCart =
+            path == '/api/cart/clear' || upResp.headers.value('x-dp-cart-cleared') == '1';
+        if (!shouldClearOfflineCart && path == '/api/download/verify' && upResp.statusCode == 200) {
+          try {
+            final d = jsonDecode(respText);
+            if (d is Map && d['valid'] == true) {
+              shouldClearOfflineCart = true;
+            }
+          } catch (_) {}
+        }
+        if (shouldClearOfflineCart) {
           await _writeOfflineCart(List<String>.empty());
         }
 
