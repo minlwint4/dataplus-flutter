@@ -2422,17 +2422,17 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
           _exitApkSelectionMode();
         } else if (_isFolderSelectionMode) {
           _exitFolderSelectionMode();
-        } else if (_isWatchSearching) {
-          setState(() {
-            _isWatchSearching = false;
-            _watchSearchQuery = '';
-            _watchSearchController.clear();
-          });
         } else if (_selectedWatchFolderRel != null) {
           setState(() {
             _selectedWatchFolderRel = null;
             _detailTabIndex = 0;
             _isLoadingDetailReview = false;
+          });
+        } else if (_isWatchSearching) {
+          setState(() {
+            _isWatchSearching = false;
+            _watchSearchQuery = '';
+            _watchSearchController.clear();
           });
         } else if (_selectedWatchCategory != null) {
           setState(() {
