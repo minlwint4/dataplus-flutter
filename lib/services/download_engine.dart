@@ -22,6 +22,8 @@ class DownloadItem {
   bool isPaused = false;
   bool isCanceled = false;
   bool isSelected = false;
+  int _runGen = 0;
+  VoidCallback? _abortActiveHttp;
 
   DownloadItem({
     required this.url,
@@ -238,6 +240,7 @@ class DownloadEngine extends ChangeNotifier {
 
   final List<DownloadItem> downloads = [];
   final List<DuplicateItem> duplicateQueue = [];
+  final Map<DownloadItem, Future<bool>> _activeItemRuns = {};
   bool isDownloading = false;
 
   bool get hasDuplicates => duplicateQueue.isNotEmpty;
@@ -455,7 +458,9 @@ class DownloadEngine extends ChangeNotifier {
 
     for (var item in downloads) {
       if (item.status == 'queued' || item.status == 'paused') {
-        item.savePath = currentActivePath;
+        if (item.savePath.isEmpty || (isAutoSwitch || !_hasPartialDownloadOnDisk(item))) {
+          item.savePath = currentActivePath;
+        }
       }
     }
     notifyListeners();
@@ -675,7 +680,7 @@ class DownloadEngine extends ChangeNotifier {
       } else {
         if (item.status == 'queued' || item.status == 'downloading') {
           item.status = 'paused';
-          item.isPaused = true;
+          _signalItemStop(item, cancel: false);
           item.speed = 'Paused';
         }
       }
@@ -691,7 +696,7 @@ class DownloadEngine extends ChangeNotifier {
     for (var item in downloads) {
       if (item.status == 'downloading' || item.status == 'queued') {
         item.status = 'paused';
-        item.isPaused = true;
+        _signalItemStop(item, cancel: false);
         item.speed = 'Paused';
       }
     }
@@ -715,10 +720,169 @@ class DownloadEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _signalItemStop(DownloadItem item, {required bool cancel}) {
+    item._runGen++;
+    if (cancel) {
+      item.isCanceled = true;
+      item.isPaused = true;
+    } else {
+      item.isPaused = true;
+    }
+    final abort = item._abortActiveHttp;
+    item._abortActiveHttp = null;
+    if (abort != null) {
+      try {
+        abort();
+      } catch (_) {}
+    }
+  }
+
+  File _resumeMetaFile(String folder, String name) => File('$folder/$name.resume.json');
+
+  bool _hasPartialDownloadOnDisk(DownloadItem item) {
+    final folder = item.savePath.trim();
+    if (folder.isEmpty) return false;
+    try {
+      final tmp = File('$folder/${item.name}.tmp');
+      final cp = _resumeMetaFile(folder, item.name);
+      return tmp.existsSync() && cp.existsSync();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _deleteResumeMeta(String folder, String name) {
+    try {
+      final cp = _resumeMetaFile(folder, name);
+      if (cp.existsSync()) cp.deleteSync();
+      final cpTmp = File('${cp.path}.tmp');
+      if (cpTmp.existsSync()) cpTmp.deleteSync();
+    } catch (_) {}
+  }
+
+  void _saveResumeCheckpoint(String folder, String name, Map<String, dynamic> data) {
+    try {
+      final cp = _resumeMetaFile(folder, name);
+      final cpTmp = File('${cp.path}.tmp');
+      cpTmp.writeAsStringSync(jsonEncode(data), flush: true);
+      if (cp.existsSync()) {
+        try {
+          cp.deleteSync();
+        } catch (_) {}
+      }
+      cpTmp.renameSync(cp.path);
+    } catch (_) {}
+  }
+
+  Map<String, dynamic>? _loadResumeCheckpoint(
+    String folder,
+    String name,
+    int totalBytes,
+    bool useScramble,
+  ) {
+    final cpFile = _resumeMetaFile(folder, name);
+    final tmpFile = File('$folder/$name.tmp');
+    if (!cpFile.existsSync() || !tmpFile.existsSync()) return null;
+
+    try {
+      final decoded = jsonDecode(cpFile.readAsStringSync());
+      if (decoded is! Map) return null;
+      if (decoded['version'] != 1) return null;
+      if (decoded['scramble'] != useScramble) return null;
+
+      final String mode = (decoded['mode'] ?? '').toString();
+      final int savedTotal = (decoded['totalBytes'] is num)
+          ? (decoded['totalBytes'] as num).toInt()
+          : -1;
+      final int tmpLen = tmpFile.lengthSync();
+
+      if (mode == 'multipart') {
+        if (totalBytes <= 0 || savedTotal != totalBytes || tmpLen != totalBytes) {
+          _deleteResumeMeta(folder, name);
+          return null;
+        }
+        final rawParts = decoded['parts'];
+        if (rawParts is! List || rawParts.isEmpty) {
+          _deleteResumeMeta(folder, name);
+          return null;
+        }
+        final List<Map<String, int>> validParts = [];
+        int expectedStart = 0;
+        for (final rp in rawParts) {
+          if (rp is! Map) {
+            _deleteResumeMeta(folder, name);
+            return null;
+          }
+          final int? pStart = (rp['start'] is num) ? (rp['start'] as num).toInt() : null;
+          final int? pEnd = (rp['end'] is num) ? (rp['end'] as num).toInt() : null;
+          final int? pNext = (rp['next'] is num) ? (rp['next'] as num).toInt() : null;
+          if (pStart == null ||
+              pEnd == null ||
+              pNext == null ||
+              pStart != expectedStart ||
+              pEnd < pStart ||
+              pEnd >= totalBytes ||
+              pNext < pStart ||
+              pNext > pEnd + 1) {
+            _deleteResumeMeta(folder, name);
+            return null;
+          }
+          validParts.add({'start': pStart, 'end': pEnd, 'next': pNext});
+          expectedStart = pEnd + 1;
+        }
+        if (expectedStart != totalBytes) {
+          _deleteResumeMeta(folder, name);
+          return null;
+        }
+        return {
+          'mode': 'multipart',
+          'totalBytes': savedTotal,
+          'parts': validParts,
+        };
+      }
+
+      if (mode == 'single') {
+        if (totalBytes > 0 && savedTotal > 0 && savedTotal != totalBytes) {
+          _deleteResumeMeta(folder, name);
+          return null;
+        }
+        final int savedNext = (decoded['next'] is num) ? (decoded['next'] as num).toInt() : -1;
+        if (savedNext < 0 || savedNext > tmpLen) {
+          _deleteResumeMeta(folder, name);
+          return null;
+        }
+        if (totalBytes > 0 && savedNext > totalBytes) {
+          _deleteResumeMeta(folder, name);
+          return null;
+        }
+        return {
+          'mode': 'single',
+          'totalBytes': totalBytes > 0 ? totalBytes : savedTotal,
+          'next': savedNext,
+        };
+      }
+
+      _deleteResumeMeta(folder, name);
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  int? _parseContentRangeStart(String? headerVal) {
+    if (headerVal == null) return null;
+    final s = headerVal.trim();
+    if (!s.toLowerCase().startsWith('bytes ')) return null;
+    final rest = s.substring(6).trim();
+    final dash = rest.indexOf('-');
+    if (dash <= 0) return null;
+    return int.tryParse(rest.substring(0, dash).trim());
+  }
+
   void togglePauseResume(DownloadItem item) {
     if (item.status == 'downloading') {
-      item.isPaused = true;
       item.status = 'paused';
+      _signalItemStop(item, cancel: false);
       item.speed = 'Paused';
       if (!downloads.any((d) => d.status == 'downloading' || d.status == 'queued')) {
         _setKeepScreenOn(false);
@@ -743,6 +907,7 @@ class DownloadEngine extends ChangeNotifier {
     try {
       final tmp = File('$folder/$name.tmp');
       if (tmp.existsSync()) tmp.deleteSync();
+      _deleteResumeMeta(folder, name);
       final merging = File('$folder/$name.merging');
       if (merging.existsSync()) merging.deleteSync();
       for (int i = 0; i < 16; i++) {
@@ -845,8 +1010,7 @@ class DownloadEngine extends ChangeNotifier {
   }
 
   void deleteItem(DownloadItem item) {
-    item.isCanceled = true;
-    item.isPaused = true;
+    _signalItemStop(item, cancel: true);
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     if (item.status == 'finished' && _isUserApkFile(item.name)) {
       _deleteFinishedFileOnDisk(item);
@@ -869,7 +1033,7 @@ class DownloadEngine extends ChangeNotifier {
 
   void deleteSelected(List<DownloadItem> items) {
     for (var it in items) {
-      it.isCanceled = true;
+      _signalItemStop(it, cancel: true);
       final folder = it.savePath.isNotEmpty ? it.savePath : currentActivePath;
       if (it.status == 'finished' && _isUserApkFile(it.name)) {
         _deleteFinishedFileOnDisk(it);
@@ -898,7 +1062,7 @@ class DownloadEngine extends ChangeNotifier {
             (currentTab == 'Queue' && d.status != 'finished'))
         .toList();
     for (var it in toRemove) {
-      it.isCanceled = true;
+      _signalItemStop(it, cancel: true);
       final folder = it.savePath.isNotEmpty ? it.savePath : currentActivePath;
       _cleanupTempFiles(folder, it.name);
       downloads.remove(it);
@@ -959,6 +1123,15 @@ class DownloadEngine extends ChangeNotifier {
         if (queued.isEmpty) break;
 
         final item = queued.first;
+        final prevRun = _activeItemRuns[item];
+        if (prevRun != null) {
+          await prevRun;
+        }
+        if (item.status != 'queued' || item.isCanceled || item.isPaused) {
+          continue;
+        }
+
+        final int myRunGen = ++item._runGen;
         item.status = 'downloading';
         item.isPaused = false;
         item.isCanceled = false;
@@ -967,17 +1140,38 @@ class DownloadEngine extends ChangeNotifier {
         await updateStorageInfo();
         final int neededBytes = await _probeItemContentLength(item);
 
-        if (isSdAvailable && neededBytes > 0) {
+        if (item.savePath.isEmpty) item.savePath = currentActivePath;
+
+        // Do not trigger false storage auto-switch if this file already has a partial .tmp allocated
+        int extraNeededBytes = neededBytes;
+        if (neededBytes > 0 && item.savePath.isNotEmpty) {
+          final cp = _loadResumeCheckpoint(
+            item.savePath,
+            item.name,
+            neededBytes,
+            _shouldScrambleItem(item),
+          );
+          if (cp != null) {
+            if (cp['mode'] == 'multipart') {
+              extraNeededBytes = 0;
+            } else if (cp['mode'] == 'single') {
+              final int nextOffset = (cp['next'] as int?) ?? 0;
+              extraNeededBytes = (neededBytes - nextOffset).clamp(0, neededBytes);
+            }
+          }
+        }
+
+        if (isSdAvailable && extraNeededBytes > 0) {
           if (storageTarget == 'internal' &&
-              neededBytes > usableInternalFreeBytes &&
-              neededBytes <= usableSdFreeBytes) {
+              extraNeededBytes > usableInternalFreeBytes &&
+              extraNeededBytes <= usableSdFreeBytes) {
             autoSwitchBannerMessage =
                 '🔄 ဖုန်း Storage ပြည့်သွားသဖြင့် SD Card ထဲသို့ အလိုအလျောက် ပြောင်းဒေါင်းနေပါသည်';
             await setStorageTarget('sdcard', isAutoSwitch: true);
             item.savePath = currentActivePath;
           } else if (storageTarget == 'sdcard' &&
-              neededBytes > usableSdFreeBytes &&
-              neededBytes <= usableInternalFreeBytes) {
+              extraNeededBytes > usableSdFreeBytes &&
+              extraNeededBytes <= usableInternalFreeBytes) {
             autoSwitchBannerMessage =
                 '🔄 SD Card ပြည့်သွားသဖြင့် ဖုန်း Storage ထဲသို့ အလိုအလျောက် ပြောင်းဒေါင်းနေပါသည်';
             await setStorageTarget('internal', isAutoSwitch: true);
@@ -985,7 +1179,9 @@ class DownloadEngine extends ChangeNotifier {
           }
         }
 
-        if (item.savePath.isEmpty) item.savePath = currentActivePath;
+        if (item.isPaused || item.isCanceled || item._runGen != myRunGen) {
+          continue;
+        }
 
         _startBackgroundService(
           title: item.name,
@@ -998,8 +1194,17 @@ class DownloadEngine extends ChangeNotifier {
         while (true) {
           try {
             await _ensureDownloadDirectory(item.savePath);
-            await _downloadSmartEngine(item);
-            if (!item.isPaused && !item.isCanceled) {
+            final runFuture = _downloadSmartEngine(item, myRunGen);
+            _activeItemRuns[item] = runFuture;
+            final bool completed;
+            try {
+              completed = await runFuture;
+            } finally {
+              if (identical(_activeItemRuns[item], runFuture)) {
+                _activeItemRuns.remove(item);
+              }
+            }
+            if (completed && item._runGen == myRunGen && !item.isPaused && !item.isCanceled) {
               item.status = 'finished';
               item.progress = 1.0;
               item.speed = 'COMPLETE ✅';
@@ -1007,7 +1212,7 @@ class DownloadEngine extends ChangeNotifier {
             }
             break;
           } catch (e) {
-            if (item.isPaused || item.isCanceled) break;
+            if (item.isPaused || item.isCanceled || item._runGen != myRunGen) break;
 
             // If current drive ran out of space mid-download and the other drive has space,
             // clean up partial temp file and automatically continue on the other drive.
@@ -1062,7 +1267,7 @@ class DownloadEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> _downloadSmartEngine(DownloadItem item) async {
+  Future<bool> _downloadSmartEngine(DownloadItem item, int myRunGen) async {
     await _ensureDeviceKeyReady();
     final int configuredThreads = await _refreshDownloadThreadsFromServer(item.url);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
@@ -1089,6 +1294,11 @@ class DownloadEngine extends ChangeNotifier {
       } catch (_) {}
     }
 
+    if (item.isPaused || item.isCanceled || item._runGen != myRunGen) {
+      client.close();
+      return false;
+    }
+
     if (totalBytes >= 5 * 1024 * 1024 && !isApk) {
       canMultiThread = true;
     }
@@ -1097,12 +1307,45 @@ class DownloadEngine extends ChangeNotifier {
       activeDownloadThreads > 0 ? activeDownloadThreads : configuredThreads,
     );
 
-    if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || isApk || threadsToUse <= 1) {
-      await _downloadSingleStream(item, client, totalBytes);
-    } else {
-      await _downloadMultiPartDynamic(item, totalBytes, threadsToUse);
+    final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
+    final bool useScramble = _shouldScrambleItem(item);
+    final Map<String, dynamic>? resumeCheckpoint = _loadResumeCheckpoint(
+      folder,
+      item.name,
+      totalBytes,
+      useScramble,
+    );
+
+    try {
+      if (resumeCheckpoint != null) {
+        if (resumeCheckpoint['mode'] == 'multipart' && !isApk && totalBytes > 0) {
+          return await _downloadMultiPartDynamic(
+            item,
+            totalBytes,
+            threadsToUse,
+            myRunGen,
+            resumeCheckpoint: resumeCheckpoint,
+          );
+        }
+        if (resumeCheckpoint['mode'] == 'single') {
+          return await _downloadSingleStream(
+            item,
+            client,
+            totalBytes,
+            myRunGen,
+            resumeCheckpoint: resumeCheckpoint,
+          );
+        }
+      }
+
+      if (!canMultiThread || totalBytes < 5 * 1024 * 1024 || isApk || threadsToUse <= 1) {
+        return await _downloadSingleStream(item, client, totalBytes, myRunGen);
+      } else {
+        return await _downloadMultiPartDynamic(item, totalBytes, threadsToUse, myRunGen);
+      }
+    } finally {
+      client.close();
     }
-    client.close();
   }
 
   /// Computes an adaptive per-thread write buffer (1 MB–4 MB, 256 KB steps)
@@ -1120,17 +1363,17 @@ class DownloadEngine extends ChangeNotifier {
     return (raw ~/ alignStep) * alignStep;
   }
 
-  /// Downloads the file straight through using server-configured parallel Range streams
-  /// (1T-16T dynamic via Admin Panel /api/download_config or X-DP-Download-Threads header)
-  /// with adaptive 1–4 MB buffered writes, 64 KB aligned part boundaries, and a
-  /// serialized non-blocking disk write queue capped at 8 MB in-flight.
-  Future<void> _downloadMultiPartDynamic(
+  /// Downloads the file using server-configured parallel Range streams (1T–16T)
+  /// with adaptive 1–4 MB buffered writes, 64 KB aligned part boundaries,
+  /// serialized async disk IO, and exact per-part `.resume.json` checkpointing
+  /// so Pause/Resume and Wi-Fi reconnects continue from the exact committed byte.
+  Future<bool> _downloadMultiPartDynamic(
     DownloadItem item,
     int totalBytes,
     int configuredThreads,
-  ) async {
-    final int threads = _clampThreads(configuredThreads);
-    final int writeBufLimit = _computeAdaptiveWriteBuffer(threads);
+    int myRunGen, {
+    Map<String, dynamic>? resumeCheckpoint,
+  }) async {
     const int maxPendingFlushBytes = 8 * 1024 * 1024; // 8 MB in-flight IO backpressure cap
     const int partAlign = 64 * 1024;                  // 64 KB boundary alignment for flash/SD writes
     const int maxRetriesPerPart = 3;
@@ -1141,39 +1384,114 @@ class DownloadEngine extends ChangeNotifier {
     final finalFile = File('$folder/${item.name}');
     final bool useScramble = _shouldScrambleItem(item);
 
-    if (tempFile.existsSync()) {
-      try {
-        tempFile.deleteSync();
-      } catch (_) {}
-    }
+    final bool isResuming = resumeCheckpoint != null &&
+        resumeCheckpoint['mode'] == 'multipart' &&
+        resumeCheckpoint['parts'] is List &&
+        tempFile.existsSync() &&
+        tempFile.lengthSync() == totalBytes;
 
-    final raf = await tempFile.open(mode: FileMode.write);
-    try {
-      raf.truncateSync(totalBytes);
-    } catch (_) {}
-
-    int partSize = (totalBytes + threads - 1) ~/ threads;
-    if (totalBytes >= threads * 1024 * 1024) {
-      partSize = ((partSize + partAlign - 1) ~/ partAlign) * partAlign;
-    }
     final List<Map<String, int>> parts = [];
-    for (int i = 0; i < threads; i++) {
-      final int start = i * partSize;
-      if (start >= totalBytes) break;
-      final int end = ((i + 1) * partSize - 1 < totalBytes)
-          ? ((i + 1) * partSize - 1)
-          : (totalBytes - 1);
-      parts.add({'start': start, 'end': end});
+    if (isResuming) {
+      for (final p in (resumeCheckpoint['parts'] as List)) {
+        final mp = p as Map<String, int>;
+        parts.add({
+          'start': mp['start']!,
+          'end': mp['end']!,
+          'next': mp['next']!,
+        });
+      }
+    } else {
+      final int threads = _clampThreads(configuredThreads);
+      _deleteResumeMeta(folder, item.name);
+      if (tempFile.existsSync()) {
+        try {
+          tempFile.deleteSync();
+        } catch (_) {}
+      }
+      int partSize = (totalBytes + threads - 1) ~/ threads;
+      if (totalBytes >= threads * 1024 * 1024) {
+        partSize = ((partSize + partAlign - 1) ~/ partAlign) * partAlign;
+      }
+      for (int i = 0; i < threads; i++) {
+        final int start = i * partSize;
+        if (start >= totalBytes) break;
+        final int end = ((i + 1) * partSize - 1 < totalBytes)
+            ? ((i + 1) * partSize - 1)
+            : (totalBytes - 1);
+        parts.add({'start': start, 'end': end, 'next': start});
+      }
     }
-    final int activePartCount = parts.length;
 
-    int totalDownloaded = 0;
-    int lastDownloaded = 0;
+    final int activePartCount = parts.length;
+    final int pendingPartCount = parts.where((p) => p['next']! <= p['end']!).length;
+    final int displayThreads = pendingPartCount > 0 ? pendingPartCount : activePartCount;
+    final int writeBufLimit = _computeAdaptiveWriteBuffer(displayThreads);
+
+    // Open without truncating on resume (in dart:io, FileMode.append uses O_RDWR|O_CREAT
+    // without O_APPEND so setPosition writes strictly at the requested byte offset).
+    final raf = await tempFile.open(mode: isResuming ? FileMode.append : FileMode.write);
+    if (!isResuming) {
+      try {
+        raf.truncateSync(totalBytes);
+      } catch (_) {}
+    } else if (raf.lengthSync() != totalBytes) {
+      try {
+        raf.closeSync();
+      } catch (_) {}
+      _deleteResumeMeta(folder, item.name);
+      throw HttpException('Temp file size mismatch during resume');
+    }
+
+    // Track ONLY offsets durably written to raf so checkpoints never skip unwritten bytes.
+    final List<int> committedNext = parts.map((p) => p['next']!).toList();
+
+    int computeCommittedTotal() {
+      int sum = 0;
+      for (int i = 0; i < parts.length; i++) {
+        final int st = parts[i]['start']!;
+        final int en = parts[i]['end']!;
+        final int done = (committedNext[i] - st).clamp(0, en - st + 1);
+        sum += done;
+      }
+      return sum;
+    }
+
+    void persistCheckpointNow() {
+      if (item.isCanceled) return;
+      final savedParts = <Map<String, int>>[];
+      for (int i = 0; i < parts.length; i++) {
+        savedParts.add({
+          'start': parts[i]['start']!,
+          'end': parts[i]['end']!,
+          'next': committedNext[i],
+        });
+      }
+      _saveResumeCheckpoint(folder, item.name, {
+        'version': 1,
+        'mode': 'multipart',
+        'totalBytes': totalBytes,
+        'scramble': useScramble,
+        'parts': savedParts,
+      });
+    }
+
+    // Persist initial / verified checkpoint immediately so even an instant pause is resumable.
+    persistCheckpointNow();
+
+    int totalDownloaded = computeCommittedTotal();
+    int lastDownloaded = totalDownloaded;
     double smoothSpeedBps = 0.0;
     int lastTime = DateTime.now().millisecondsSinceEpoch;
+    int lastCheckpointMs = lastTime;
+
+    item.progress = (totalDownloaded / totalBytes).clamp(0.0, 0.99);
+    notifyListeners();
 
     Object? workerError;
     bool aborted = false;
+
+    bool isStopRequested() =>
+        item.isPaused || item.isCanceled || item._runGen != myRunGen || aborted;
 
     // Serialized async disk writer so network reads overlap with OS IO without interleaving seeks.
     Future<void> writeChain = Future<void>.value();
@@ -1181,8 +1499,8 @@ class DownloadEngine extends ChangeNotifier {
     int pendingFlushBytes = 0;
     int lastRafOffset = -1;
 
-    Future<void> enqueueWrite(int offset, Uint8List bytes) {
-      if (bytes.isEmpty || aborted) return Future<void>.value();
+    Future<void> enqueueWrite(int partIdx, int offset, Uint8List bytes) {
+      if (bytes.isEmpty || aborted || item.isCanceled) return Future<void>.value();
       final int len = bytes.length;
       final List<int> toWrite = _scrambleChunkIfNeeded(bytes, offset, useScramble);
       pendingFlushBytes += len;
@@ -1194,12 +1512,15 @@ class DownloadEngine extends ChangeNotifier {
       () async {
         try {
           await prev;
-          if (!aborted) {
+          if (!aborted && !item.isCanceled) {
             if (lastRafOffset != offset) {
               await raf.setPosition(offset);
             }
             await raf.writeFrom(toWrite);
             lastRafOffset = offset + len;
+            if (offset + len > committedNext[partIdx]) {
+              committedNext[partIdx] = offset + len;
+            }
           }
         } catch (e) {
           if (!aborted) {
@@ -1220,30 +1541,39 @@ class DownloadEngine extends ChangeNotifier {
     }
 
     final pClient = HttpClient()
-      ..maxConnectionsPerHost = activePartCount + 4
+      ..maxConnectionsPerHost = displayThreads + 4
       ..connectionTimeout = const Duration(seconds: 6)
       ..idleTimeout = const Duration(seconds: 20);
 
-    Future<void> runPart(int partStart, int partEnd) async {
-      int bufStartPos = partStart;
+    void abortHttp() {
+      try {
+        pClient.close(force: true);
+      } catch (_) {}
+    }
+    item._abortActiveHttp = abortHttp;
+
+    Future<void> runPart(int partIdx) async {
+      final int partStart = parts[partIdx]['start']!;
+      final int partEnd = parts[partIdx]['end']!;
+      int bufStartPos = parts[partIdx]['next']!;
       int attempt = 0;
       Future<void>? lastPartFlush;
 
-      while (!item.isPaused && !item.isCanceled && !aborted && bufStartPos <= partEnd) {
+      while (!isStopRequested() && bufStartPos <= partEnd) {
         final writeBuf = BytesBuilder(copy: false);
         Future<void>? flushWriteBuf() {
-          if (writeBuf.isEmpty) return lastPartFlush;
+          if (writeBuf.isEmpty || aborted || item.isCanceled) return lastPartFlush;
           final Uint8List bytes = writeBuf.takeBytes();
           final int writeOffset = bufStartPos;
           bufStartPos += bytes.length;
-          lastPartFlush = enqueueWrite(writeOffset, bytes);
+          lastPartFlush = enqueueWrite(partIdx, writeOffset, bytes);
           return lastPartFlush;
         }
 
         try {
           final req = await pClient.getUrl(Uri.parse(item.url));
           req.headers.add(HttpHeaders.rangeHeader, 'bytes=$bufStartPos-$partEnd');
-          req.headers.add('X-Threads', '$activePartCount');
+          req.headers.add('X-Threads', '$displayThreads');
           req.headers.add('Connection', 'keep-alive');
           if (_activeDeviceId.isNotEmpty) {
             req.headers.add('X-DP-Device-ID', _activeDeviceId);
@@ -1261,12 +1591,19 @@ class DownloadEngine extends ChangeNotifier {
             await resp.drain();
             throw HttpException('Part $bufStartPos-$partEnd failed: ${resp.statusCode}');
           }
+          if (resp.statusCode == HttpStatus.partialContent) {
+            final crStart = _parseContentRangeStart(resp.headers.value('content-range'));
+            if (crStart != null && crStart != bufStartPos) {
+              await resp.drain();
+              throw HttpException('Part range mismatch: expected $bufStartPos got $crStart');
+            }
+          }
 
           final int expectedRemaining = partEnd - bufStartPos + 1;
           int receivedInAttempt = 0;
 
           await for (var data in resp) {
-            if (item.isPaused || item.isCanceled || aborted) break;
+            if (isStopRequested()) break;
             List<int> slice = data;
             final int left = expectedRemaining - receivedInAttempt;
             if (left <= 0) break;
@@ -1278,20 +1615,18 @@ class DownloadEngine extends ChangeNotifier {
             totalDownloaded += slice.length;
 
             if (writeBuf.length >= writeBufLimit) {
-              // Backpressure: pause reading only when global in-flight writes reach 8 MB.
-              while (!aborted &&
-                  !item.isPaused &&
-                  !item.isCanceled &&
+              while (!isStopRequested() &&
                   pendingFlushBytes >= maxPendingFlushBytes &&
                   activeFlushes.isNotEmpty) {
                 await activeFlushes.first;
               }
-              if (item.isPaused || item.isCanceled || aborted) break;
+              if (isStopRequested()) break;
               flushWriteBuf();
             }
           }
 
-          if (!item.isPaused && !item.isCanceled && !aborted && writeBuf.isNotEmpty) {
+          // On Pause (not Cancel / disk error), flush already-downloaded buffer so zero MB is lost!
+          if (!item.isCanceled && !aborted && writeBuf.isNotEmpty) {
             flushWriteBuf();
           }
           final pendingFlush = lastPartFlush;
@@ -1302,7 +1637,7 @@ class DownloadEngine extends ChangeNotifier {
           if (bufStartPos > partEnd) {
             return;
           }
-          if (item.isPaused || item.isCanceled || aborted) {
+          if (isStopRequested()) {
             return;
           }
 
@@ -1313,14 +1648,14 @@ class DownloadEngine extends ChangeNotifier {
           }
           await Future.delayed(Duration(milliseconds: 250 * attempt));
         } catch (e) {
-          if (!item.isPaused && !item.isCanceled && !aborted && writeBuf.isNotEmpty) {
+          if (!item.isCanceled && !aborted && writeBuf.isNotEmpty) {
             flushWriteBuf();
           }
           final pendingFlush = lastPartFlush;
           if (pendingFlush != null) {
             await pendingFlush;
           }
-          if (item.isPaused || item.isCanceled || aborted) return;
+          if (isStopRequested()) return;
           attempt++;
           if (attempt > maxRetriesPerPart) {
             workerError ??= e;
@@ -1333,6 +1668,7 @@ class DownloadEngine extends ChangeNotifier {
     }
 
     final timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (isStopRequested()) return;
       final now = DateTime.now().millisecondsSinceEpoch;
       final dt = (now - lastTime) / 1000.0;
       if (dt > 0) {
@@ -1344,7 +1680,7 @@ class DownloadEngine extends ChangeNotifier {
         }
         final speedMb = smoothSpeedBps / (1024 * 1024);
 
-        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${activePartCount}T)";
+        item.speed = "${speedMb.toStringAsFixed(1)} MB/s (${displayThreads}T)";
         item.progress = (totalDownloaded / totalBytes).clamp(0.0, 0.99);
 
         if (smoothSpeedBps > 0) {
@@ -1353,37 +1689,64 @@ class DownloadEngine extends ChangeNotifier {
         }
         lastDownloaded = totalDownloaded;
         lastTime = now;
+
+        if (now - lastCheckpointMs >= 2000) {
+          lastCheckpointMs = now;
+          persistCheckpointNow();
+        }
         notifyListeners();
       }
     });
 
     try {
       await Future.wait(
-        parts.map((p) => runPart(p['start']!, p['end']!)),
+        List.generate(parts.length, (i) => runPart(i)),
       );
-      await writeChain;
-      if (workerError != null && !item.isPaused && !item.isCanceled) {
-        throw workerError!;
-      }
-      if (!item.isPaused && !item.isCanceled) {
-        await raf.flush();
-      }
     } finally {
       timer.cancel();
-      pClient.close(force: true);
+      if (item._abortActiveHttp == abortHttp) {
+        item._abortActiveHttp = null;
+      }
+      try {
+        pClient.close(force: true);
+      } catch (_) {}
       await writeChain;
+      if (!item.isCanceled) {
+        try {
+          await raf.flush();
+        } catch (_) {}
+      }
       try {
         raf.closeSync();
       } catch (_) {}
     }
 
-    if (item.isCanceled || item.isPaused) {
-      if (item.isCanceled && tempFile.existsSync()) {
-        try {
-          tempFile.deleteSync();
-        } catch (_) {}
-      }
-      return;
+    if (item.isCanceled) {
+      _cleanupTempFiles(folder, item.name);
+      return false;
+    }
+
+    final int finalCommittedBytes = computeCommittedTotal();
+    final bool allPartsDone = List.generate(
+      parts.length,
+      (i) => committedNext[i] > parts[i]['end']!,
+    ).every((done) => done);
+
+    if (item.isPaused || item._runGen != myRunGen) {
+      item.progress = (finalCommittedBytes / totalBytes).clamp(0.0, 0.99);
+      persistCheckpointNow();
+      return false;
+    }
+
+    if (workerError != null || !allPartsDone) {
+      item.progress = (finalCommittedBytes / totalBytes).clamp(0.0, 0.99);
+      persistCheckpointNow();
+      throw workerError ?? HttpException('Download incomplete at $finalCommittedBytes / $totalBytes');
+    }
+
+    if (!tempFile.existsSync() || tempFile.lengthSync() != totalBytes) {
+      _cleanupTempFiles(folder, item.name);
+      throw HttpException('Downloaded file size verification failed');
     }
 
     if (finalFile.existsSync()) {
@@ -1392,41 +1755,160 @@ class DownloadEngine extends ChangeNotifier {
       } catch (_) {}
     }
     await tempFile.rename(finalFile.path);
+    _deleteResumeMeta(folder, item.name);
+    return true;
   }
 
-  Future<void> _downloadSingleStream(DownloadItem item, HttpClient client, int totalBytes) async {
+  Future<bool> _downloadSingleStream(
+    DownloadItem item,
+    HttpClient client,
+    int totalBytes,
+    int myRunGen, {
+    Map<String, dynamic>? resumeCheckpoint,
+  }) async {
     const int singleBufLimit = 4 * 1024 * 1024; // 4 MB sequential write buffer for 1T
     final folder = item.savePath.isNotEmpty ? item.savePath : currentActivePath;
     final tempFile = File('$folder/${item.name}.tmp');
     final finalFile = File('$folder/${item.name}');
     final bool useScramble = _shouldScrambleItem(item);
 
-    final req = await client.getUrl(Uri.parse(item.url));
-    req.headers.add('X-Threads', '1');
-    if (_activeDeviceId.isNotEmpty) {
-      req.headers.add('X-DP-Device-ID', _activeDeviceId);
+    int resumeFrom = 0;
+    bool isResuming = false;
+    if (resumeCheckpoint != null &&
+        resumeCheckpoint['mode'] == 'single' &&
+        tempFile.existsSync()) {
+      final int savedNext = (resumeCheckpoint['next'] as int?) ?? 0;
+      if (savedNext > 0 && savedNext <= tempFile.lengthSync()) {
+        resumeFrom = savedNext;
+        isResuming = true;
+      }
     }
-    final resp = await req.close();
+
+    if (totalBytes > 0 && isResuming && resumeFrom >= totalBytes) {
+      if (finalFile.existsSync()) finalFile.deleteSync();
+      await tempFile.rename(finalFile.path);
+      _deleteResumeMeta(folder, item.name);
+      return true;
+    }
+
+    void abortHttp() {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+    item._abortActiveHttp = abortHttp;
+
+    bool stopped() => item.isPaused || item.isCanceled || item._runGen != myRunGen;
+
+    HttpClientResponse resp;
+    try {
+      final req = await client.getUrl(Uri.parse(item.url));
+      if (resumeFrom > 0) {
+        req.headers.add(HttpHeaders.rangeHeader, 'bytes=$resumeFrom-');
+      }
+      req.headers.add('X-Threads', '1');
+      if (_activeDeviceId.isNotEmpty) {
+        req.headers.add('X-DP-Device-ID', _activeDeviceId);
+      }
+      resp = await req.close().timeout(const Duration(seconds: 10));
+    } catch (e) {
+      if (item._abortActiveHttp == abortHttp) {
+        item._abortActiveHttp = null;
+      }
+      if (stopped()) return false;
+      rethrow;
+    }
+
     final headerThreads = _parseThreadsFromHeaders(resp.headers);
     if (headerThreads != null && headerThreads != activeDownloadThreads) {
       unawaited(_applyServerThreads(headerThreads));
     }
+
+    if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable &&
+        totalBytes > 0 &&
+        resumeFrom >= totalBytes) {
+      await resp.drain();
+      if (item._abortActiveHttp == abortHttp) item._abortActiveHttp = null;
+      if (finalFile.existsSync()) finalFile.deleteSync();
+      await tempFile.rename(finalFile.path);
+      _deleteResumeMeta(folder, item.name);
+      return true;
+    }
+
     if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
+      if (item._abortActiveHttp == abortHttp) item._abortActiveHttp = null;
       throw HttpException('Failed: ${resp.statusCode}');
     }
 
-    final totalLen = (totalBytes > 0) ? totalBytes : (resp.contentLength > 0 ? resp.contentLength : 0);
+    // If server ignored Range and responded 200 OK, safely restart from byte 0 instead of appending.
+    bool truncateToZero = false;
+    if (resumeFrom > 0) {
+      if (resp.statusCode == HttpStatus.ok) {
+        resumeFrom = 0;
+        isResuming = false;
+        truncateToZero = true;
+      } else {
+        final crStart = _parseContentRangeStart(resp.headers.value('content-range'));
+        if (crStart != null && crStart != resumeFrom) {
+          _deleteResumeMeta(folder, item.name);
+          await resp.drain();
+          if (item._abortActiveHttp == abortHttp) item._abortActiveHttp = null;
+          throw HttpException('Single-stream Content-Range mismatch: expected $resumeFrom got $crStart');
+        }
+      }
+    }
+
+    final int contentLenFromResp = resp.contentLength > 0 ? resp.contentLength : 0;
+    final int totalLen = (totalBytes > 0)
+        ? totalBytes
+        : (resp.statusCode == HttpStatus.partialContent && contentLenFromResp > 0
+            ? (resumeFrom + contentLenFromResp)
+            : contentLenFromResp);
     item.sizeBytes = totalLen;
 
-    final raf = await tempFile.open(mode: FileMode.write);
+    if (!isResuming) {
+      _deleteResumeMeta(folder, item.name);
+    }
+
+    final raf = await tempFile.open(mode: isResuming ? FileMode.append : FileMode.write);
+    if (truncateToZero) {
+      await raf.truncate(0);
+      await raf.setPosition(0);
+    } else if (isResuming) {
+      if (raf.lengthSync() != resumeFrom) {
+        await raf.truncate(resumeFrom);
+      }
+      await raf.setPosition(resumeFrom);
+    }
+
     final writeBuf = BytesBuilder(copy: false);
-    int bufStartOffset = 0;
-    int downloaded = 0;
-    int lastDownloaded = 0;
+    int bufStartOffset = resumeFrom;
+    int committedOffset = resumeFrom;
+    int downloaded = resumeFrom;
+    int lastDownloaded = resumeFrom;
     double smoothSpeedBps = 0.0;
     int lastTime = DateTime.now().millisecondsSinceEpoch;
+    int lastCheckpointMs = lastTime;
+
+    void persistSingleCheckpoint() {
+      if (item.isCanceled) return;
+      _saveResumeCheckpoint(folder, item.name, {
+        'version': 1,
+        'mode': 'single',
+        'totalBytes': totalLen,
+        'scramble': useScramble,
+        'next': committedOffset,
+      });
+    }
+
+    if (totalLen > 0 && resumeFrom > 0) {
+      item.progress = (resumeFrom / totalLen).clamp(0.0, 0.99);
+    }
+    persistSingleCheckpoint();
+    notifyListeners();
 
     final timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (stopped()) return;
       final now = DateTime.now().millisecondsSinceEpoch;
       final dt = (now - lastTime) / 1000.0;
       if (dt > 0) {
@@ -1447,13 +1929,18 @@ class DownloadEngine extends ChangeNotifier {
         }
         lastDownloaded = downloaded;
         lastTime = now;
+        if (now - lastCheckpointMs >= 2000) {
+          lastCheckpointMs = now;
+          persistSingleCheckpoint();
+        }
         notifyListeners();
       }
     });
 
+    Object? streamError;
     try {
       await for (var chunk in resp) {
-        if (item.isPaused || item.isCanceled) break;
+        if (stopped()) break;
         writeBuf.add(chunk);
         downloaded += chunk.length;
         if (writeBuf.length >= singleBufLimit) {
@@ -1461,27 +1948,69 @@ class DownloadEngine extends ChangeNotifier {
           final toWrite = _scrambleChunkIfNeeded(bytes, bufStartOffset, useScramble);
           await raf.writeFrom(toWrite);
           bufStartOffset += bytes.length;
+          committedOffset = bufStartOffset;
         }
       }
-      if (!item.isPaused && !item.isCanceled) {
-        if (writeBuf.isNotEmpty) {
+    } catch (e) {
+      if (!stopped()) {
+        streamError = e;
+      }
+    } finally {
+      timer.cancel();
+      if (item._abortActiveHttp == abortHttp) {
+        item._abortActiveHttp = null;
+      }
+      if (!item.isCanceled && writeBuf.isNotEmpty) {
+        try {
           final bytes = writeBuf.takeBytes();
           final toWrite = _scrambleChunkIfNeeded(bytes, bufStartOffset, useScramble);
           await raf.writeFrom(toWrite);
           bufStartOffset += bytes.length;
+          committedOffset = bufStartOffset;
+        } catch (e) {
+          streamError ??= e;
         }
-        await raf.flush();
       }
-    } finally {
-      timer.cancel();
+      if (!item.isCanceled) {
+        try {
+          await raf.flush();
+        } catch (_) {}
+      }
       try {
         raf.closeSync();
       } catch (_) {}
     }
 
-    if (item.isCanceled || item.isPaused) return;
+    if (item.isCanceled) {
+      _cleanupTempFiles(folder, item.name);
+      return false;
+    }
+
+    if (stopped()) {
+      if (totalLen > 0) {
+        item.progress = (committedOffset / totalLen).clamp(0.0, 0.99);
+      }
+      persistSingleCheckpoint();
+      return false;
+    }
+
+    if (streamError != null) {
+      if (totalLen > 0) {
+        item.progress = (committedOffset / totalLen).clamp(0.0, 0.99);
+      }
+      persistSingleCheckpoint();
+      throw streamError;
+    }
+
+    if (totalLen > 0 && committedOffset < totalLen) {
+      item.progress = (committedOffset / totalLen).clamp(0.0, 0.99);
+      persistSingleCheckpoint();
+      throw HttpException('Single-stream incomplete at $committedOffset / $totalLen');
+    }
 
     if (finalFile.existsSync()) finalFile.deleteSync();
     await tempFile.rename(finalFile.path);
+    _deleteResumeMeta(folder, item.name);
+    return true;
   }
 }
