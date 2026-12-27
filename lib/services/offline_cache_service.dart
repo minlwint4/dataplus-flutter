@@ -660,6 +660,21 @@ class OfflineCacheService {
         canonNorm == '/static/watch_series.jpg';
   }
 
+  bool _isSharedStaticAssetKey(String canonNorm) {
+    return canonNorm == '/static/detail.css' ||
+        canonNorm == '/static/detail.js';
+  }
+
+  String _defaultMimeForPath(String path) {
+    final lower = path.toLowerCase();
+    if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+    if (lower.endsWith('.js')) return 'application/javascript; charset=utf-8';
+    if (lower.endsWith('.svg')) return 'image/svg+xml';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    return 'image/jpeg';
+  }
+
   String _normalizeCanonicalBinaryKey(Uri uri) {
     String decodedPath = uri.path;
     try {
@@ -1254,6 +1269,8 @@ class OfflineCacheService {
     return lower.startsWith('/api/poster') ||
         lower.startsWith('/api/thumbnail') ||
         lower.startsWith('/static/') ||
+        lower.endsWith('.css') ||
+        lower.endsWith('.js') ||
         lower.endsWith('.jpg') ||
         lower.endsWith('.jpeg') ||
         lower.endsWith('.png') ||
@@ -1682,7 +1699,7 @@ class OfflineCacheService {
     final primaryKey = _hashKey(canonNorm);
     final cachedFile = File('${_postersDir!.path}/$primaryKey.bin');
     final metaFile = File('${_postersDir!.path}/$primaryKey.meta');
-    final defaultMime = uri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+    final defaultMime = _defaultMimeForPath(uri.path);
 
     final localHit = _findCachedBinaryOnDisk(uri, defaultMime, referer: referer);
     final File? localFile = localHit != null ? localHit['file'] as File : null;
@@ -2037,7 +2054,7 @@ class OfflineCacheService {
     final key = _hashKey(_normalizeCanonicalBinaryKey(assetUri));
     final binFile = File('${_postersDir!.path}/$key.bin');
     final metaFile = File('${_postersDir!.path}/$key.meta');
-    final defaultMime = assetUri.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+    final defaultMime = _defaultMimeForPath(assetUri.path);
 
     final bool exists = await binFile.exists() && await binFile.length() > 0;
     DateTime? prevMod;
@@ -2381,11 +2398,17 @@ class OfflineCacheService {
           ? (packInfo['item_count'] as num).toInt()
           : 0;
 
-      // cache.dpk မရှိသေးသော ဖုန်းအသစ်/170MB bloat ဖြစ်နေသော ဖုန်းများအားလုံး 70MB Pack ဖြင့် ပြန်အစားထိုးမည်
+      final int localDpkBytes = hasDpkOnDisk ? await _dpkFile.length() : 0;
+      final bool serverPackMuchSmaller = hasValidDpk &&
+          packSizeBytes > 10240 &&
+          localDpkBytes > packSizeBytes + (15 * 1024 * 1024);
+
+      // cache.dpk မရှိသေးသော ဖုန်းအသစ်/အရွယ်အစားကြီးနေသော pack အဟောင်းများကို lean cache.dpk ဖြင့် အစားထိုးမည်
       final bool needsSinglePack = packExists &&
           packSizeBytes > 10240 &&
           (isFreshOrCleared ||
               !hasValidDpk ||
+              serverPackMuchSmaller ||
               (packItemCount > 0 && (packItemCount - existingCatalogCount) >= 150));
 
       bool packInstalled = false;
@@ -2465,6 +2488,8 @@ class OfflineCacheService {
       }
 
       final staticAssets = [
+        '/static/detail.css',
+        '/static/detail.js',
         '/static/logo.png',
         '/static/welcome.jpg',
         '/static/animation/folder.jpg',
@@ -2476,8 +2501,12 @@ class OfflineCacheService {
         if (!_isOnline || _syncGeneration != myGen) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
         final cKey = _normalizeCanonicalBinaryKey(sUri);
-        // Always check conditional update (ETag/Last-Modified) for Watch banners so server edits sync automatically
-        if (!_isWatchBannerKey(cKey) && _dpkBinaryIndex.containsKey(cKey)) continue;
+        // Always check conditional update (ETag/Last-Modified) for Watch banners & shared CSS/JS so server edits sync automatically
+        if (!_isWatchBannerKey(cKey) &&
+            !_isSharedStaticAssetKey(cKey) &&
+            _dpkBinaryIndex.containsKey(cKey)) {
+          continue;
+        }
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
@@ -2665,6 +2694,9 @@ class OfflineCacheService {
             for (final imgUri in detailImages) {
               if (!_isOnline || _syncGeneration != myGen) break;
               final canonImgKey = _normalizeCanonicalBinaryKey(imgUri);
+              if (canonImgKey.startsWith('/api/thumbnail') || !canonImgKey.endsWith('/folder.jpg')) {
+                continue;
+              }
               if (!_isCategoryBannerKey(canonImgKey) && _dpkBinaryIndex.containsKey(canonImgKey)) {
                 continue;
               }
@@ -3023,7 +3055,7 @@ class OfflineCacheService {
       if (_postersDir != null && await _postersDir!.exists() && _dpkBinaryIndex.isNotEmpty) {
         final Map<String, String> packedHashToCanon = {};
         for (final canonKey in _dpkBinaryIndex.keys) {
-          if (_isCategoryBannerKey(canonKey) || _isWatchBannerKey(canonKey)) continue;
+          if (_isCategoryBannerKey(canonKey) || _isWatchBannerKey(canonKey) || _isSharedStaticAssetKey(canonKey)) continue;
           packedHashToCanon[_hashKey(canonKey)] = canonKey;
         }
 
