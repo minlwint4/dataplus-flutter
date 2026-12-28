@@ -28,6 +28,20 @@ class OfflineCacheService {
   final ValueNotifier<int> catalogSyncCompletedVersion = ValueNotifier<int>(0);
   final ValueNotifier<CacheSyncUiState> syncUiNotifier =
       ValueNotifier<CacheSyncUiState>(const CacheSyncUiState.idle());
+  final ValueNotifier<VpsCacheUpdateState> vpsUpdateNotifier =
+      ValueNotifier<VpsCacheUpdateState>(const VpsCacheUpdateState.idle());
+
+  // ☁️ VPS FileBrowser Catalog Update defaults (dynamically synced from Shop PC /api/cache/pack/info)
+  static const String _defaultVpsPackUrl = 'https://files.data-plus.win/api/public/dl/0lQqkRqk';
+  static const String _defaultVpsMetaUrl = 'https://files.data-plus.win/api/public/dl/IO2-u9yN';
+  static const String _prefVpsPackUrl = 'dp_vps_pack_url';
+  static const String _prefVpsMetaUrl = 'dp_vps_meta_url';
+  static const String _prefInstalledPackVersion = 'dp_installed_pack_version';
+  static const String _prefInstalledPackSize = 'dp_installed_pack_size';
+  static const String _prefInstalledPackSha256 = 'dp_installed_pack_sha256';
+  static const String _prefInstalledPackItems = 'dp_installed_pack_item_count';
+  static const String _prefDismissedVpsVersion = 'dp_dismissed_vps_version';
+  static const Duration _vpsCheckInterval = Duration(minutes: 5);
 
   HttpServer? _server;
   bool _posterIndexLoaded = false;
@@ -54,6 +68,23 @@ class OfflineCacheService {
   static const int _maxDpkRamSliceBytes = 48 * 1024 * 1024;
   int _dpkRamSliceBytesUsed = 0;
   int _dpkBuiltAt = 0;
+  String _dpkManifestVersion = '';
+
+  // ☁️ VPS Update State & Resume Download Control
+  String _vpsPackUrl = _defaultVpsPackUrl;
+  String _vpsMetaUrl = _defaultVpsMetaUrl;
+  String _installedPackVersion = '';
+  int _installedPackSize = 0;
+  String _installedPackSha256 = '';
+  int _installedPackItems = 0;
+  String _dismissedVpsVersion = '';
+  bool _vpsPrefsLoaded = false;
+  bool _isCheckingVps = false;
+  bool _isDownloadingVpsPack = false;
+  bool _vpsDownloadPaused = false;
+  int _vpsDownloadGen = 0;
+  HttpClient? _activeVpsClient;
+  DateTime _lastVpsCheckAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   String? _activeUpstreamHost;
   bool _isOnline = false;
@@ -84,6 +115,8 @@ class OfflineCacheService {
   String _pendingClearAckCmd = '';
 
   int get cachedSizeBytes => _lastKnownCacheBytes;
+  int get installedPackSizeBytes => _installedPackSize;
+  int get installedPackItemCount => _installedPackItems;
 
   void dismissBlockingOverlay() {
     final cur = syncUiNotifier.value;
@@ -181,6 +214,7 @@ class OfflineCacheService {
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
+    _dpkManifestVersion = '';
 
     try {
       final f = _dpkFile;
@@ -263,6 +297,10 @@ class OfflineCacheService {
           try {
             final parsed = jsonDecode(utf8.decode(mBytes, allowMalformed: true));
             if (parsed is Map) {
+              final mVer = (parsed['version'] ?? '').toString().trim();
+              if (mVer.isNotEmpty) {
+                _dpkManifestVersion = mVer;
+              }
               final Map<String, dynamic> syncedManifest = {};
               final foldersRaw = parsed['folders'];
               if (foldersRaw is Map) {
@@ -454,6 +492,7 @@ class OfflineCacheService {
     if (_server != null) return;
 
     await _initDirectories();
+    await _loadVpsPrefs();
     await _loadDpkIndex();
     await buildPosterIndex();
     await _startLocalProxyServer();
@@ -1185,6 +1224,9 @@ class OfflineCacheService {
       final wasOnline = _isOnline;
 
       if (liveHost != null) {
+        if (_isDownloadingVpsPack) {
+          pauseVpsCacheDownload(silent: true);
+        }
         _activeUpstreamHost = liveHost;
         _isOnline = true;
         await _flushOfflineCartToServer(liveHost);
@@ -1235,6 +1277,9 @@ class OfflineCacheService {
         }
       } else {
         _markOfflineNow();
+        if (!_isDownloadingVpsPack && !_vpsDownloadPaused) {
+          unawaited(checkVpsCacheUpdate(manual: false));
+        }
       }
     } finally {
       _isCheckingConnectivity = false;
@@ -1363,6 +1408,49 @@ class OfflineCacheService {
         'total': _syncTotalCount,
         'host': _activeUpstreamHost ?? '',
       }));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/__vps_update_status') {
+      request.response.headers.contentType = ContentType.json;
+      request.response.headers.set('Cache-Control', 'no-store');
+      request.response.write(jsonEncode(vpsUpdateNotifier.value.toJson()));
+      await request.response.close();
+      return;
+    }
+    if (path == '/__vps_update_start' && request.method == 'POST') {
+      request.response.headers.contentType = ContentType.json;
+      final started = await startVpsCacheDownload();
+      request.response.write(jsonEncode({'ok': started, 'state': vpsUpdateNotifier.value.toJson()}));
+      await request.response.close();
+      return;
+    }
+    if (path == '/__vps_update_pause' && request.method == 'POST') {
+      request.response.headers.contentType = ContentType.json;
+      pauseVpsCacheDownload();
+      request.response.write(jsonEncode({'ok': true, 'state': vpsUpdateNotifier.value.toJson()}));
+      await request.response.close();
+      return;
+    }
+    if (path == '/__vps_update_dismiss' && request.method == 'POST') {
+      request.response.headers.contentType = ContentType.json;
+      await dismissVpsCacheBanner();
+      request.response.write(jsonEncode({'ok': true}));
+      await request.response.close();
+      return;
+    }
+    if (path == '/__vps_update_ack_done' && request.method == 'POST') {
+      request.response.headers.contentType = ContentType.json;
+      acknowledgeVpsUpdateDone();
+      request.response.write(jsonEncode({'ok': true}));
+      await request.response.close();
+      return;
+    }
+    if (path == '/__vps_update_check' && request.method == 'POST') {
+      request.response.headers.contentType = ContentType.json;
+      await checkVpsCacheUpdate(manual: true);
+      request.response.write(jsonEncode({'ok': true, 'state': vpsUpdateNotifier.value.toJson()}));
       await request.response.close();
       return;
     }
@@ -1881,7 +1969,7 @@ class OfflineCacheService {
           final String contentType = raw['content_type'] ?? 'text/html; charset=utf-8';
           String bodyStr = raw['body'] ?? '';
           if (injectOfflinePill && contentType.contains('text/html')) {
-            bodyStr = _injectOfflineBanner(bodyStr);
+            bodyStr = _injectOfflineBanner(bodyStr, includeVpsBanner: isCatalogPage || uri.path == '/profile');
           }
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
@@ -1899,7 +1987,7 @@ class OfflineCacheService {
               dpkPage.mime.isNotEmpty ? dpkPage.mime : 'text/html; charset=utf-8';
           String bodyStr = utf8.decode(pageBytes, allowMalformed: true);
           if (injectOfflinePill && contentType.contains('text/html')) {
-            bodyStr = _injectOfflineBanner(bodyStr);
+            bodyStr = _injectOfflineBanner(bodyStr, includeVpsBanner: isCatalogPage || uri.path == '/profile');
           }
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
@@ -1998,7 +2086,7 @@ class OfflineCacheService {
 
     request.response.statusCode = 200;
     request.response.headers.set('Content-Type', 'text/html; charset=utf-8');
-    request.response.write(_buildOfflineFallbackHtml());
+    request.response.write(_injectOfflineBanner(_buildOfflineFallbackHtml(), includeVpsBanner: true));
     await request.response.close();
   }
 
@@ -2012,16 +2100,198 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
-  String _injectOfflineBanner(String html) {
-    const banner = '''
+  String _injectOfflineBanner(String html, {bool includeVpsBanner = true}) {
+    const pill = '''
 <div id="dpOfflinePill" style="position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;">
   Offline (Cached)
 </div>
 ''';
-    if (html.contains('</body>')) {
-      return html.replaceFirst('</body>', '$banner</body>');
+    const vpsBar = '''
+<style>
+#dpVpsUpdateBar{display:none;position:fixed;left:8px;right:8px;bottom:60px;z-index:999990;background:#141419;color:#f4f4f5;border:1px solid #27272a;border-left:3px solid #f59e0b;border-radius:3px;padding:8px 10px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.75);}
+#dpVpsUpdateBar.is-dl,#dpVpsUpdateBar.is-done{border-left-color:#10b981;}
+#dpVpsUpdateBar.is-err{border-left-color:#ef4444;}
+#dpVpsRow{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+#dpVpsInfo{min-width:0;flex:1;}
+#dpVpsTitle{font-size:12px;font-weight:800;color:#fafafa;line-height:1.25;}
+#dpVpsSub{font-size:10.5px;color:#a1a1aa;margin-top:2px;line-height:1.25;word-break:break-word;}
+#dpVpsBtns{display:flex;align-items:center;gap:5px;flex-shrink:0;}
+.dp-vps-btn{border:none;border-radius:2px;padding:6px 10px;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;}
+.dp-vps-go{background:#10b981;color:#052e16;}
+.dp-vps-pause{background:#27272a;color:#fde68a;border:1px solid #3f3f46;}
+.dp-vps-x{background:transparent;color:#a1a1aa;padding:4px 6px;font-size:13px;}
+#dpVpsTrack{display:none;width:100%;height:4px;background:#27272a;border-radius:2px;overflow:hidden;margin-top:6px;}
+#dpVpsFill{height:100%;width:0%;background:#10b981;transition:width .25s ease;}
+#dpVpsUpdateBar.is-paused #dpVpsFill{background:#f59e0b;}
+#dpVpsUpdateBar.is-err #dpVpsFill{background:#ef4444;}
+</style>
+<div id="dpVpsUpdateBar" role="region" aria-label="Catalog Update">
+  <div id="dpVpsRow">
+    <div id="dpVpsInfo">
+      <div id="dpVpsTitle"></div>
+      <div id="dpVpsSub"></div>
+    </div>
+    <div id="dpVpsBtns">
+      <button type="button" id="dpVpsActBtn" class="dp-vps-btn dp-vps-go">Update</button>
+      <button type="button" id="dpVpsDismissBtn" class="dp-vps-btn dp-vps-x" aria-label="Close">&times;</button>
+    </div>
+  </div>
+  <div id="dpVpsTrack"><div id="dpVpsFill"></div></div>
+</div>
+<script>
+(function(){
+  if (window.__dpVpsInit) return;
+  window.__dpVpsInit = true;
+  var bar = document.getElementById('dpVpsUpdateBar');
+  var titleEl = document.getElementById('dpVpsTitle');
+  var subEl = document.getElementById('dpVpsSub');
+  var actBtn = document.getElementById('dpVpsActBtn');
+  var disBtn = document.getElementById('dpVpsDismissBtn');
+  var track = document.getElementById('dpVpsTrack');
+  var fill = document.getElementById('dpVpsFill');
+  var pollTimer = null;
+  var idleChecks = 0;
+  var curStage = 'idle';
+  var reloadedFor = '';
+
+  function fmtMB(b){
+    if (!b || b <= 0) return '0.0 MB';
+    return (b / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+  function scheduleNext(ms){
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, ms);
+  }
+  function render(st){
+    if (!bar || !st) return;
+    curStage = st.stage || 'idle';
+    if (curStage === 'idle' || st.dismissed) {
+      bar.style.display = 'none';
+      if (curStage === 'idle' && idleChecks < 4) {
+        idleChecks++;
+        scheduleNext(idleChecks === 1 ? 1800 : (idleChecks === 2 ? 4000 : 8000));
+      }
+      return;
     }
-    return html + banner;
+    idleChecks = 4;
+    bar.style.display = 'block';
+    bar.className = '';
+    var total = st.size_bytes || 0;
+    var dl = st.downloaded_bytes || 0;
+    var pct = Math.max(0, Math.min(100, Math.round((st.progress || 0) * 100)));
+    var spd = (st.speed_mbps && st.speed_mbps >= 0.05) ? (' • ' + Number(st.speed_mbps).toFixed(2) + ' MB/s') : '';
+
+    if (curStage === 'available') {
+      var cnt = st.item_count ? (st.item_count + ' ကား/စီးရီး • ') : '';
+      titleEl.textContent = dl > 0
+        ? ('Catalog Update ဆက်ဒေါင်းရန် (' + fmtMB(dl) + ' / ' + fmtMB(total) + ')')
+        : ('ဇာတ်ကားစာရင်း အသစ်ရှိပါသည် (' + fmtMB(total) + ')');
+      subEl.textContent = cnt + (st.updated_at ? ('Updated: ' + st.updated_at) : 'အင်တာနက်ဒေတာ အသုံးပြုပါမည်');
+      actBtn.style.display = 'inline-block';
+      actBtn.className = 'dp-vps-btn dp-vps-go';
+      actBtn.textContent = dl > 0 ? 'ဆက်ဒေါင်းမည်' : 'Update လုပ်မည်';
+      disBtn.style.display = 'inline-block';
+      if (dl > 0) {
+        track.style.display = 'block';
+        fill.style.width = pct + '%';
+      } else {
+        track.style.display = 'none';
+      }
+      scheduleNext(4000);
+    } else if (curStage === 'downloading' || curStage === 'verifying') {
+      bar.className = 'is-dl';
+      if (curStage === 'verifying') {
+        titleEl.textContent = 'ဖိုင်စစ်ဆေးပြီး သွင်းနေပါသည်...';
+        subEl.textContent = 'DPK1 / SHA-256 စစ်ဆေးနေသည်';
+        actBtn.style.display = 'none';
+        disBtn.style.display = 'none';
+        fill.style.width = '100%';
+      } else {
+        titleEl.textContent = 'Catalog Update ဒေါင်းနေသည်... ' + pct + '%';
+        subEl.textContent = fmtMB(dl) + ' / ' + fmtMB(total) + spd;
+        actBtn.style.display = 'inline-block';
+        actBtn.className = 'dp-vps-btn dp-vps-pause';
+        actBtn.textContent = 'ခဏရပ်';
+        disBtn.style.display = 'none';
+        fill.style.width = pct + '%';
+      }
+      track.style.display = 'block';
+      scheduleNext(500);
+    } else if (curStage === 'paused') {
+      bar.className = 'is-paused';
+      titleEl.textContent = 'Update ခဏရပ်ထားပါသည် (' + pct + '%)';
+      subEl.textContent = fmtMB(dl) + ' / ' + fmtMB(total) + ' — ဆက်ဒေါင်းနိုင်ပါသည်';
+      actBtn.style.display = 'inline-block';
+      actBtn.className = 'dp-vps-btn dp-vps-go';
+      actBtn.textContent = 'ဆက်ဒေါင်းမည်';
+      disBtn.style.display = 'inline-block';
+      track.style.display = 'block';
+      fill.style.width = pct + '%';
+    } else if (curStage === 'error') {
+      bar.className = 'is-err';
+      titleEl.textContent = 'Update မအောင်မြင်ပါ';
+      subEl.textContent = st.message || 'လိုင်းပြန်စစ်ပြီး ထပ်စမ်းပါ';
+      actBtn.style.display = 'inline-block';
+      actBtn.className = 'dp-vps-btn dp-vps-go';
+      actBtn.textContent = dl > 0 ? 'ဆက်ဒေါင်းမည်' : 'ပြန်စမ်းမည်';
+      disBtn.style.display = 'inline-block';
+      track.style.display = dl > 0 ? 'block' : 'none';
+      fill.style.width = pct + '%';
+    } else if (curStage === 'done') {
+      bar.className = 'is-done';
+      titleEl.textContent = 'Catalog Update ပြီးစီးပါပြီ!';
+      subEl.textContent = 'စာမျက်နှာ အသစ်ပြန်ဖွင့်နေပါသည်...';
+      actBtn.style.display = 'none';
+      disBtn.style.display = 'none';
+      track.style.display = 'block';
+      fill.style.width = '100%';
+      var ver = st.remote_version || '1';
+      if (reloadedFor !== ver) {
+        reloadedFor = ver;
+        try {
+          fetch('/__vps_update_ack_done', { method: 'POST' }).catch(function(){});
+          if (sessionStorage.getItem('dp_vps_reloaded_' + ver) !== '1') {
+            sessionStorage.setItem('dp_vps_reloaded_' + ver, '1');
+            setTimeout(function(){ window.location.reload(); }, 950);
+          }
+        } catch(e) {
+          setTimeout(function(){ window.location.reload(); }, 950);
+        }
+      }
+    }
+  }
+  function poll(){
+    fetch('/__vps_update_status', { cache: 'no-store' })
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){ if (d) render(d); })
+      .catch(function(){});
+  }
+  if (actBtn) {
+    actBtn.addEventListener('click', function(){
+      var ep = (curStage === 'downloading') ? '/__vps_update_pause' : '/__vps_update_start';
+      actBtn.disabled = true;
+      fetch(ep, { method: 'POST' })
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(d){ if (d && d.state) render(d.state); })
+        .catch(function(){})
+        .finally(function(){ actBtn.disabled = false; });
+    });
+  }
+  if (disBtn) {
+    disBtn.addEventListener('click', function(){
+      bar.style.display = 'none';
+      fetch('/__vps_update_dismiss', { method: 'POST' }).catch(function(){});
+    });
+  }
+  poll();
+})();
+</script>
+''';
+    final injection = includeVpsBanner ? '$pill$vpsBar' : pill;
+    if (html.contains('</body>')) {
+      return html.replaceFirst('</body>', '$injection</body>');
+    }
+    return html + injection;
   }
 
   String _buildOfflineFallbackHtml() {
@@ -2123,6 +2393,763 @@ class OfflineCacheService {
     } catch (_) {}
   }
 
+  // ==================== ☁️ VPS REMOTE CATALOG UPDATE ENGINE (HOME ONLINE) ====================
+  File get _vpsTempFile =>
+      File('${(_cacheRoot ?? Directory('$_hiddenSystemDir/.cache')).path}/cache.dpk.vps.download');
+  File get _vpsTempMetaFile =>
+      File('${(_cacheRoot ?? Directory('$_hiddenSystemDir/.cache')).path}/cache.dpk.vps.meta.json');
+
+  String _normalizePublicVpsUrl(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return '';
+    final uri = Uri.tryParse(s);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
+      return '';
+    }
+    final q = Map<String, String>.from(uri.queryParameters);
+    q.remove('inline');
+    return uri.replace(
+      queryParameters: q.isEmpty ? null : q,
+      fragment: null,
+    ).toString();
+  }
+
+  Future<void> _loadVpsPrefs() async {
+    if (_vpsPrefsLoaded) return;
+    _vpsPrefsLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pUrl = _normalizePublicVpsUrl(prefs.getString(_prefVpsPackUrl) ?? '');
+      final mUrl = _normalizePublicVpsUrl(prefs.getString(_prefVpsMetaUrl) ?? '');
+      if (pUrl.isNotEmpty) _vpsPackUrl = pUrl;
+      if (mUrl.isNotEmpty) _vpsMetaUrl = mUrl;
+      _installedPackVersion = (prefs.getString(_prefInstalledPackVersion) ?? '').trim();
+      _installedPackSize = prefs.getInt(_prefInstalledPackSize) ?? 0;
+      _installedPackSha256 = (prefs.getString(_prefInstalledPackSha256) ?? '').trim();
+      _installedPackItems = prefs.getInt(_prefInstalledPackItems) ?? 0;
+      _dismissedVpsVersion = (prefs.getString(_prefDismissedVpsVersion) ?? '').trim();
+    } catch (_) {}
+  }
+
+  Future<void> _syncVpsUrlsFromServerInfo(Map<String, dynamic> info) async {
+    try {
+      final newPack = _normalizePublicVpsUrl((info['vps_pack_url'] ?? '').toString());
+      final newMeta = _normalizePublicVpsUrl((info['vps_meta_url'] ?? '').toString());
+      bool changed = false;
+      final prefs = await SharedPreferences.getInstance();
+      if (newPack.isNotEmpty && newPack != _vpsPackUrl) {
+        _vpsPackUrl = newPack;
+        await prefs.setString(_prefVpsPackUrl, newPack);
+        changed = true;
+      }
+      if (newMeta.isNotEmpty && newMeta != _vpsMetaUrl) {
+        _vpsMetaUrl = newMeta;
+        await prefs.setString(_prefVpsMetaUrl, newMeta);
+        changed = true;
+      }
+      if (changed) {
+        debugPrint('[OfflineCache] Synced VPS URLs from Shop LAN');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveInstalledPackMeta({
+    required String version,
+    required int sizeBytes,
+    required String sha256,
+    required int itemCount,
+  }) async {
+    _installedPackVersion = version.trim();
+    _installedPackSize = sizeBytes;
+    _installedPackSha256 = sha256.trim().toLowerCase();
+    _installedPackItems = itemCount;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefInstalledPackVersion, _installedPackVersion);
+      await prefs.setInt(_prefInstalledPackSize, _installedPackSize);
+      await prefs.setString(_prefInstalledPackSha256, _installedPackSha256);
+      await prefs.setInt(_prefInstalledPackItems, _installedPackItems);
+      await prefs.remove(_prefDismissedVpsVersion);
+      _dismissedVpsVersion = '';
+    } catch (_) {}
+  }
+
+  Future<void> _clearInstalledPackPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefInstalledPackVersion);
+      await prefs.remove(_prefInstalledPackSize);
+      await prefs.remove(_prefInstalledPackSha256);
+      await prefs.remove(_prefInstalledPackItems);
+      await prefs.remove(_prefDismissedVpsVersion);
+    } catch (_) {}
+  }
+
+  Future<void> _deleteVpsPartialFiles() async {
+    for (final f in [_vpsTempFile, _vpsTempMetaFile]) {
+      try {
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _saveVpsPartialMeta({
+    required String url,
+    required String version,
+    required int sizeBytes,
+    required String sha256,
+    required int downloadedBytes,
+  }) async {
+    try {
+      await _vpsTempMetaFile.writeAsString(jsonEncode({
+        'url': url,
+        'version': version,
+        'size_bytes': sizeBytes,
+        'sha256': sha256.toLowerCase(),
+        'downloaded_bytes': downloadedBytes,
+      }));
+    } catch (_) {}
+  }
+
+  Future<int> _readMatchingVpsPartialBytes({
+    required String url,
+    required String version,
+    required int sizeBytes,
+    required String sha256,
+  }) async {
+    try {
+      if (!await _vpsTempFile.exists() || !await _vpsTempMetaFile.exists()) return 0;
+      final meta = jsonDecode(await _vpsTempMetaFile.readAsString());
+      if (meta is! Map) return 0;
+      if ((meta['url'] ?? '').toString() != url) return 0;
+      if ((meta['version'] ?? '').toString() != version) return 0;
+      final int savedSize = (meta['size_bytes'] is num) ? (meta['size_bytes'] as num).toInt() : 0;
+      if (sizeBytes > 0 && savedSize != sizeBytes) return 0;
+      final String savedSha = (meta['sha256'] ?? '').toString().trim().toLowerCase();
+      if (sha256.isNotEmpty && savedSha != sha256.toLowerCase()) return 0;
+      final int fileLen = await _vpsTempFile.length();
+      final int savedDl = (meta['downloaded_bytes'] is num) ? (meta['downloaded_bytes'] as num).toInt() : 0;
+      final int valid = savedDl > 0 && savedDl <= fileLen ? savedDl : fileLen;
+      if (valid <= 0) return 0;
+      if (sizeBytes > 0 && valid > sizeBytes) return 0;
+      return valid;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  int? _parseContentRangeStart(String? headerVal) {
+    if (headerVal == null) return null;
+    final s = headerVal.trim();
+    if (!s.toLowerCase().startsWith('bytes ')) return null;
+    final rest = s.substring(6).trim();
+    final dash = rest.indexOf('-');
+    if (dash <= 0) return null;
+    return int.tryParse(rest.substring(0, dash).trim());
+  }
+
+  int? _parseContentRangeTotal(String? headerVal) {
+    if (headerVal == null) return null;
+    final slash = headerVal.lastIndexOf('/');
+    if (slash < 0 || slash + 1 >= headerVal.length) return null;
+    final totalStr = headerVal.substring(slash + 1).trim();
+    if (totalStr == '*') return null;
+    return int.tryParse(totalStr);
+  }
+
+  Uri _withCacheBuster(String rawUrl) {
+    final uri = Uri.parse(rawUrl);
+    final q = Map<String, String>.from(uri.queryParameters);
+    q['_t'] = DateTime.now().millisecondsSinceEpoch.toString();
+    return uri.replace(queryParameters: q);
+  }
+
+  /// Checks `cache_pack_meta.json` (~250 bytes, GET + cache-buster; never HEAD!)
+  /// on the VPS when the phone is away from the Shop LAN.
+  /// Never auto-downloads `cache.dpk` so SIM mobile data is respected.
+  Future<void> checkVpsCacheUpdate({bool manual = false}) async {
+    if (_isOnline || _isDownloadingVpsPack || _isCheckingVps) return;
+    await _loadVpsPrefs();
+    if (_vpsMetaUrl.isEmpty || _vpsPackUrl.isEmpty) return;
+    if (!manual && DateTime.now().difference(_lastVpsCheckAt) < _vpsCheckInterval) {
+      return;
+    }
+    _isCheckingVps = true;
+    _lastVpsCheckAt = DateTime.now();
+
+    HttpClient? client;
+    try {
+      final activeClient = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      client = activeClient;
+      final req = await activeClient.getUrl(_withCacheBuster(_vpsMetaUrl));
+      req.headers.set('Cache-Control', 'no-cache');
+      req.headers.set('Accept', 'application/json');
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) {
+        await resp.drain();
+        activeClient.close();
+        client = null;
+        return;
+      }
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+      activeClient.close();
+      client = null;
+
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return;
+      if (decoded['exists'] != true) return;
+
+      final String remoteVersion = (decoded['version'] ?? '').toString().trim();
+      final int remoteSize = (decoded['size_bytes'] is num) ? (decoded['size_bytes'] as num).toInt() : 0;
+      final String remoteSha = (decoded['sha256'] ?? '').toString().trim().toLowerCase();
+      final int remoteItems = (decoded['item_count'] is num) ? (decoded['item_count'] as num).toInt() : 0;
+      final String remoteUpdatedAt = (decoded['updated_at'] ?? '').toString().trim();
+      if (remoteVersion.isEmpty || remoteSize <= 1024) return;
+
+      final bool hasValidDpk = await _dpkFile.exists() && await _dpkFile.length() > 1024 && _dpkPageIndex.isNotEmpty;
+      final int localBytes = hasValidDpk ? await _dpkFile.length() : 0;
+      final String localVer = _installedPackVersion.isNotEmpty ? _installedPackVersion : _dpkManifestVersion;
+
+      bool isNewer = false;
+      if (!hasValidDpk) {
+        isNewer = true;
+      } else if (remoteSha.isNotEmpty && _installedPackSha256.isNotEmpty && remoteSha == _installedPackSha256.toLowerCase()) {
+        isNewer = false;
+      } else if (localVer.isNotEmpty) {
+        if (remoteVersion == localVer && (remoteSize <= 0 || remoteSize == localBytes)) {
+          isNewer = false;
+        } else {
+          final int? rInt = int.tryParse(remoteVersion);
+          final int? lInt = int.tryParse(localVer);
+          if (rInt != null && lInt != null && rInt > 0 && lInt > 0) {
+            isNewer = rInt > lInt;
+          } else {
+            isNewer = remoteVersion != localVer;
+          }
+        }
+      } else {
+        final int? rInt = int.tryParse(remoteVersion);
+        isNewer = (rInt != null && rInt > 0) ? (rInt > _dpkBuiltAt + 60) : true;
+      }
+
+      if (!isNewer) {
+        await _deleteVpsPartialFiles();
+        if (vpsUpdateNotifier.value.stage != 'idle') {
+          vpsUpdateNotifier.value = const VpsCacheUpdateState.idle();
+        }
+        return;
+      }
+
+      final int partialBytes = await _readMatchingVpsPartialBytes(
+        url: _vpsPackUrl,
+        version: remoteVersion,
+        sizeBytes: remoteSize,
+        sha256: remoteSha,
+      );
+      final bool isDismissed = !manual && _dismissedVpsVersion == remoteVersion;
+
+      vpsUpdateNotifier.value = VpsCacheUpdateState(
+        stage: partialBytes > 0 ? 'paused' : 'available',
+        dismissed: isDismissed,
+        remoteVersion: remoteVersion,
+        remoteSha256: remoteSha,
+        sizeBytes: remoteSize,
+        downloadedBytes: partialBytes,
+        progress: remoteSize > 0 ? (partialBytes / remoteSize).clamp(0.0, 1.0) : 0.0,
+        itemCount: remoteItems,
+        updatedAt: remoteUpdatedAt,
+        speedMbps: 0.0,
+        message: '',
+      );
+    } catch (_) {
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+    } finally {
+      _isCheckingVps = false;
+    }
+  }
+
+  Future<void> dismissVpsCacheBanner() async {
+    final cur = vpsUpdateNotifier.value;
+    if (cur.remoteVersion.isNotEmpty) {
+      _dismissedVpsVersion = cur.remoteVersion;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_prefDismissedVpsVersion, cur.remoteVersion);
+      } catch (_) {}
+    }
+    vpsUpdateNotifier.value = cur.copyWith(dismissed: true);
+  }
+
+  void acknowledgeVpsUpdateDone() {
+    if (vpsUpdateNotifier.value.stage == 'done') {
+      vpsUpdateNotifier.value = const VpsCacheUpdateState.idle();
+    }
+  }
+
+  void pauseVpsCacheDownload({bool silent = false}) {
+    if (!_isDownloadingVpsPack && silent) return;
+    _vpsDownloadGen++;
+    _vpsDownloadPaused = true;
+    try {
+      _activeVpsClient?.close(force: true);
+    } catch (_) {}
+    _activeVpsClient = null;
+    if (!silent && vpsUpdateNotifier.value.stage == 'downloading') {
+      vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+        stage: 'paused',
+        speedMbps: 0.0,
+        message: 'Update ခဏရပ်ထားပါသည်',
+      );
+    }
+  }
+
+  Future<bool> _verifyAndInstallVpsPack({
+    required File tmpFile,
+    required String remoteVersion,
+    required int expectedBytes,
+    required String expectedSha256,
+    required int itemCount,
+  }) async {
+    if (!await tmpFile.exists()) return false;
+    final int actualLen = await tmpFile.length();
+    if (actualLen < 16 || (expectedBytes > 0 && actualLen != expectedBytes)) {
+      return false;
+    }
+
+    // Check DPK1 magic header
+    final hdrRaf = await tmpFile.open(mode: FileMode.read);
+    final hdr = await hdrRaf.read(4);
+    await hdrRaf.close();
+    if (hdr.length < 4 ||
+        hdr[0] != 0x44 || // D
+        hdr[1] != 0x50 || // P
+        hdr[2] != 0x4B || // K
+        hdr[3] != 0x31) { // 1
+      await _deleteVpsPartialFiles();
+      throw const FormatException('DPK1 header မမှန်ပါ');
+    }
+
+    // Verify SHA-256 in background isolate so UI stays smooth
+    if (expectedSha256.isNotEmpty) {
+      final actualSha = await compute(_computeFileSha256Isolate, tmpFile.path);
+      if (actualSha.isEmpty || actualSha.toLowerCase() != expectedSha256.toLowerCase()) {
+        await _deleteVpsPartialFiles();
+        throw const FormatException('SHA-256 မကိုက်ညီပါ — ပြန်လည်ဒေါင်းလုဒ်ဆွဲပါ');
+      }
+    }
+
+    // Preserve cached user copied_movies & history JSON so "ကူးဖူးသည်" badges stay intact at home
+    final Map<String, String> preservedUserPages = {};
+    try {
+      final userName = await _getSavedUserName();
+      if (userName.isNotEmpty && _pagesDir != null) {
+        for (final rel in [
+          '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
+          '/api/user/history?name=${Uri.encodeComponent(userName)}',
+        ]) {
+          final k = _hashKey(_normalizeRouteKey(Uri.parse('http://127.0.0.1:1000$rel')));
+          final f = File('${_pagesDir!.path}/$k.json');
+          if (await f.exists()) {
+            preservedUserPages['$k.json'] = await f.readAsString();
+          }
+        }
+      }
+    } catch (_) {}
+
+    final bakFile = File('${_dpkFile.path}.bak');
+    bool backedUp = false;
+    await _closeDpkReader();
+    try {
+      if (await bakFile.exists()) await bakFile.delete();
+      if (await _dpkFile.exists()) {
+        await _dpkFile.rename(bakFile.path);
+        backedUp = true;
+      }
+      await tmpFile.rename(_dpkFile.path);
+    } catch (_) {
+      if (backedUp && !await _dpkFile.exists() && await bakFile.exists()) {
+        try {
+          await bakFile.rename(_dpkFile.path);
+        } catch (_) {}
+      }
+      await _loadDpkIndex();
+      return false;
+    }
+
+    final bool loaded = await _loadDpkIndex();
+    if (!loaded) {
+      // Roll back safely to previous good cache.dpk
+      if (backedUp && await bakFile.exists()) {
+        try {
+          if (await _dpkFile.exists()) await _dpkFile.delete();
+          await bakFile.rename(_dpkFile.path);
+        } catch (_) {}
+      }
+      await _deleteVpsPartialFiles();
+      await _loadDpkIndex();
+      throw const FormatException('cache.dpk Index ဖတ်မရပါ (မူလ cache ပြန်ထားပြီးပါပြီ)');
+    }
+
+    try {
+      if (await bakFile.exists()) await bakFile.delete();
+    } catch (_) {}
+    try {
+      if (await _vpsTempMetaFile.exists()) await _vpsTempMetaFile.delete();
+    } catch (_) {}
+
+    await _resetLooseCacheDirsFast();
+    if (preservedUserPages.isNotEmpty && _pagesDir != null) {
+      for (final entry in preservedUserPages.entries) {
+        try {
+          await File('${_pagesDir!.path}/${entry.key}').writeAsString(entry.value);
+        } catch (_) {}
+      }
+    }
+
+    await _saveInstalledPackMeta(
+      version: remoteVersion,
+      sizeBytes: actualLen,
+      sha256: expectedSha256,
+      itemCount: itemCount,
+    );
+    await buildPosterIndex();
+    unawaited(getCacheSizeBytes());
+    catalogSyncCompletedVersion.value++;
+    return true;
+  }
+
+  /// Downloads `cache.dpk` from the VPS FileBrowser direct link using HTTP Range resume
+  /// (`GET` only; never `HEAD`), verifies `DPK1` + `SHA-256`, and atomically swaps it in.
+  Future<bool> startVpsCacheDownload() async {
+    if (_isDownloadingVpsPack) return true;
+    if (_isOnline) {
+      // Already on Shop LAN — use fast local server sync instead of internet data
+      if (_activeUpstreamHost != null) {
+        unawaited(syncCatalogInBackground(_activeUpstreamHost!, forceRestart: true));
+      }
+      return false;
+    }
+
+    await _loadVpsPrefs();
+    var state = vpsUpdateNotifier.value;
+    if (state.remoteVersion.isEmpty || state.sizeBytes <= 0) {
+      await checkVpsCacheUpdate(manual: true);
+      state = vpsUpdateNotifier.value;
+    }
+    if (state.remoteVersion.isEmpty || state.sizeBytes <= 0 || _vpsPackUrl.isEmpty) {
+      return false;
+    }
+
+    final int myGen = ++_vpsDownloadGen;
+    _isDownloadingVpsPack = true;
+    _vpsDownloadPaused = false;
+
+    final String remoteVersion = state.remoteVersion;
+    final int expectedBytes = state.sizeBytes;
+    final String expectedSha = state.remoteSha256;
+    final int itemCount = state.itemCount;
+    final String updatedAt = state.updatedAt;
+    final String dlUrl = _vpsPackUrl;
+
+    final tmpFile = _vpsTempFile;
+    int resumeFrom = await _readMatchingVpsPartialBytes(
+      url: dlUrl,
+      version: remoteVersion,
+      sizeBytes: expectedBytes,
+      sha256: expectedSha,
+    );
+
+    vpsUpdateNotifier.value = VpsCacheUpdateState(
+      stage: 'downloading',
+      dismissed: false,
+      remoteVersion: remoteVersion,
+      remoteSha256: expectedSha,
+      sizeBytes: expectedBytes,
+      downloadedBytes: resumeFrom,
+      progress: expectedBytes > 0 ? (resumeFrom / expectedBytes).clamp(0.0, 0.99) : 0.0,
+      itemCount: itemCount,
+      updatedAt: updatedAt,
+      speedMbps: 0.0,
+      message: 'VPS မှ ဒေါင်းလုဒ် စတင်နေပါသည်...',
+    );
+
+    // Run download asynchronously so local HTTP proxy POST /__vps_update_start responds immediately
+    unawaited(() async {
+      int committed = resumeFrom;
+      bool restartedZero = false;
+
+      try {
+        while (_vpsDownloadGen == myGen && !_vpsDownloadPaused) {
+          if (expectedBytes > 0 && committed >= expectedBytes) {
+            break;
+          }
+
+          final activeClient = HttpClient()
+            ..connectionTimeout = const Duration(seconds: 10)
+            ..idleTimeout = const Duration(seconds: 20);
+          _activeVpsClient = activeClient;
+
+          final req = await activeClient.getUrl(Uri.parse(dlUrl));
+          req.headers.set('Cache-Control', 'no-cache');
+          if (committed > 0) {
+            req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
+          }
+          final resp = await req.close().timeout(const Duration(seconds: 20));
+
+          if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+            final crTotal = _parseContentRangeTotal(resp.headers.value('content-range'));
+            await resp.drain();
+            activeClient.close();
+            _activeVpsClient = null;
+            if ((crTotal != null && committed == crTotal) ||
+                (expectedBytes > 0 && committed == expectedBytes)) {
+              break;
+            }
+            if (!restartedZero) {
+              restartedZero = true;
+              committed = 0;
+              await _deleteVpsPartialFiles();
+              continue;
+            }
+            throw const HttpException('HTTP 416 Range error');
+          }
+
+          if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
+            final code = resp.statusCode;
+            await resp.drain();
+            activeClient.close();
+            _activeVpsClient = null;
+            if (code == 404 || code == 410) {
+              await _deleteVpsPartialFiles();
+              throw HttpException('Download Link မတွေ့ပါ (HTTP $code) — ဆိုင်သို့ ပြန်ချိတ်ပြီး Link အသစ်ယူပါ');
+            }
+            throw HttpException('Server Error (HTTP $code)');
+          }
+
+          bool openAppend = false;
+          if (committed > 0) {
+            if (resp.statusCode == HttpStatus.ok) {
+              // Server ignored Range header; restart cleanly from byte 0
+              committed = 0;
+              openAppend = false;
+            } else {
+              final crStart = _parseContentRangeStart(resp.headers.value('content-range'));
+              if (crStart != null && crStart != committed) {
+                await resp.drain();
+                activeClient.close();
+                _activeVpsClient = null;
+                if (!restartedZero) {
+                  restartedZero = true;
+                  committed = 0;
+                  await _deleteVpsPartialFiles();
+                  continue;
+                }
+                throw HttpException('Content-Range mismatch ($crStart != $committed)');
+              }
+              openAppend = true;
+            }
+          }
+
+          final parentDir = tmpFile.parent;
+          if (!await parentDir.exists()) {
+            await parentDir.create(recursive: true);
+          }
+          final RandomAccessFile activeRaf =
+              await tmpFile.open(mode: openAppend ? FileMode.append : FileMode.write);
+          if (openAppend) {
+            if (await activeRaf.length() != committed) {
+              await activeRaf.truncate(committed);
+            }
+            await activeRaf.setPosition(committed);
+          }
+
+          final writeBuf = BytesBuilder(copy: false);
+          const int flushLimit = 512 * 1024;
+          int downloaded = committed;
+          int bytesSinceSpeed = 0;
+          double smoothMbps = 0.0;
+          DateTime lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
+          DateTime lastSpeedTick = DateTime.now();
+          DateTime lastMetaTick = DateTime.now();
+
+          await _saveVpsPartialMeta(
+            url: dlUrl,
+            version: remoteVersion,
+            sizeBytes: expectedBytes,
+            sha256: expectedSha,
+            downloadedBytes: committed,
+          );
+
+          try {
+            await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
+              if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) break;
+              writeBuf.add(chunk);
+              downloaded += chunk.length;
+              bytesSinceSpeed += chunk.length;
+
+              if (writeBuf.length >= flushLimit) {
+                final bytes = writeBuf.takeBytes();
+                await activeRaf.writeFrom(bytes);
+                committed += bytes.length;
+              }
+
+              final now = DateTime.now();
+              final dtSec = now.difference(lastSpeedTick).inMilliseconds / 1000.0;
+              if (dtSec >= 0.4) {
+                final inst = (bytesSinceSpeed / (1024 * 1024)) / dtSec;
+                smoothMbps = smoothMbps <= 0 ? inst : (smoothMbps * 0.45 + inst * 0.55);
+                bytesSinceSpeed = 0;
+                lastSpeedTick = now;
+              }
+
+              if (now.difference(lastMetaTick) >= const Duration(seconds: 2)) {
+                lastMetaTick = now;
+                await _saveVpsPartialMeta(
+                  url: dlUrl,
+                  version: remoteVersion,
+                  sizeBytes: expectedBytes,
+                  sha256: expectedSha,
+                  downloadedBytes: committed,
+                );
+              }
+
+              if (now.difference(lastUiTick) >= const Duration(milliseconds: 250)) {
+                lastUiTick = now;
+                vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+                  stage: 'downloading',
+                  dismissed: false,
+                  downloadedBytes: downloaded,
+                  progress: expectedBytes > 0 ? (downloaded / expectedBytes).clamp(0.0, 0.99) : 0.0,
+                  speedMbps: smoothMbps,
+                  message: '',
+                );
+              }
+            }
+          } finally {
+            if (writeBuf.isNotEmpty) {
+              try {
+                final rem = writeBuf.takeBytes();
+                await activeRaf.writeFrom(rem);
+                committed += rem.length;
+              } catch (_) {}
+            }
+            try {
+              await activeRaf.flush();
+            } catch (_) {}
+            try {
+              await activeRaf.close();
+            } catch (_) {}
+            try {
+              activeClient.close(force: true);
+            } catch (_) {}
+            if (identical(_activeVpsClient, activeClient)) {
+              _activeVpsClient = null;
+            }
+            await _saveVpsPartialMeta(
+              url: dlUrl,
+              version: remoteVersion,
+              sizeBytes: expectedBytes,
+              sha256: expectedSha,
+              downloadedBytes: committed,
+            );
+          }
+
+          if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) {
+            return;
+          }
+          break;
+        }
+
+        if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) return;
+
+        if (expectedBytes > 0 && committed < expectedBytes) {
+          throw const HttpException('လိုင်းပြတ်သွားပါသည် — ဆက်ဒေါင်းမည် ကို နှိပ်ပါ');
+        }
+
+        vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+          stage: 'verifying',
+          downloadedBytes: committed,
+          progress: 0.99,
+          speedMbps: 0.0,
+          message: 'DPK1 / SHA-256 စစ်ဆေးနေပါသည်...',
+        );
+
+        final installed = await _verifyAndInstallVpsPack(
+          tmpFile: tmpFile,
+          remoteVersion: remoteVersion,
+          expectedBytes: expectedBytes,
+          expectedSha256: expectedSha,
+          itemCount: itemCount,
+        );
+        if (!installed) {
+          throw const HttpException('Update ဖိုင် သွင်း၍ မရပါ — ပြန်စမ်းပါ');
+        }
+
+        vpsUpdateNotifier.value = VpsCacheUpdateState(
+          stage: 'done',
+          dismissed: false,
+          remoteVersion: remoteVersion,
+          remoteSha256: expectedSha,
+          sizeBytes: expectedBytes,
+          downloadedBytes: expectedBytes,
+          progress: 1.0,
+          itemCount: itemCount,
+          updatedAt: updatedAt,
+          speedMbps: 0.0,
+          message: 'Update ပြီးစီးပါပြီ',
+        );
+      } catch (e) {
+        if (_vpsDownloadPaused || _vpsDownloadGen != myGen) {
+          vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+            stage: 'paused',
+            downloadedBytes: committed,
+            progress: expectedBytes > 0 ? (committed / expectedBytes).clamp(0.0, 0.99) : 0.0,
+            speedMbps: 0.0,
+            message: 'Update ခဏရပ်ထားပါသည်',
+          );
+          return;
+        }
+        String errText = e.toString().replaceFirst(RegExp(r'^(HttpException|FormatException|SocketException):\s*'), '').split('\n').first.trim();
+        if (errText.toLowerCase().contains('failed host lookup') ||
+            errText.toLowerCase().contains('network is unreachable') ||
+            errText.toLowerCase().contains('timed out')) {
+          errText = 'အင်တာနက်လိုင်း ပြတ်နေပါသည် — လိုင်းပြန်ကောင်းချိန် ဆက်ဒေါင်းပါ';
+        }
+        final int remPartial = await _readMatchingVpsPartialBytes(
+          url: dlUrl,
+          version: remoteVersion,
+          sizeBytes: expectedBytes,
+          sha256: expectedSha,
+        );
+        vpsUpdateNotifier.value = VpsCacheUpdateState(
+          stage: 'error',
+          dismissed: false,
+          remoteVersion: remoteVersion,
+          remoteSha256: expectedSha,
+          sizeBytes: expectedBytes,
+          downloadedBytes: remPartial,
+          progress: expectedBytes > 0 ? (remPartial / expectedBytes).clamp(0.0, 0.99) : 0.0,
+          itemCount: itemCount,
+          updatedAt: updatedAt,
+          speedMbps: 0.0,
+          message: errText,
+        );
+      } finally {
+        try {
+          _activeVpsClient?.close(force: true);
+        } catch (_) {}
+        _activeVpsClient = null;
+        if (_vpsDownloadGen == myGen) {
+          _isDownloadingVpsPack = false;
+        }
+      }
+    }());
+
+    return true;
+  }
+
   Future<Map<String, dynamic>?> _fetchPackInfo(String host) async {
     for (int attempt = 1; attempt <= 3; attempt++) {
       HttpClient? client;
@@ -2135,7 +3162,9 @@ class OfflineCacheService {
           client.close();
           final decoded = jsonDecode(body);
           if (decoded is Map) {
-            return Map<String, dynamic>.from(decoded);
+            final info = Map<String, dynamic>.from(decoded);
+            unawaited(_syncVpsUrlsFromServerInfo(info));
+            return info;
           }
         } else {
           await resp.drain().timeout(const Duration(milliseconds: 800));
@@ -2430,6 +3459,18 @@ class OfflineCacheService {
         }
         if (packInstalled) {
           _needsPackRetry = false;
+          if (packInfo != null) {
+            unawaited(_saveInstalledPackMeta(
+              version: (packInfo['version'] ?? _dpkManifestVersion).toString().trim(),
+              sizeBytes: packSizeBytes > 0 ? packSizeBytes : (await _dpkFile.exists() ? await _dpkFile.length() : 0),
+              sha256: (packInfo['sha256'] ?? '').toString().trim(),
+              itemCount: packItemCount,
+            ));
+          }
+          await _deleteVpsPartialFiles();
+          if (vpsUpdateNotifier.value.stage != 'idle') {
+            vpsUpdateNotifier.value = const VpsCacheUpdateState.idle();
+          }
           unawaited(_reportCacheProgress(
             host,
             await _getDeviceIdFast(),
@@ -3230,6 +4271,14 @@ class OfflineCacheService {
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
+    _dpkManifestVersion = '';
+    _installedPackVersion = '';
+    _installedPackSize = 0;
+    _installedPackSha256 = '';
+    _installedPackItems = 0;
+    _dismissedVpsVersion = '';
+    pauseVpsCacheDownload(silent: true);
+    vpsUpdateNotifier.value = const VpsCacheUpdateState.idle();
     _lastRouteRefreshAt.clear();
     _lastKnownCacheBytes = 0;
     _lastReportedCacheMb = -1.0;
@@ -3254,6 +4303,9 @@ class OfflineCacheService {
       for (final packFile in [
         File('${root.path}/cache.dpk'),
         File('${root.path}/cache.dpk.download'),
+        File('${root.path}/cache.dpk.bak'),
+        File('${root.path}/cache.dpk.vps.download'),
+        File('${root.path}/cache.dpk.vps.meta.json'),
       ]) {
         try {
           if (await packFile.exists()) {
@@ -3277,6 +4329,7 @@ class OfflineCacheService {
         }
       }
 
+      unawaited(_clearInstalledPackPrefs());
       for (final metaName in ['manifest.json', 'thumb_map.json']) {
         try {
           final mf = File('${root.path}/$metaName');
@@ -4217,7 +5270,7 @@ int _computeCacheSizeIsolate(String rootPath) {
       if (entity is File) {
         if (entity.path.contains('_trash_')) continue;
         final lowerName = entity.path.split('/').last.toLowerCase();
-        if (lowerName == 'offline_cart.json') continue;
+        if (lowerName == 'offline_cart.json' || lowerName == 'cache.dpk.vps.meta.json' || lowerName == 'cache.dpk.bak' || lowerName == 'cache.dpk.vps.download') continue;
         try {
           total += entity.lengthSync();
         } catch (_) {}
@@ -4281,4 +5334,192 @@ class _DpkEntry {
     required this.offset,
     required this.length,
   });
+}
+
+// Pure-Dart SHA-256 (FIPS 180-4) executed inside compute() isolate — zero extra pubspec dependencies.
+String _computeFileSha256Isolate(String filePath) {
+  try {
+    final file = File(filePath);
+    if (!file.existsSync()) return '';
+    final bytes = file.readAsBytesSync();
+    return _sha256HexPureDart(bytes);
+  } catch (_) {
+    return '';
+  }
+}
+
+const List<int> _sha256K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+int _rotr32(int x, int n) {
+  final v = x & 0xFFFFFFFF;
+  return ((v >> n) | ((v << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF;
+}
+
+String _sha256HexPureDart(Uint8List data) {
+  int h0 = 0x6a09e667;
+  int h1 = 0xbb67ae85;
+  int h2 = 0x3c6ef372;
+  int h3 = 0xa54ff53a;
+  int h4 = 0x510e527f;
+  int h5 = 0x9b05688c;
+  int h6 = 0x1f83d9ab;
+  int h7 = 0x5be0cd19;
+
+  final int origLen = data.length;
+  final int padZeroLen = ((56 - ((origLen + 1) % 64)) + 64) % 64;
+  final int totalLen = origLen + 1 + padZeroLen + 8;
+  final Uint8List padded = Uint8List(totalLen);
+  padded.setRange(0, origLen, data);
+  padded[origLen] = 0x80;
+
+  final int bitLen = origLen * 8;
+  final bd = ByteData.sublistView(padded);
+  bd.setUint32(totalLen - 8, (bitLen ~/ 0x100000000) & 0xFFFFFFFF, Endian.big);
+  bd.setUint32(totalLen - 4, bitLen & 0xFFFFFFFF, Endian.big);
+
+  final Uint32List w = Uint32List(64);
+  for (int off = 0; off < totalLen; off += 64) {
+    for (int i = 0; i < 16; i++) {
+      w[i] = bd.getUint32(off + i * 4, Endian.big);
+    }
+    for (int i = 16; i < 64; i++) {
+      final int w15 = w[i - 15];
+      final int w2 = w[i - 2];
+      final int s0 = _rotr32(w15, 7) ^ _rotr32(w15, 18) ^ ((w15 & 0xFFFFFFFF) >> 3);
+      final int s1 = _rotr32(w2, 17) ^ _rotr32(w2, 19) ^ ((w2 & 0xFFFFFFFF) >> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF;
+    }
+
+    int a = h0;
+    int b = h1;
+    int c = h2;
+    int d = h3;
+    int e = h4;
+    int f = h5;
+    int g = h6;
+    int h = h7;
+
+    for (int i = 0; i < 64; i++) {
+      final int bigS1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25);
+      final int ch = (e & f) ^ ((~e & 0xFFFFFFFF) & g);
+      final int temp1 = (h + bigS1 + ch + _sha256K[i] + w[i]) & 0xFFFFFFFF;
+      final int bigS0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22);
+      final int maj = (a & b) ^ (a & c) ^ (b & c);
+      final int temp2 = (bigS0 + maj) & 0xFFFFFFFF;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) & 0xFFFFFFFF;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) & 0xFFFFFFFF;
+    }
+
+    h0 = (h0 + a) & 0xFFFFFFFF;
+    h1 = (h1 + b) & 0xFFFFFFFF;
+    h2 = (h2 + c) & 0xFFFFFFFF;
+    h3 = (h3 + d) & 0xFFFFFFFF;
+    h4 = (h4 + e) & 0xFFFFFFFF;
+    h5 = (h5 + f) & 0xFFFFFFFF;
+    h6 = (h6 + g) & 0xFFFFFFFF;
+    h7 = (h7 + h) & 0xFFFFFFFF;
+  }
+
+  String hex32(int v) => (v & 0xFFFFFFFF).toRadixString(16).padLeft(8, '0');
+  return '${hex32(h0)}${hex32(h1)}${hex32(h2)}${hex32(h3)}${hex32(h4)}${hex32(h5)}${hex32(h6)}${hex32(h7)}';
+}
+
+class VpsCacheUpdateState {
+  final String stage; // idle | available | downloading | verifying | paused | done | error
+  final bool dismissed;
+  final String remoteVersion;
+  final String remoteSha256;
+  final int sizeBytes;
+  final int downloadedBytes;
+  final double progress;
+  final int itemCount;
+  final String updatedAt;
+  final double speedMbps;
+  final String message;
+
+  const VpsCacheUpdateState({
+    required this.stage,
+    required this.dismissed,
+    required this.remoteVersion,
+    required this.remoteSha256,
+    required this.sizeBytes,
+    required this.downloadedBytes,
+    required this.progress,
+    required this.itemCount,
+    required this.updatedAt,
+    required this.speedMbps,
+    required this.message,
+  });
+
+  const VpsCacheUpdateState.idle()
+      : stage = 'idle',
+        dismissed = false,
+        remoteVersion = '',
+        remoteSha256 = '',
+        sizeBytes = 0,
+        downloadedBytes = 0,
+        progress = 0.0,
+        itemCount = 0,
+        updatedAt = '',
+        speedMbps = 0.0,
+        message = '';
+
+  VpsCacheUpdateState copyWith({
+    String? stage,
+    bool? dismissed,
+    String? remoteVersion,
+    String? remoteSha256,
+    int? sizeBytes,
+    int? downloadedBytes,
+    double? progress,
+    int? itemCount,
+    String? updatedAt,
+    double? speedMbps,
+    String? message,
+  }) {
+    return VpsCacheUpdateState(
+      stage: stage ?? this.stage,
+      dismissed: dismissed ?? this.dismissed,
+      remoteVersion: remoteVersion ?? this.remoteVersion,
+      remoteSha256: remoteSha256 ?? this.remoteSha256,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
+      downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+      progress: progress ?? this.progress,
+      itemCount: itemCount ?? this.itemCount,
+      updatedAt: updatedAt ?? this.updatedAt,
+      speedMbps: speedMbps ?? this.speedMbps,
+      message: message ?? this.message,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'stage': stage,
+      'dismissed': dismissed,
+      'remote_version': remoteVersion,
+      'size_bytes': sizeBytes,
+      'downloaded_bytes': downloadedBytes,
+      'progress': progress,
+      'item_count': itemCount,
+      'updated_at': updatedAt,
+      'speed_mbps': speedMbps,
+      'message': message,
+    };
+  }
 }
