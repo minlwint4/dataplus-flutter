@@ -1463,8 +1463,18 @@ class OfflineCacheService {
       return;
     }
 
+    if (path == '/login' && request.method == 'POST') {
+      await _handleOfflineLoginPost(request);
+      return;
+    }
+
     if (request.method != 'GET' && request.method != 'HEAD') {
       await _handleMutationRequest(request);
+      return;
+    }
+
+    if (path == '/login') {
+      await _handleLoginPage(request);
       return;
     }
 
@@ -1603,6 +1613,163 @@ class OfflineCacheService {
     }
   }
 
+  Future<void> _handleOfflineLoginPost(HttpRequest request) async {
+    final bodyBytes = await _readAllBytes(request);
+    final bodyText = utf8.decode(bodyBytes, allowMalformed: true);
+    String name = '';
+    String devId = '';
+
+    if (bodyText.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(bodyText);
+        if (decoded is Map) {
+          name = (decoded['name'] ?? decoded['username'] ?? '').toString().trim();
+          devId = (decoded['device_id'] ?? '').toString().trim();
+        }
+      } catch (_) {}
+    }
+    if (name.isEmpty) {
+      final qp = Uri.splitQueryString(bodyText);
+      name = (qp['name'] ?? qp['username'] ?? '').toString().trim();
+      if (devId.isEmpty) devId = (qp['device_id'] ?? '').toString().trim();
+    }
+
+    if (!_isInvalidUserName(name)) {
+      await _saveUserName(name);
+    }
+    if (devId.isNotEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('device_id', devId);
+        _cachedDeviceId = devId;
+      } catch (_) {}
+    }
+
+    final host = _isOnline ? _activeUpstreamHost : null;
+    if (host != null) {
+      HttpClient? client;
+      try {
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+        final upReq = await client.openUrl('POST', Uri.parse('http://$host:1000/login'));
+        final ct = request.headers.contentType;
+        if (ct != null) upReq.headers.contentType = ct;
+        upReq.add(bodyBytes);
+        final upResp = await upReq.close().timeout(const Duration(seconds: 4));
+        await upResp.drain();
+        client.close();
+      } catch (_) {
+        try { client?.close(); } catch (_) {}
+      }
+    }
+
+    request.response.statusCode = HttpStatus.found;
+    request.response.headers.set('Location', '/');
+    await request.response.close();
+  }
+
+  Future<void> _handleLoginPage(HttpRequest request) async {
+    final host = _isOnline ? _activeUpstreamHost : null;
+    if (host != null) {
+      HttpClient? client;
+      try {
+        client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+        final upReq = await client.getUrl(Uri.parse('http://$host:1000/login'));
+        final upResp = await upReq.close().timeout(const Duration(seconds: 3));
+        if (upResp.statusCode == 200) {
+          final bytes = await _readAllBytes(upResp);
+          request.response.statusCode = 200;
+          request.response.headers.set('Content-Type', 'text/html; charset=utf-8');
+          request.response.add(bytes);
+          await request.response.close();
+          client.close();
+          return;
+        }
+        await upResp.drain();
+        client.close();
+      } catch (_) {
+        try { client?.close(); } catch (_) {}
+      }
+    }
+
+    const html = '''<!DOCTYPE html>
+<html lang="my">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>DATA PLUS</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
+.card{width:100%;max-width:380px;background:#141419;border:1px solid #27272a;border-top:2px solid #f59e0b;border-radius:3px;padding:18px}
+h1{font-size:1.05rem;font-weight:800;color:#fafafa;margin-bottom:4px}
+p{font-size:0.78rem;color:#a1a1aa;margin-bottom:14px;line-height:1.45}
+label{display:block;font-size:0.74rem;font-weight:700;color:#d4d4d8;margin-bottom:5px}
+input{width:100%;padding:10px;background:#09090b;border:1px solid #3f3f46;border-radius:2px;color:#fafafa;font-size:0.9rem;outline:none;margin-bottom:12px}
+input:focus{border-color:#f59e0b}
+button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;border-radius:2px;font-size:0.9rem;font-weight:800;cursor:pointer}
+.err{display:none;margin-bottom:10px;padding:7px 9px;background:#3b1111;border:1px solid #ef4444;color:#fca5a5;border-radius:2px;font-size:0.76rem}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>DATA PLUS</h1>
+  <p>အိမ်မှ Offline Catalog ကြည့်ရှုရန် သင့်အမည်ကို ထည့်သွင်းပါ</p>
+  <div id="errBox" class="err"></div>
+  <label for="nameInp">အမည်</label>
+  <input id="nameInp" type="text" placeholder="ဥပမာ - Mg Mg" autocomplete="name">
+  <button type="button" id="goBtn">ဆက်သွားမည်</button>
+</div>
+<script>
+(function(){
+  var inp = document.getElementById('nameInp');
+  var btn = document.getElementById('goBtn');
+  var err = document.getElementById('errBox');
+  function getDevId(){
+    var d = localStorage.getItem('dp_device_id');
+    if (!d || d.indexOf('dev_') === 0) {
+      d = 'DEV_' + Math.random().toString(36).substring(2, 10).toUpperCase();
+      localStorage.setItem('dp_device_id', d);
+    }
+    return d;
+  }
+  function submitName(){
+    var n = (inp.value || '').trim();
+    var u = n.toUpperCase();
+    if (!n || u === 'GUEST' || u === 'CUSTOMER' || u === 'UNKNOWN' || u === 'NULL' || u === 'UNDEFINED') {
+      err.style.display = 'block';
+      err.textContent = 'သင့်အမည်အမှန်ကို ထည့်သွင်းပါ';
+      return;
+    }
+    err.style.display = 'none';
+    btn.disabled = true;
+    localStorage.setItem('dp_user_name', n);
+    var devId = getDevId();
+    fetch('/api/user/sync_device', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: devId, name: n })
+    }).catch(function(){}).finally(function(){
+      window.location.href = '/';
+    });
+  }
+  btn.addEventListener('click', submitName);
+  inp.addEventListener('keypress', function(e){ if (e.key === 'Enter') submitName(); });
+  try {
+    var saved = (localStorage.getItem('dp_user_name') || '').trim();
+    if (saved && saved.toUpperCase() !== 'GUEST' && saved.toUpperCase() !== 'CUSTOMER') {
+      inp.value = saved;
+    }
+  } catch(e){}
+})();
+</script>
+</body>
+</html>''';
+    request.response.statusCode = 200;
+    request.response.headers.set('Content-Type', 'text/html; charset=utf-8');
+    request.response.write(_injectOfflineBanner(html, includeVpsBanner: true));
+    await request.response.close();
+  }
+
   Future<void> _handleMutationRequest(HttpRequest request) async {
     final path = request.uri.path;
     final bodyBytes = await _readAllBytes(request);
@@ -1618,17 +1785,18 @@ class OfflineCacheService {
       } catch (_) {}
     }
 
+    // Save user name both online and offline so new home users can enter & proceed
+    if (path == '/api/user/sync_device' ||
+        path == '/api/user/identify' ||
+        path == '/api/user/update_name') {
+      final incomingName = (payload['name'] ?? '').toString().trim();
+      if (!_isInvalidUserName(incomingName)) {
+        await _saveUserName(incomingName);
+      }
+    }
+
     final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
-      // Online ဖြစ်နေချိန်မှသာ User Name အသစ်ကို သိမ်းဆည်းခွင့်ပြုမည်
-      if (path == '/api/user/sync_device' ||
-          path == '/api/user/identify' ||
-          path == '/api/user/update_name') {
-        final incomingName = (payload['name'] ?? '').toString().trim();
-        if (!_isInvalidUserName(incomingName)) {
-          await _saveUserName(incomingName);
-        }
-      }
 
       if (path.startsWith('/api/cart/') && path != '/api/cart/clear') {
         await _flushOfflineCartToServer(host);
