@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:android_intent_plus/android_intent.dart';
+import 'package:android_intent_plus/flag.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -227,6 +229,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     with WidgetsBindingObserver {
   final DownloadEngine _engine = DownloadEngine();
   final WebPortalController _webController = WebPortalController();
+  final WebPortalController _cartController = WebPortalController();
   final ValueNotifier<int> _watchHomeResetTrigger = ValueNotifier<int>(0);
   int _currentIndex = 0;
   bool _directApkDialogOpen = false;
@@ -275,8 +278,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     if (clamped == 0) {
       _webController.navigateTo('/');
     } else if (clamped == 1) {
-      _webController.navigateTo('/cart');
-      _webController.refreshStorage();
+      _cartController.navigateTo('/cart');
+      _cartController.refreshStorage();
     } else if (clamped == 3 && resetWatchHome) {
       _watchHomeResetTrigger.value++;
     }
@@ -535,11 +538,18 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
             children: [
               WebPortalScreen(
                 controller: _webController,
+                initialRoute: '/',
                 onTabChangeRequested: (index) => _selectTab(index),
                 onOpenSettingRequested: () => _selectTab(4),
                 onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
               ),
-              const SizedBox.shrink(),
+              WebPortalScreen(
+                controller: _cartController,
+                initialRoute: '/cart',
+                onTabChangeRequested: (index) => _selectTab(index),
+                onOpenSettingRequested: () => _selectTab(4),
+                onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
+              ),
               DownloaderScreen(
                 mode: DownloaderTabMode.queue,
                 isActiveTab: _currentIndex == 2,
@@ -1988,6 +1998,122 @@ class _NativeSettingScreenState extends State<_NativeSettingScreen> {
                   title: const Text('Update စစ်မည်', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14)),
                   subtitle: const Text('ဆိုင် Server ဗားရှင်းအသစ် စစ်ဆေးရန်', style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
                   trailing: const Icon(Icons.chevron_right_rounded, color: Color(0xFFA1A1AA)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141419),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: const Color(0xFF27272A)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Developer Mode & USB Debugging',
+                  style: TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 3),
+                const Text(
+                  'ဖွင့်ရန် အဆင့် (၂) ဆင့်:',
+                  style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 11.5),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF1F6FEB),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                        ),
+                        onPressed: () async {
+                          bool opened = false;
+                          try {
+                            const miuiIntent = AndroidIntent(
+                              action: 'android.intent.action.MAIN',
+                              package: 'com.android.settings',
+                              componentName: 'com.android.settings.Settings\$MyDeviceInfoActivity',
+                              flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
+                            );
+                            if (await miuiIntent.canResolveActivity() == true) {
+                              await miuiIntent.launch();
+                              opened = true;
+                            }
+                          } catch (_) {}
+                          if (!opened) {
+                            try {
+                              const infoIntent = AndroidIntent(
+                                action: 'android.settings.DEVICE_INFO_SETTINGS',
+                                flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
+                              );
+                              await infoIntent.launch();
+                              opened = true;
+                            } catch (_) {}
+                          }
+                          if (!opened) {
+                            try {
+                              const settingsIntent = AndroidIntent(
+                                action: 'android.settings.SETTINGS',
+                                flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
+                              );
+                              await settingsIntent.launch();
+                            } catch (_) {}
+                          }
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text("ℹ️ 'My device' > 'Detailed info and specs' ထဲမှ 'OS version' ကို ၇ ချက် နှိပ်ပါ"),
+                                duration: Duration(seconds: 4),
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.phone_android, size: 15, color: Colors.white),
+                        label: const Text('၁။ My device', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF238636),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                        ),
+                        onPressed: () async {
+                          try {
+                            const devIntent = AndroidIntent(
+                              action: 'android.settings.APPLICATION_DEVELOPMENT_SETTINGS',
+                              flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
+                            );
+                            await devIntent.launch();
+                          } catch (_) {
+                            const settingsIntent = AndroidIntent(
+                              action: 'android.settings.SETTINGS',
+                              flags: <int>[Flag.FLAG_ACTIVITY_NEW_TASK],
+                            );
+                            await settingsIntent.launch();
+                          }
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text("⚡ Developer Options ထဲမှ 'USB debugging' ကို On ပေးပါ"),
+                                duration: Duration(seconds: 3),
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.adb_rounded, size: 15, color: Colors.white),
+                        label: const Text('၂။ USB Debug', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
