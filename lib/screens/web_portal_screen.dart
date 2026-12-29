@@ -28,6 +28,7 @@ class WebPortalScreen extends StatefulWidget {
   final VoidCallback? onOpenSettingRequested;
   final ValueChanged<int>? onCartCountChanged;
   final WebPortalController? controller;
+  final String initialRoute;
 
   const WebPortalScreen({
     super.key,
@@ -35,6 +36,7 @@ class WebPortalScreen extends StatefulWidget {
     this.onOpenSettingRequested,
     this.onCartCountChanged,
     this.controller,
+    this.initialRoute = '/',
   });
 
   @override
@@ -118,7 +120,8 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     });
 
     await OfflineCacheService.instance.init();
-    _controller.loadRequest(Uri.parse('${OfflineCacheService.instance.localBaseUrl}/'));
+    final route = widget.initialRoute.startsWith('/') ? widget.initialRoute : '/${widget.initialRoute}';
+    _controller.loadRequest(Uri.parse('${OfflineCacheService.instance.localBaseUrl}$route'));
   }
 
   Future<void> _applyOfflineUiStateToWeb(bool isOffline) async {
