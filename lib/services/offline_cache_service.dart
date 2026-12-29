@@ -76,6 +76,7 @@ class OfflineCacheService {
   String _vpsPackUrl = _defaultVpsPackUrl;
   String _vpsMetaUrl = _defaultVpsMetaUrl;
   String _vpsApkUrl = _defaultVpsApkUrl;
+  DateTime _preferVpsApkUntil = DateTime.fromMillisecondsSinceEpoch(0);
   String _installedPackVersion = '';
   int _installedPackSize = 0;
   String _installedPackSha256 = '';
@@ -1429,6 +1430,21 @@ class OfflineCacheService {
       return;
     }
 
+    if (path == '/__apk_prefer_vps') {
+      await _loadVpsPrefs();
+      _preferVpsApkUntil = DateTime.now().add(const Duration(seconds: 25));
+      request.response.headers.contentType = ContentType.json;
+      request.response.headers.set('Cache-Control', 'no-store');
+      request.response.write(jsonEncode({
+        'ok': true,
+        'vps_proxy': true,
+        'url': '/dataplus.apk',
+        'vps_url': _vpsApkUrl,
+      }));
+      await request.response.close();
+      return;
+    }
+
     if (path == '/__vps_update_status') {
       request.response.headers.contentType = ContentType.json;
       request.response.headers.set('Cache-Control', 'no-store');
@@ -1597,6 +1613,7 @@ class OfflineCacheService {
         respMs: 2000,
       );
       if (lanOk) {
+        _preferVpsApkUntil = DateTime.fromMillisecondsSinceEpoch(0);
         request.response.write(jsonEncode({
           'source': 'lan',
           'url': '/dataplus.apk',
@@ -1615,10 +1632,11 @@ class OfflineCacheService {
         respMs: 6000,
       );
       if (vpsOk) {
+        _preferVpsApkUntil = DateTime.now().add(const Duration(seconds: 25));
         request.response.write(jsonEncode({
           'source': 'vps',
-          'url': _vpsApkUrl,
-          'proxy_url': '/dataplus.apk?src=vps',
+          'url': '/dataplus.apk',
+          'proxy_url': '/dataplus.apk',
           'vps_url': _vpsApkUrl,
         }));
         await request.response.close();
@@ -1636,7 +1654,8 @@ class OfflineCacheService {
 
   Future<void> _handleApkDownloadWithFallback(HttpRequest request) async {
     await _loadVpsPrefs();
-    final bool skipLan = request.uri.queryParameters['src'] == 'vps';
+    final bool skipLan = request.uri.queryParameters['src'] == 'vps' ||
+        DateTime.now().isBefore(_preferVpsApkUntil);
     final bool isHeadReq = request.method == 'HEAD';
     const String apkDisposition = "attachment; filename=\"dataplus.apk\"; filename*=UTF-8''dataplus.apk";
 
