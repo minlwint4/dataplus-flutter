@@ -271,7 +271,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   }
 
   void _selectTab(int index, {bool syncEngine = true, bool resetWatchHome = false}) {
-    final clamped = index.clamp(0, 4);
+    final clamped = index.clamp(0, 3);
     if (_currentIndex != clamped) {
       setState(() => _currentIndex = clamped);
     }
@@ -280,8 +280,11 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     } else if (clamped == 1) {
       _cartController.navigateTo('/cart');
       _cartController.refreshStorage();
-    } else if (clamped == 3 && resetWatchHome) {
-      _watchHomeResetTrigger.value++;
+    } else if (clamped == 3) {
+      if (resetWatchHome) {
+        _watchHomeResetTrigger.value++;
+      }
+      _engine.updateStorageInfo();
     }
     if (syncEngine) {
       if (clamped == 2 && _engine.activeTab.value != 'Queue') {
@@ -296,6 +299,27 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     if (!mounted) return;
     setState(() => _currentIndex = 0);
     _webController.navigateTo('/profile');
+  }
+
+  void _openSettingSheet(BuildContext ctx) {
+    if (!mounted) return;
+    showModalBottomSheet<void>(
+      context: ctx,
+      backgroundColor: const Color(0xFF09090B),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
+      ),
+      builder: (sheetCtx) => FractionallySizedBox(
+        heightFactor: 0.86,
+        child: _NativeSettingScreen(
+          onOpenProfile: () {
+            Navigator.pop(sheetCtx);
+            _openProfileInWebView();
+          },
+        ),
+      ),
+    );
   }
 
   void _onConnectivityChanged() {
@@ -478,18 +502,17 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                 size: 15.0,
                 color: isSelected ? activeAccent : const Color(0xFF71717A),
               ),
-              const SizedBox(width: 4.5),
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.2,
-                    letterSpacing: 0.15,
-                    fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
-                    color: isSelected ? activeTextColor : const Color(0xFF71717A),
-                  ),
+              const SizedBox(width: 3),
+              Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.visible,
+                style: TextStyle(
+                  fontSize: 10.2,
+                  letterSpacing: 0.0,
+                  fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
+                  color: isSelected ? activeTextColor : const Color(0xFF71717A),
                 ),
               ),
               if (badgeCount > 0) ...[
@@ -540,27 +563,26 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                 controller: _webController,
                 initialRoute: '/',
                 onTabChangeRequested: (index) => _selectTab(index),
-                onOpenSettingRequested: () => _selectTab(4),
+                onOpenSettingRequested: () => _openSettingSheet(context),
                 onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
               ),
               WebPortalScreen(
                 controller: _cartController,
                 initialRoute: '/cart',
                 onTabChangeRequested: (index) => _selectTab(index),
-                onOpenSettingRequested: () => _selectTab(4),
+                onOpenSettingRequested: () => _openSettingSheet(context),
                 onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
               ),
               DownloaderScreen(
                 mode: DownloaderTabMode.queue,
                 isActiveTab: _currentIndex == 2,
+                onOpenSetting: () => _openSettingSheet(context),
               ),
               DownloaderScreen(
                 mode: DownloaderTabMode.watch,
                 isActiveTab: _currentIndex == 3,
                 resetToHomeNotifier: _watchHomeResetTrigger,
-              ),
-              _NativeSettingScreen(
-                onOpenProfile: _openProfileInWebView,
+                onOpenSetting: () => _openSettingSheet(context),
               ),
             ],
           ),
@@ -623,15 +645,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                         badgeColor: const Color(0xFF38BDF8),
                         showRightDivider: false,
                       ),
-                      _buildNavTabItem(
-                        index: 4,
-                        icon: Icons.settings_outlined,
-                        activeIcon: Icons.settings_rounded,
-                        label: 'SETTING',
-                        activeAccent: const Color(0xFFF59E0B),
-                        activeTextColor: const Color(0xFFFEF3C7),
-                        showRightDivider: false,
-                      ),
+
                     ],
                   ),
                 );
