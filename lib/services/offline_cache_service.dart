@@ -1141,16 +1141,22 @@ class OfflineCacheService {
         return id;
       }
     } catch (_) {}
-    try {
-      final f = File('$_hiddenSystemDir/device_id.txt');
-      if (await f.exists()) {
-        final fId = (await f.readAsString()).trim();
-        if (fId.isNotEmpty) {
-          _cachedDeviceId = fId;
-          return fId;
+    for (final path in const [
+      '$_hiddenSystemDir/device_id.txt',
+      '/storage/emulated/0/Download/DataPlus/device_id.txt',
+      '$_hiddenSystemDir/.device_id',
+    ]) {
+      try {
+        final f = File(path);
+        if (await f.exists()) {
+          final fId = (await f.readAsString()).trim();
+          if (fId.isNotEmpty) {
+            _cachedDeviceId = fId;
+            return fId;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
     return '';
   }
 
@@ -1637,13 +1643,49 @@ class OfflineCacheService {
     if (!_isInvalidUserName(name)) {
       await _saveUserName(name);
     }
-    if (devId.isNotEmpty) {
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('device_id', devId);
-        _cachedDeviceId = devId;
-      } catch (_) {}
-    }
+    // Never overwrite the phone's persistent device_id (used for 4KB XOR video key derivation)
+    // with a WebView/POST device_id (such as DEV_XXXXXXXX).
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      String existingId = (prefs.getString('device_id') ?? '').trim();
+      bool fileBlockedOrExists = false;
+
+      if (existingId.isEmpty) {
+        for (final path in const [
+          '$_hiddenSystemDir/device_id.txt',
+          '/storage/emulated/0/Download/DataPlus/device_id.txt',
+          '$_hiddenSystemDir/.device_id',
+        ]) {
+          try {
+            final f = File(path);
+            if (await f.exists()) {
+              fileBlockedOrExists = true;
+              final fId = (await f.readAsString()).trim();
+              if (fId.isNotEmpty) {
+                existingId = fId;
+                break;
+              }
+            }
+          } catch (_) {
+            fileBlockedOrExists = true;
+          }
+        }
+      }
+
+      if (existingId.isNotEmpty) {
+        if ((prefs.getString('device_id') ?? '').trim().isEmpty) {
+          await prefs.setString('device_id', existingId);
+        }
+        _cachedDeviceId = existingId;
+      } else if (!fileBlockedOrExists && devId.isNotEmpty) {
+        final lowerDev = devId.toLowerCase();
+        final isWebTempId = lowerDev.startsWith('dev_');
+        if (!isWebTempId) {
+          await prefs.setString('device_id', devId);
+          _cachedDeviceId = devId;
+        }
+      }
+    } catch (_) {}
 
     final host = _isOnline ? _activeUpstreamHost : null;
     if (host != null) {
@@ -1725,6 +1767,11 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
   var btn = document.getElementById('goBtn');
   var err = document.getElementById('errBox');
   function getDevId(){
+    if (window.DP_DEVICE_ID && String(window.DP_DEVICE_ID).trim()) {
+      var appId = String(window.DP_DEVICE_ID).trim();
+      try { localStorage.setItem('dp_device_id', appId); } catch(e) {}
+      return appId;
+    }
     var d = localStorage.getItem('dp_device_id');
     if (!d || d.indexOf('dev_') === 0) {
       d = 'DEV_' + Math.random().toString(36).substring(2, 10).toUpperCase();
@@ -1764,9 +1811,15 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 </script>
 </body>
 </html>''';
+    final appDevId = await _getDeviceIdFast();
+    String finalHtml = html;
+    if (appDevId.isNotEmpty) {
+      final devScript = '<script>window.DP_DEVICE_ID = ${jsonEncode(appDevId)};</script>';
+      finalHtml = finalHtml.replaceFirst('<script>', '$devScript<script>');
+    }
     request.response.statusCode = 200;
     request.response.headers.set('Content-Type', 'text/html; charset=utf-8');
-    request.response.write(_injectOfflineBanner(html, includeVpsBanner: true));
+    request.response.write(_injectOfflineBanner(finalHtml, includeVpsBanner: true));
     await request.response.close();
   }
 
