@@ -19,12 +19,14 @@ class DownloaderScreen extends StatefulWidget {
   final DownloaderTabMode mode;
   final bool isActiveTab;
   final ValueListenable<int>? resetToHomeNotifier;
+  final VoidCallback? onOpenSetting;
 
   const DownloaderScreen({
     super.key,
     this.mode = DownloaderTabMode.queue,
     this.isActiveTab = true,
     this.resetToHomeNotifier,
+    this.onOpenSetting,
   });
 
   static String? pendingCustomerName;
@@ -1645,6 +1647,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     ),
                   ],
                   const Spacer(),
+                  IconButton(
+                    icon: const Icon(Icons.settings_rounded, color: Color(0xFFF59E0B), size: 21),
+                    onPressed: widget.onOpenSetting ?? _showStorageSettingDialog,
+                    tooltip: "SETTING",
+                    padding: const EdgeInsets.all(5),
+                    constraints: const BoxConstraints(),
+                  ),
                   PopupMenuButton<String>(
                     icon: const Icon(Icons.more_vert_rounded, color: Color(0xFFC9D1D9), size: 22),
                     color: const Color(0xFF1E232B),
@@ -2630,6 +2639,13 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                   ),
                 ],
                 const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.settings_rounded, color: Color(0xFFF59E0B), size: 21),
+                  onPressed: widget.onOpenSetting ?? _showStorageSettingDialog,
+                  tooltip: "SETTING",
+                  padding: const EdgeInsets.all(5),
+                  constraints: const BoxConstraints(),
+                ),
                 if (allFinishedCount > 0)
                   IconButton(
                     icon: Icon(
