@@ -982,6 +982,8 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
             widget.onCartCountChanged?.call(count < 0 ? 0 : count);
           } else if (msg == 'open_setting') {
             widget.onOpenSettingRequested?.call();
+          } else if (msg == 'open_queue') {
+            widget.onTabChangeRequested?.call(2);
           }
         },
       )
@@ -1396,7 +1398,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
         );
       }
 
-      widget.onTabChangeRequested?.call(1);
+      widget.onTabChangeRequested?.call(2);
     }
   }
 
