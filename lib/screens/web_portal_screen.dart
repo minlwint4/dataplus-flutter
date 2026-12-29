@@ -1062,13 +1062,55 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
                           } else {
                             el.appendChild(badge);
                           }
+                          if (!document.getElementById('dpHomeSettingGear') && window.DataPlusNavBridge) {
+                            var gearBtn = document.createElement('button');
+                            gearBtn.id = 'dpHomeSettingGear';
+                            gearBtn.type = 'button';
+                            gearBtn.title = 'SETTING';
+                            gearBtn.setAttribute('aria-label', 'SETTING');
+                            gearBtn.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
+                            gearBtn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;margin-left:6px;border-radius:3px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.65);color:#fbbf24;cursor:pointer;vertical-align:middle;padding:0;flex-shrink:0;';
+                            gearBtn.onclick = function(ev) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              try { window.DataPlusNavBridge.postMessage('open_setting'); } catch(e) {}
+                            };
+                            if (badge.parentNode) {
+                              badge.parentNode.insertBefore(gearBtn, badge.nextSibling);
+                            }
+                          }
                           break;
                         }
                       }
                     }
                   }
+                  function injectCartSettingGear() {
+                    if (document.getElementById('dpCartSettingGear') || !window.DataPlusNavBridge) return;
+                    var btns = document.querySelectorAll('button, a');
+                    for (var i = 0; i < btns.length; i++) {
+                      var b = btns[i];
+                      var t = (b.innerText || b.textContent || '').trim();
+                      if (t.indexOf('တောင်းဆိုရန်') !== -1 && b.parentNode) {
+                        var g = document.createElement('button');
+                        g.id = 'dpCartSettingGear';
+                        g.type = 'button';
+                        g.title = 'SETTING';
+                        g.setAttribute('aria-label', 'SETTING');
+                        g.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
+                        g.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;margin-right:4px;border-radius:2px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.65);color:#fbbf24;cursor:pointer;padding:0;flex-shrink:0;';
+                        g.onclick = function(ev) {
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          try { window.DataPlusNavBridge.postMessage('open_setting'); } catch(e) {}
+                        };
+                        b.parentNode.insertBefore(g, b);
+                        break;
+                      }
+                    }
+                  }
                   injectHeaderVersion();
-                  setTimeout(injectHeaderVersion, 250);
+                  injectCartSettingGear();
+                  setTimeout(function(){ injectHeaderVersion(); injectCartSettingGear(); }, 250);
                 })();
 
                 if (devId && devId !== '') {
@@ -1474,27 +1516,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           child: Stack(
             children: [
               WebViewWidget(controller: _controller),
-              if (widget.onOpenSettingRequested != null)
-                Positioned(
-                  top: 6,
-                  right: 6,
-                  child: Material(
-                    color: const Color(0xCC141419),
-                    borderRadius: BorderRadius.circular(18),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(18),
-                      onTap: widget.onOpenSettingRequested,
-                      child: Container(
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(18),
-                          border: Border.all(color: const Color(0xFFF59E0B).withOpacity(0.75)),
-                        ),
-                        child: const Icon(Icons.settings_rounded, color: Color(0xFFF59E0B), size: 18),
-                      ),
-                    ),
-                  ),
-                ),
+
               if (_isLoading)
                 const Center(
                   child: CircularProgressIndicator(color: Color(0xFF00E676)),
