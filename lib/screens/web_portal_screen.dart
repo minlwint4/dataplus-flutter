@@ -1474,6 +1474,27 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           child: Stack(
             children: [
               WebViewWidget(controller: _controller),
+              if (widget.onOpenSettingRequested != null)
+                Positioned(
+                  top: 6,
+                  right: 6,
+                  child: Material(
+                    color: const Color(0xCC141419),
+                    borderRadius: BorderRadius.circular(18),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(18),
+                      onTap: widget.onOpenSettingRequested,
+                      child: Container(
+                        padding: const EdgeInsets.all(6),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(color: const Color(0xFFF59E0B).withOpacity(0.75)),
+                        ),
+                        child: const Icon(Icons.settings_rounded, color: Color(0xFFF59E0B), size: 18),
+                      ),
+                    ),
+                  ),
+                ),
               if (_isLoading)
                 const Center(
                   child: CircularProgressIndicator(color: Color(0xFF00E676)),
