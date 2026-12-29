@@ -227,12 +227,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   final DownloadEngine _engine = DownloadEngine();
   final ValueNotifier<int> _watchHomeResetTrigger = ValueNotifier<int>(0);
   int _currentIndex = 0;
+  bool _directApkDialogOpen = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
+    OfflineCacheService.instance.directApkDownloadTrigger.addListener(_onDirectApkDownloadRequested);
     _engine.activeTab.addListener(_onEngineTabChanged);
     _syncPersistentUser();
 
@@ -247,6 +249,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   void dispose() {
     _engine.activeTab.removeListener(_onEngineTabChanged);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
+    OfflineCacheService.instance.directApkDownloadTrigger.removeListener(_onDirectApkDownloadRequested);
     _watchHomeResetTrigger.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -283,6 +286,19 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     if (OfflineCacheService.instance.onlineNotifier.value && mounted) {
       MainNavigationScreen.checkLocalServerUpdate(context, isManual: false);
     }
+  }
+
+  void _onDirectApkDownloadRequested() {
+    if (!mounted || _directApkDialogOpen) return;
+    if (MainNavigationScreen.forcedUpdateNotifier.value != null) return;
+    _directApkDialogOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const _DirectApkDownloadDialog(),
+    ).whenComplete(() {
+      _directApkDialogOpen = false;
+    });
   }
 
   @override
@@ -883,6 +899,10 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
     } catch (_) {
       candidateUrls.add(widget.info.apkUrl);
     }
+    final vpsApk = OfflineCacheService.instance.vpsApkUrl.trim();
+    if (vpsApk.isNotEmpty && !candidateUrls.contains(vpsApk)) {
+      candidateUrls.add(vpsApk);
+    }
 
     bool downloadOk = false;
     final saveDir = Directory(_saveDirPath);
@@ -1232,6 +1252,540 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
                   ),
                 ),
               ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+// ============================================================================
+// 📥 DIRECT IN-APP APK DOWNLOAD & AUTO-INSTALL DIALOG
+//    Bypasses the Downloader Queue tab completely. Tries Shop LAN first, then
+//    automatically falls back to the VPS Share Link when LAN is offline.
+// ============================================================================
+class _DirectApkDownloadDialog extends StatefulWidget {
+  const _DirectApkDownloadDialog();
+
+  @override
+  State<_DirectApkDownloadDialog> createState() => _DirectApkDownloadDialogState();
+}
+
+class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
+  static const String _saveDirPath = '/storage/emulated/0/Download/.Dataplus';
+  static const String _saveApkPath = '/storage/emulated/0/Download/.Dataplus/dataplus_update.apk';
+
+  bool _isDownloading = false;
+  bool _isDone = false;
+  bool _isError = false;
+  bool _canceled = false;
+  double _progress = 0.0;
+  int _downloadedBytes = 0;
+  int _totalBytes = 0;
+  double _speedMbps = 0.0;
+  String _sourceLabel = 'စစ်ဆေးနေသည်...';
+  String _statusText = 'ဆိုင် Server နှင့် VPS ချိတ်ဆက်မှု စစ်ဆေးနေပါသည်...';
+  HttpClient? _activeClient;
+
+  @override
+  void initState() {
+    super.initState();
+    _startAutoDownload();
+  }
+
+  @override
+  void dispose() {
+    _canceled = true;
+    try {
+      _activeClient?.close(force: true);
+    } catch (_) {}
+    _activeClient = null;
+    super.dispose();
+  }
+
+  String _fmtMB(int bytes) {
+    if (bytes <= 0) return '0.0 MB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Future<bool> _isApkFileValid(File f) async {
+    try {
+      if (!await f.exists()) return false;
+      final len = await f.length();
+      if (len < 512 * 1024) return false;
+      final raf = await f.open();
+      final header = await raf.read(2);
+      await raf.close();
+      return header.length == 2 && header[0] == 0x50 && header[1] == 0x4B; // 'PK'
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String?> _findFastLanApkUrl() async {
+    final activeHost = OfflineCacheService.instance.activeUpstreamHost;
+    final hosts = <String>[
+      if (activeHost != null && activeHost.isNotEmpty) activeHost,
+      '10.10.10.10',
+      '127.0.0.1',
+      '192.168.1.50',
+    ].toSet().toList();
+
+    Future<String?> probeHost(String host) async {
+      HttpClient? c;
+      try {
+        c = HttpClient()..connectionTimeout = const Duration(milliseconds: 1100);
+        final uri = Uri.parse('http://$host:1000/dataplus.apk');
+        final req = await c.getUrl(uri);
+        req.headers.set('Range', 'bytes=0-0');
+        req.headers.set('Cache-Control', 'no-cache');
+        final resp = await req.close().timeout(const Duration(milliseconds: 1700));
+        final code = resp.statusCode;
+        try {
+          await resp.drain().timeout(const Duration(milliseconds: 300));
+        } catch (_) {}
+        c.close(force: true);
+        if (code == HttpStatus.ok || code == HttpStatus.partialContent) {
+          return uri.toString();
+        }
+      } catch (_) {
+        try {
+          c?.close(force: true);
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    // If OfflineCacheService already knows LAN is live, check that host immediately
+    if (OfflineCacheService.instance.isOnline && activeHost != null && activeHost.isNotEmpty) {
+      final hit = await probeHost(activeHost);
+      if (hit != null) return hit;
+    }
+
+    // Otherwise probe all LAN candidates in parallel (~1.7s worst case when server is off)
+    final results = await Future.wait(hosts.map(probeHost));
+    for (final hit in results) {
+      if (hit != null) return hit;
+    }
+    return null;
+  }
+
+  Future<bool> _downloadFromUrl(String url, {required bool isVps}) async {
+    final saveDir = Directory(_saveDirPath);
+    try {
+      if (!await saveDir.exists()) {
+        await saveDir.create(recursive: true);
+      }
+    } catch (_) {}
+
+    final tmpFile = File('$_saveApkPath.tmp');
+    final finalFile = File(_saveApkPath);
+    HttpClient? client;
+    IOSink? sink;
+
+    try {
+      if (await tmpFile.exists()) {
+        try {
+          await tmpFile.delete();
+        } catch (_) {}
+      }
+
+      if (mounted && !_canceled) {
+        setState(() {
+          _sourceLabel = isVps ? '🌐 VPS Online' : '🏠 Shop LAN';
+          _statusText = isVps
+              ? 'Server ပိတ်ထားသဖြင့် VPS မှ dataplus.apk ဒေါင်းနေပါသည်...'
+              : 'ဆိုင် Server (LAN) မှ dataplus.apk ဒေါင်းနေပါသည်...';
+          _progress = 0.0;
+          _downloadedBytes = 0;
+          _totalBytes = 0;
+          _speedMbps = 0.0;
+        });
+      }
+
+      client = HttpClient()
+        ..connectionTimeout = Duration(seconds: isVps ? 10 : 3)
+        ..idleTimeout = const Duration(seconds: 20);
+      _activeClient = client;
+
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set('Cache-Control', 'no-cache');
+      final resp = await req.close().timeout(Duration(seconds: isVps ? 20 : 8));
+
+      if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
+        await resp.drain();
+        client.close(force: true);
+        if (identical(_activeClient, client)) _activeClient = null;
+        return false;
+      }
+
+      final int total = resp.contentLength > 0 ? resp.contentLength : 0;
+      sink = tmpFile.openWrite();
+      int downloaded = 0;
+      int bytesSinceTick = 0;
+      double smoothMbps = 0.0;
+      DateTime lastSpeedAt = DateTime.now();
+      DateTime lastUiAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+      await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
+        if (_canceled || !mounted) {
+          await sink.close();
+          sink = null;
+          client.close(force: true);
+          if (identical(_activeClient, client)) _activeClient = null;
+          try {
+            if (await tmpFile.exists()) await tmpFile.delete();
+          } catch (_) {}
+          return false;
+        }
+
+        sink.add(chunk);
+        downloaded += chunk.length;
+        bytesSinceTick += chunk.length;
+
+        final now = DateTime.now();
+        final dtSec = now.difference(lastSpeedAt).inMilliseconds / 1000.0;
+        if (dtSec >= 0.4) {
+          final inst = (bytesSinceTick / (1024 * 1024)) / dtSec;
+          smoothMbps = smoothMbps <= 0 ? inst : (smoothMbps * 0.45 + inst * 0.55);
+          bytesSinceTick = 0;
+          lastSpeedAt = now;
+        }
+
+        if (now.difference(lastUiAt) >= const Duration(milliseconds: 200) && mounted) {
+          lastUiAt = now;
+          setState(() {
+            _downloadedBytes = downloaded;
+            _totalBytes = total;
+            _speedMbps = smoothMbps;
+            if (total > 0) {
+              _progress = (downloaded / total).clamp(0.0, 0.99);
+            }
+          });
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      client.close();
+      if (identical(_activeClient, client)) _activeClient = null;
+
+      final bool sizeOk = total <= 0 || downloaded == total;
+      if (sizeOk && await _isApkFileValid(tmpFile)) {
+        if (await finalFile.exists()) {
+          try {
+            await finalFile.delete();
+          } catch (_) {}
+        }
+        await tmpFile.rename(finalFile.path);
+        if (mounted) {
+          setState(() {
+            _downloadedBytes = downloaded;
+            _totalBytes = total > 0 ? total : downloaded;
+            _progress = 1.0;
+            _speedMbps = 0.0;
+          });
+        }
+        return true;
+      }
+
+      try {
+        if (await tmpFile.exists()) await tmpFile.delete();
+      } catch (_) {}
+      return false;
+    } catch (_) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+      if (identical(_activeClient, client)) _activeClient = null;
+      try {
+        if (await tmpFile.exists()) await tmpFile.delete();
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  Future<void> _launchInstaller() async {
+    final apkFile = File(_saveApkPath);
+    if (!await _isApkFileValid(apkFile)) {
+      if (mounted) {
+        setState(() {
+          _isError = true;
+          _statusText = '⚠️ APK ဖိုင် မပြည့်စုံပါ — ပြန်လည်ဒေါင်းလုဒ်ဆွဲပေးပါ။';
+        });
+      }
+      return;
+    }
+
+    if (Platform.isAndroid) {
+      try {
+        if (!await Permission.requestInstallPackages.isGranted) {
+          await Permission.requestInstallPackages.request();
+        }
+      } catch (_) {}
+    }
+
+    bool launched = false;
+    try {
+      const channel = MethodChannel('com.dataplus/storage');
+      await channel.invokeMethod('openFile', {
+        'path': _saveApkPath,
+        'mimeType': 'application/vnd.android.package-archive',
+      });
+      launched = true;
+    } catch (_) {
+      try {
+        final res = await OpenFilex.open(
+          _saveApkPath,
+          type: 'application/vnd.android.package-archive',
+        );
+        launched = res.type == ResultType.done;
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      setState(() {
+        _isError = !launched;
+        _statusText = launched
+            ? '✅ ဒေါင်းလုဒ်ပြီးပါပြီ — Install မျက်နှာပြင် ဖွင့်ပေးနေပါသည်...'
+            : '⚠️ Installer ဖွင့်မရပါ — "Install unknown apps" ခွင့်ပြုပြီး "Install ဖွင့်မည်" ကို ထပ်နှိပ်ပါ။';
+      });
+    }
+  }
+
+  Future<void> _startAutoDownload() async {
+    if (_isDownloading) return;
+    _canceled = false;
+    setState(() {
+      _isDownloading = true;
+      _isDone = false;
+      _isError = false;
+      _progress = 0.0;
+      _downloadedBytes = 0;
+      _totalBytes = 0;
+      _speedMbps = 0.0;
+      _sourceLabel = 'စစ်ဆေးနေသည်...';
+      _statusText = 'ဆိုင် Server နှင့် ချိတ်ဆက်မှု စစ်ဆေးနေပါသည်...';
+    });
+
+    bool ok = false;
+
+    // 1. Try Shop LAN first
+    final lanUrl = await _findFastLanApkUrl();
+    if (_canceled || !mounted) return;
+    if (lanUrl != null) {
+      ok = await _downloadFromUrl(lanUrl, isVps: false);
+    }
+
+    // 2. Automatically fall back to VPS share link when LAN server is off/unreachable
+    if (!ok && !_canceled && mounted) {
+      final vpsUrl = OfflineCacheService.instance.vpsApkUrl.trim();
+      if (vpsUrl.isNotEmpty) {
+        ok = await _downloadFromUrl(vpsUrl, isVps: true);
+      }
+    }
+
+    if (_canceled || !mounted) return;
+
+    setState(() {
+      _isDownloading = false;
+      _isDone = ok;
+      _isError = !ok;
+      if (!ok) {
+        _sourceLabel = 'ချိတ်ဆက်မရပါ';
+        _statusText =
+            '❌ ဆိုင် Server ပိတ်ထားပြီး အင်တာနက်လိုင်းလည်း ချိတ်ဆက်မရပါ — Wi-Fi / SIM Data စစ်ဆေးပြီး ပြန်စမ်းပါ။';
+      }
+    });
+
+    if (ok) {
+      await Future.delayed(const Duration(milliseconds: 250));
+      if (mounted && !_canceled) {
+        await _launchInstaller();
+      }
+    }
+  }
+
+  void _cancelAndClose() {
+    _canceled = true;
+    try {
+      _activeClient?.close(force: true);
+    } catch (_) {}
+    _activeClient = null;
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pct = (_progress * 100).clamp(0, 100).round();
+    final sizeLine = _totalBytes > 0
+        ? '${_fmtMB(_downloadedBytes)} / ${_fmtMB(_totalBytes)}'
+        : (_downloadedBytes > 0 ? _fmtMB(_downloadedBytes) : '');
+    final speedPart = _speedMbps >= 0.05 ? ' • ${_speedMbps.toStringAsFixed(2)} MB/s' : '';
+
+    return PopScope(
+      canPop: !_isDownloading,
+      child: Dialog(
+        backgroundColor: const Color(0xFF141419),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(4),
+          side: BorderSide(
+            color: _isError
+                ? const Color(0xFFEF4444)
+                : (_isDone ? const Color(0xFF10B981) : const Color(0xFFF59E0B)),
+            width: 1.2,
+          ),
+        ),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      _isError
+                          ? Icons.error_outline_rounded
+                          : (_isDone
+                              ? Icons.check_circle_rounded
+                              : Icons.android_rounded),
+                      color: _isError
+                          ? const Color(0xFFF87171)
+                          : (_isDone ? const Color(0xFF10B981) : const Color(0xFFF59E0B)),
+                      size: 22,
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'DATA PLUS App (dataplus.apk)',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF09090B),
+                        borderRadius: BorderRadius.circular(2),
+                        border: Border.all(color: const Color(0xFF3F3F46)),
+                      ),
+                      child: Text(
+                        _sourceLabel,
+                        style: const TextStyle(
+                          color: Color(0xFF7DD3FC),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  _statusText,
+                  style: TextStyle(
+                    color: _isError ? const Color(0xFFFCA5A5) : const Color(0xFFD4D4D8),
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+                if (_isDownloading || _isDone) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        '$pct%',
+                        style: const TextStyle(
+                          color: Color(0xFF10B981),
+                          fontSize: 15,
+                          fontWeight: FontWeight.w900,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                      Text(
+                        '$sizeLine$speedPart',
+                        style: const TextStyle(
+                          color: Color(0xFFA1A1AA),
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: (_isDone || _progress > 0) ? _progress : null,
+                      minHeight: 6,
+                      backgroundColor: const Color(0xFF27272A),
+                      color: const Color(0xFF10B981),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    if (_isDownloading)
+                      TextButton(
+                        onPressed: _cancelAndClose,
+                        style: TextButton.styleFrom(
+                          foregroundColor: const Color(0xFFFCA5A5),
+                        ),
+                        child: const Text('ပယ်ဖျက်မည်', style: TextStyle(fontWeight: FontWeight.w700)),
+                      ),
+                    if (!_isDownloading) ...[
+                      TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        style: TextButton.styleFrom(
+                          foregroundColor: const Color(0xFFA1A1AA),
+                        ),
+                        child: const Text('ပိတ်မည်', style: TextStyle(fontWeight: FontWeight.w700)),
+                      ),
+                      const SizedBox(width: 6),
+                      if (_isDone)
+                        ElevatedButton.icon(
+                          onPressed: _launchInstaller,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF10B981),
+                            foregroundColor: const Color(0xFF052E16),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
+                          ),
+                          icon: const Icon(Icons.install_mobile_rounded, size: 16),
+                          label: const Text('Install ဖွင့်မည်', style: TextStyle(fontWeight: FontWeight.w800)),
+                        )
+                      else
+                        ElevatedButton.icon(
+                          onPressed: _startAutoDownload,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFFF59E0B),
+                            foregroundColor: const Color(0xFF09090B),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
+                          ),
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: const Text('ပြန်စမ်းမည်', style: TextStyle(fontWeight: FontWeight.w800)),
+                        ),
+                    ],
+                  ],
+                ),
+              ],
             ),
           ),
         ),
