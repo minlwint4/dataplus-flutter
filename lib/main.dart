@@ -1422,7 +1422,8 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
       }
 
       final int total = resp.contentLength > 0 ? resp.contentLength : 0;
-      sink = tmpFile.openWrite();
+      final IOSink activeSink = tmpFile.openWrite();
+      sink = activeSink;
       int downloaded = 0;
       int bytesSinceTick = 0;
       double smoothMbps = 0.0;
@@ -1431,7 +1432,7 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
 
       await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
         if (_canceled || !mounted) {
-          await sink.close();
+          await activeSink.close();
           sink = null;
           client.close(force: true);
           if (identical(_activeClient, client)) _activeClient = null;
@@ -1441,7 +1442,7 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
           return false;
         }
 
-        sink.add(chunk);
+        activeSink.add(chunk);
         downloaded += chunk.length;
         bytesSinceTick += chunk.length;
 
@@ -1467,8 +1468,8 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
         }
       }
 
-      await sink.flush();
-      await sink.close();
+      await activeSink.flush();
+      await activeSink.close();
       sink = null;
       client.close();
       if (identical(_activeClient, client)) _activeClient = null;
