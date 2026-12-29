@@ -30,6 +30,7 @@ class OfflineCacheService {
       ValueNotifier<CacheSyncUiState>(const CacheSyncUiState.idle());
   final ValueNotifier<VpsCacheUpdateState> vpsUpdateNotifier =
       ValueNotifier<VpsCacheUpdateState>(const VpsCacheUpdateState.idle());
+  final ValueNotifier<int> directApkDownloadTrigger = ValueNotifier<int>(0);
 
   // ☁️ VPS FileBrowser Catalog Update defaults (dynamically synced from Shop PC /api/cache/pack/info)
   static const String _defaultVpsPackUrl = 'https://files.data-plus.win/api/public/dl/0lQqkRqk';
@@ -1420,6 +1421,20 @@ class OfflineCacheService {
         'total': _syncTotalCount,
         'host': _activeUpstreamHost ?? '',
         'vps_apk_url': _vpsApkUrl,
+      }));
+      await request.response.close();
+      return;
+    }
+
+    if (path == '/__apk_direct_download') {
+      await _loadVpsPrefs();
+      directApkDownloadTrigger.value++;
+      request.response.headers.contentType = ContentType.json;
+      request.response.headers.set('Cache-Control', 'no-store');
+      request.response.write(jsonEncode({
+        'ok': true,
+        'native_apk_download': true,
+        'vps_url': _vpsApkUrl,
       }));
       await request.response.close();
       return;
