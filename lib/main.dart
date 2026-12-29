@@ -63,6 +63,7 @@ class MainNavigationScreen extends StatefulWidget {
 
   static final ValueNotifier<ForcedUpdateInfo?> forcedUpdateNotifier =
       ValueNotifier<ForcedUpdateInfo?>(null);
+  static final ValueNotifier<int> cartCountNotifier = ValueNotifier<int>(0);
 
   static const String _prefReqCode = 'forced_update_version_code';
   static const String _prefReqName = 'forced_update_version_name';
@@ -225,6 +226,7 @@ class MainNavigationScreen extends StatefulWidget {
 class _MainNavigationScreenState extends State<MainNavigationScreen>
     with WidgetsBindingObserver {
   final DownloadEngine _engine = DownloadEngine();
+  final WebPortalController _webController = WebPortalController();
   final ValueNotifier<int> _watchHomeResetTrigger = ValueNotifier<int>(0);
   int _currentIndex = 0;
   bool _directApkDialogOpen = false;
@@ -258,28 +260,39 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   void _onEngineTabChanged() {
     if (!mounted) return;
     final target = _engine.activeTab.value;
-    if (target == 'Queue' && _currentIndex != 1) {
-      _selectTab(1, syncEngine: false);
-    } else if (target == 'Finished' && _currentIndex == 1) {
+    if (target == 'Queue' && _currentIndex != 2) {
       _selectTab(2, syncEngine: false);
+    } else if (target == 'Finished' && _currentIndex == 2) {
+      _selectTab(3, syncEngine: false);
     }
   }
 
   void _selectTab(int index, {bool syncEngine = true, bool resetWatchHome = false}) {
-    final clamped = index.clamp(0, 2);
+    final clamped = index.clamp(0, 4);
     if (_currentIndex != clamped) {
       setState(() => _currentIndex = clamped);
     }
-    if (clamped == 2 && resetWatchHome) {
+    if (clamped == 0) {
+      _webController.navigateTo('/');
+    } else if (clamped == 1) {
+      _webController.navigateTo('/cart');
+      _webController.refreshStorage();
+    } else if (clamped == 3 && resetWatchHome) {
       _watchHomeResetTrigger.value++;
     }
     if (syncEngine) {
-      if (clamped == 1 && _engine.activeTab.value != 'Queue') {
+      if (clamped == 2 && _engine.activeTab.value != 'Queue') {
         _engine.activeTab.value = 'Queue';
-      } else if (clamped == 2 && _engine.activeTab.value != 'Finished') {
+      } else if (clamped == 3 && _engine.activeTab.value != 'Finished') {
         _engine.activeTab.value = 'Finished';
       }
     }
+  }
+
+  void _openProfileInWebView() {
+    if (!mounted) return;
+    setState(() => _currentIndex = 0);
+    _webController.navigateTo('/profile');
   }
 
   void _onConnectivityChanged() {
@@ -521,30 +534,38 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
             index: _currentIndex,
             children: [
               WebPortalScreen(
+                controller: _webController,
                 onTabChangeRequested: (index) => _selectTab(index),
+                onOpenSettingRequested: () => _selectTab(4),
+                onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
               ),
+              const SizedBox.shrink(),
               DownloaderScreen(
                 mode: DownloaderTabMode.queue,
-                isActiveTab: _currentIndex == 1,
+                isActiveTab: _currentIndex == 2,
               ),
               DownloaderScreen(
                 mode: DownloaderTabMode.watch,
-                isActiveTab: _currentIndex == 2,
+                isActiveTab: _currentIndex == 3,
                 resetToHomeNotifier: _watchHomeResetTrigger,
+              ),
+              _NativeSettingScreen(
+                onOpenProfile: _openProfileInWebView,
               ),
             ],
           ),
           bottomNavigationBar: SafeArea(
             top: false,
             child: ListenableBuilder(
-              listenable: _engine,
+              listenable: Listenable.merge([_engine, MainNavigationScreen.cartCountNotifier]),
               builder: (context, _) {
+                final cCount = MainNavigationScreen.cartCountNotifier.value;
                 final qCount = _engine.downloads.where((d) => d.status != 'finished').length;
                 final fCount = _engine.downloads.where((d) => d.status == 'finished').length;
                 return Container(
-                  height: 36,
+                  height: 54,
                   decoration: const BoxDecoration(
-                    color: Color(0xFF09090B),
+                    color: Color(0xFF0E0E12),
                     border: Border(top: BorderSide(color: Color(0xFF27272A), width: 1.0)),
                   ),
                   child: Row(
@@ -552,15 +573,26 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                     children: [
                       _buildNavTabItem(
                         index: 0,
-                        icon: Icons.explore_outlined,
-                        activeIcon: Icons.explore_rounded,
-                        label: 'DATA PLUS',
+                        icon: Icons.home_outlined,
+                        activeIcon: Icons.home_rounded,
+                        label: 'HOME',
                         activeAccent: const Color(0xFFF59E0B),
                         activeTextColor: const Color(0xFFFEF3C7),
-                        showRightDivider: true,
+                        showRightDivider: false,
                       ),
                       _buildNavTabItem(
                         index: 1,
+                        icon: Icons.shopping_cart_outlined,
+                        activeIcon: Icons.shopping_cart_rounded,
+                        label: 'CART',
+                        badgeCount: cCount,
+                        activeAccent: const Color(0xFFEF4444),
+                        activeTextColor: const Color(0xFFFEE2E2),
+                        badgeColor: const Color(0xFFEF4444),
+                        showRightDivider: false,
+                      ),
+                      _buildNavTabItem(
+                        index: 2,
                         icon: Icons.downloading_outlined,
                         activeIcon: Icons.downloading_rounded,
                         label: 'ဒေါင်းနေဆဲ',
@@ -568,10 +600,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                         activeAccent: const Color(0xFF10B981),
                         activeTextColor: const Color(0xFFD1FAE5),
                         badgeColor: const Color(0xFF10B981),
-                        showRightDivider: true,
+                        showRightDivider: false,
                       ),
                       _buildNavTabItem(
-                        index: 2,
+                        index: 3,
                         icon: Icons.play_circle_outline_rounded,
                         activeIcon: Icons.play_circle_fill_rounded,
                         label: 'ကြည့်မည်',
@@ -579,6 +611,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                         activeAccent: const Color(0xFF38BDF8),
                         activeTextColor: const Color(0xFFE0F2FE),
                         badgeColor: const Color(0xFF38BDF8),
+                        showRightDivider: false,
+                      ),
+                      _buildNavTabItem(
+                        index: 4,
+                        icon: Icons.settings_outlined,
+                        activeIcon: Icons.settings_rounded,
+                        label: 'SETTING',
+                        activeAccent: const Color(0xFFF59E0B),
+                        activeTextColor: const Color(0xFFFEF3C7),
                         showRightDivider: false,
                       ),
                     ],
@@ -1790,6 +1831,168 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+
+// ============================================================================
+// ⚙️ NATIVE SETTING SCREEN
+//    Contains Profile (opens WebView /profile), Cache size/clear, & Update check.
+//    Intentionally excludes App Ver and Download Link ထည့်ရန်.
+// ============================================================================
+class _NativeSettingScreen extends StatefulWidget {
+  final VoidCallback onOpenProfile;
+
+  const _NativeSettingScreen({required this.onOpenProfile});
+
+  @override
+  State<_NativeSettingScreen> createState() => _NativeSettingScreenState();
+}
+
+class _NativeSettingScreenState extends State<_NativeSettingScreen> {
+  int _cacheBytes = -1;
+  bool _loadingCache = true;
+  bool _clearingCache = false;
+  String _userName = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInfo();
+  }
+
+  Future<void> _loadInfo() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = (prefs.getString('customer_name') ?? '').trim();
+      if (mounted) {
+        setState(() => _userName = saved.isEmpty ? 'Guest' : saved);
+      }
+    } catch (_) {}
+    final bytes = await OfflineCacheService.instance.getCacheSizeBytes();
+    if (mounted) {
+      setState(() {
+        _cacheBytes = bytes;
+        _loadingCache = false;
+      });
+    }
+  }
+
+  String _fmtCache(int bytes) {
+    if (bytes < 0) return 'တွက်နေသည်...';
+    if (bytes == 0) return '0 MB';
+    final gb = bytes / (1024 * 1024 * 1024);
+    if (gb >= 1.0) return '${gb.toStringAsFixed(2)} GB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Future<void> _clearCache() async {
+    if (_clearingCache) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF141419),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: const Text('Cache ရှင်းမည်လား?', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold)),
+        content: const Text('Offline Cache ကို ရှင်းပြီး ပြန်လည်စစ်ဆေးပါမည်။', style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 13)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('မလုပ်တော့ပါ', style: TextStyle(color: Color(0xFFA1A1AA)))),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFEF4444)),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('ရှင်းမည်', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _clearingCache = true);
+    await OfflineCacheService.instance.clearOfflineCache(resyncAfter: true);
+    await _loadInfo();
+    if (mounted) {
+      setState(() => _clearingCache = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('✅ Cache ရှင်းပြီးပါပြီ'), backgroundColor: Color(0xFF238636)),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF09090B),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF141419),
+        elevation: 0,
+        automaticallyImplyLeading: false,
+        title: const Row(
+          children: [
+            Icon(Icons.settings_rounded, color: Color(0xFFF59E0B), size: 20),
+            SizedBox(width: 8),
+            Text('SETTING', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
+          ],
+        ),
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1.5),
+          child: Divider(height: 1.5, thickness: 1.5, color: Color(0xFFF59E0B)),
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF141419),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: const Color(0xFF27272A)),
+            ),
+            child: ListTile(
+              onTap: widget.onOpenProfile,
+              leading: Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF59E0B).withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Icon(Icons.person_rounded, color: Color(0xFFF59E0B), size: 22),
+              ),
+              title: const Text('Profile', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14.5)),
+              subtitle: Text(_userName.isEmpty ? 'အကောင့်နှင့် ကူးယူမှတ်တမ်း' : '$_userName • ကူးယူမှတ်တမ်း', style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+              trailing: const Icon(Icons.chevron_right_rounded, color: Color(0xFFA1A1AA)),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF141419),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: const Color(0xFF27272A)),
+            ),
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.storage_rounded, color: Color(0xFF38BDF8), size: 22),
+                  title: const Text('Offline Cache', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14)),
+                  subtitle: Text(_loadingCache ? 'စစ်ဆေးနေသည်...' : _fmtCache(_cacheBytes), style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                  trailing: TextButton(
+                    onPressed: _clearingCache ? null : _clearCache,
+                    child: Text(_clearingCache ? 'ရှင်းနေသည်...' : 'ရှင်းမည်', style: const TextStyle(color: Color(0xFFF87171), fontWeight: FontWeight.w800)),
+                  ),
+                ),
+                const Divider(height: 1, color: Color(0xFF27272A)),
+                ListTile(
+                  onTap: () => MainNavigationScreen.checkLocalServerUpdate(context, isManual: true),
+                  leading: const Icon(Icons.system_update_rounded, color: Color(0xFF10B981), size: 22),
+                  title: const Text('Update စစ်မည်', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14)),
+                  subtitle: const Text('ဆိုင် Server ဗားရှင်းအသစ် စစ်ဆေးရန်', style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12)),
+                  trailing: const Icon(Icons.chevron_right_rounded, color: Color(0xFFA1A1AA)),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
