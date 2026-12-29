@@ -34,8 +34,10 @@ class OfflineCacheService {
   // ☁️ VPS FileBrowser Catalog Update defaults (dynamically synced from Shop PC /api/cache/pack/info)
   static const String _defaultVpsPackUrl = 'https://files.data-plus.win/api/public/dl/0lQqkRqk';
   static const String _defaultVpsMetaUrl = 'https://files.data-plus.win/api/public/dl/IO2-u9yN';
+  static const String _defaultVpsApkUrl = 'https://files.data-plus.win/api/public/dl/bNCe-eNT';
   static const String _prefVpsPackUrl = 'dp_vps_pack_url';
   static const String _prefVpsMetaUrl = 'dp_vps_meta_url';
+  static const String _prefVpsApkUrl = 'dp_vps_apk_url';
   static const String _prefInstalledPackVersion = 'dp_installed_pack_version';
   static const String _prefInstalledPackSize = 'dp_installed_pack_size';
   static const String _prefInstalledPackSha256 = 'dp_installed_pack_sha256';
@@ -73,6 +75,7 @@ class OfflineCacheService {
   // ☁️ VPS Update State & Resume Download Control
   String _vpsPackUrl = _defaultVpsPackUrl;
   String _vpsMetaUrl = _defaultVpsMetaUrl;
+  String _vpsApkUrl = _defaultVpsApkUrl;
   String _installedPackVersion = '';
   int _installedPackSize = 0;
   String _installedPackSha256 = '';
@@ -117,6 +120,7 @@ class OfflineCacheService {
   int get cachedSizeBytes => _lastKnownCacheBytes;
   int get installedPackSizeBytes => _installedPackSize;
   int get installedPackItemCount => _installedPackItems;
+  String get vpsApkUrl => _vpsApkUrl;
 
   void dismissBlockingOverlay() {
     final cur = syncUiNotifier.value;
@@ -1407,14 +1411,21 @@ class OfflineCacheService {
 
     if (path == '/__cache_status') {
       request.response.headers.contentType = ContentType.json;
+      request.response.headers.set('Cache-Control', 'no-store');
       request.response.write(jsonEncode({
         'online': _isOnline,
         'syncing': _isSyncing,
         'done': _syncDoneCount,
         'total': _syncTotalCount,
         'host': _activeUpstreamHost ?? '',
+        'vps_apk_url': _vpsApkUrl,
       }));
       await request.response.close();
+      return;
+    }
+
+    if (path == '/__apk_source') {
+      await _handleApkSourceCheck(request);
       return;
     }
 
@@ -1463,6 +1474,11 @@ class OfflineCacheService {
 
     // Mark active user interaction so background sync yields bandwidth & CPU immediately
     _lastUserActivity = DateTime.now();
+
+    if (_isApkDownloadRequest(path)) {
+      await _handleApkDownloadWithFallback(request);
+      return;
+    }
 
     if (_isNeverCachedMedia(path)) {
       await _streamWithoutCaching(request);
@@ -1536,6 +1552,242 @@ class OfflineCacheService {
     } else {
       request.response.write(jsonEncode(_buildCartSummary(items)));
     }
+    await request.response.close();
+  }
+
+  bool _isApkDownloadRequest(String path) {
+    final lower = path.toLowerCase();
+    return lower == '/dataplus.apk' ||
+        lower.endsWith('/dataplus.apk') ||
+        lower.startsWith('/api/download/apk');
+  }
+
+  Future<bool> _probeRangeZeroOk(Uri uri, {int connectMs = 1500, int respMs = 2500}) async {
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = Duration(milliseconds: connectMs);
+      final req = await client.getUrl(uri);
+      req.headers.set('Range', 'bytes=0-0');
+      req.headers.set('Cache-Control', 'no-cache');
+      final resp = await req.close().timeout(Duration(milliseconds: respMs));
+      final int code = resp.statusCode;
+      try {
+        await resp.drain().timeout(const Duration(milliseconds: 500));
+      } catch (_) {}
+      client.close(force: true);
+      return code == HttpStatus.ok || code == HttpStatus.partialContent;
+    } catch (_) {
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  Future<void> _handleApkSourceCheck(HttpRequest request) async {
+    await _loadVpsPrefs();
+    request.response.headers.contentType = ContentType.json;
+    request.response.headers.set('Cache-Control', 'no-store');
+
+    final host = _isOnline ? _activeUpstreamHost : await _detectLiveUpstream();
+    if (host != null && host.isNotEmpty) {
+      final lanOk = await _probeRangeZeroOk(
+        Uri.parse('http://$host:1000/dataplus.apk'),
+        connectMs: 1200,
+        respMs: 2000,
+      );
+      if (lanOk) {
+        request.response.write(jsonEncode({
+          'source': 'lan',
+          'url': '/dataplus.apk',
+          'proxy_url': '/dataplus.apk',
+          'vps_url': _vpsApkUrl,
+        }));
+        await request.response.close();
+        return;
+      }
+    }
+
+    if (_vpsApkUrl.isNotEmpty) {
+      final vpsOk = await _probeRangeZeroOk(
+        Uri.parse(_vpsApkUrl),
+        connectMs: 4000,
+        respMs: 6000,
+      );
+      if (vpsOk) {
+        request.response.write(jsonEncode({
+          'source': 'vps',
+          'url': _vpsApkUrl,
+          'proxy_url': '/dataplus.apk?src=vps',
+          'vps_url': _vpsApkUrl,
+        }));
+        await request.response.close();
+        return;
+      }
+    }
+
+    request.response.write(jsonEncode({
+      'source': 'none',
+      'vps_url': _vpsApkUrl,
+      'error': 'ဆိုင် Server ပိတ်ထားပြီး အင်တာနက်လိုင်းလည်း ချိတ်ဆက်မရပါ',
+    }));
+    await request.response.close();
+  }
+
+  Future<void> _handleApkDownloadWithFallback(HttpRequest request) async {
+    await _loadVpsPrefs();
+    final bool skipLan = request.uri.queryParameters['src'] == 'vps';
+    final bool isHeadReq = request.method == 'HEAD';
+    const String apkDisposition = "attachment; filename=\"dataplus.apk\"; filename*=UTF-8''dataplus.apk";
+
+    // Build clean upstream query without local helper param `src`
+    final cleanQ = Map<String, String>.from(request.uri.queryParameters)..remove('src');
+    final cleanQueryStr = cleanQ.isEmpty
+        ? ''
+        : '?${cleanQ.entries.map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}').join('&')}';
+
+    // 1. Try Shop LAN server first unless caller already verified LAN is down
+    if (!skipLan) {
+      final host = _isOnline ? _activeUpstreamHost : await _detectLiveUpstream();
+      if (host != null && host.isNotEmpty) {
+        HttpClient? client;
+        bool responseCommitted = false;
+        try {
+          client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+          final targetUri = Uri.parse('http://$host:1000${request.uri.path}$cleanQueryStr');
+          final upReq = await client.openUrl(request.method, targetUri);
+
+          final rangeHeader = request.headers.value('range');
+          if (rangeHeader != null) {
+            upReq.headers.set('Range', rangeHeader);
+          }
+          final cookieHeader = request.headers.value('cookie');
+          if (cookieHeader != null) {
+            upReq.headers.set('Cookie', cookieHeader);
+          }
+          final devId = await _getDeviceIdFast();
+          if (devId.isNotEmpty) {
+            upReq.headers.set('X-DP-Device-ID', devId);
+          }
+
+          final upResp = await upReq.close().timeout(const Duration(seconds: 5));
+          final int st = upResp.statusCode;
+          if (st == HttpStatus.ok ||
+              st == HttpStatus.partialContent ||
+              st == HttpStatus.notModified ||
+              st == HttpStatus.requestedRangeNotSatisfiable) {
+            responseCommitted = true;
+            request.response.statusCode = st;
+            bool hasDisp = false;
+            upResp.headers.forEach((name, values) {
+              final lower = name.toLowerCase();
+              if (lower != 'transfer-encoding' && lower != 'connection') {
+                if (lower == 'content-disposition') hasDisp = true;
+                for (final v in values) {
+                  request.response.headers.add(name, v);
+                }
+              }
+            });
+            if (!hasDisp) {
+              request.response.headers.set('Content-Disposition', apkDisposition);
+            }
+            if (isHeadReq) {
+              await upResp.drain();
+              await request.response.close();
+            } else {
+              await upResp.pipe(request.response);
+            }
+            client.close();
+            return;
+          }
+          await upResp.drain().timeout(const Duration(milliseconds: 500));
+          client.close();
+        } catch (_) {
+          try {
+            client?.close(force: true);
+          } catch (_) {}
+          if (responseCommitted) {
+            try {
+              await request.response.close();
+            } catch (_) {}
+            return;
+          }
+        }
+      }
+    }
+
+    // 2. Fallback to VPS share link (always GET — FileBrowser returns 404 on HEAD)
+    if (_vpsApkUrl.isNotEmpty) {
+      HttpClient? vClient;
+      bool responseCommitted = false;
+      try {
+        vClient = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+        final vReq = await vClient.getUrl(Uri.parse(_vpsApkUrl));
+        vReq.headers.set('Cache-Control', 'no-cache');
+        final incomingRange = request.headers.value('range');
+        if (isHeadReq) {
+          vReq.headers.set('Range', 'bytes=0-0');
+        } else if (incomingRange != null && incomingRange.isNotEmpty) {
+          vReq.headers.set('Range', incomingRange);
+        }
+
+        final vResp = await vReq.close().timeout(const Duration(seconds: 15));
+        final int vStatus = vResp.statusCode;
+        if (vStatus == HttpStatus.ok ||
+            vStatus == HttpStatus.partialContent ||
+            vStatus == HttpStatus.requestedRangeNotSatisfiable) {
+          responseCommitted = true;
+          request.response.statusCode = isHeadReq ? HttpStatus.ok : vStatus;
+          request.response.headers.set('Content-Type', 'application/vnd.android.package-archive');
+          request.response.headers.set('Content-Disposition', apkDisposition);
+          request.response.headers.set('Accept-Ranges', 'bytes');
+
+          if (isHeadReq) {
+            final crTotal = _parseContentRangeTotal(vResp.headers.value('content-range'));
+            if (crTotal != null && crTotal > 0) {
+              request.response.headers.set('Content-Length', crTotal.toString());
+            } else if (vStatus == HttpStatus.ok && vResp.contentLength > 0) {
+              request.response.headers.set('Content-Length', vResp.contentLength.toString());
+            }
+            await vResp.drain();
+            await request.response.close();
+          } else {
+            final cr = vResp.headers.value('content-range');
+            if (cr != null && cr.isNotEmpty) {
+              request.response.headers.set('Content-Range', cr);
+            }
+            if (vResp.contentLength >= 0) {
+              request.response.headers.set('Content-Length', vResp.contentLength.toString());
+            }
+            await vResp.pipe(request.response);
+          }
+          vClient.close();
+          return;
+        }
+        await vResp.drain().timeout(const Duration(milliseconds: 500));
+        vClient.close();
+        request.response.statusCode =
+            vStatus == HttpStatus.notFound ? HttpStatus.notFound : HttpStatus.serviceUnavailable;
+        request.response.headers.contentType = ContentType('text', 'plain', charset: 'utf-8');
+        request.response.write('VPS မှ dataplus.apk ဒေါင်းလုဒ်မရပါ (HTTP $vStatus)');
+        await request.response.close();
+        return;
+      } catch (_) {
+        try {
+          vClient?.close(force: true);
+        } catch (_) {}
+        if (responseCommitted) {
+          try {
+            await request.response.close();
+          } catch (_) {}
+          return;
+        }
+      }
+    }
+
+    request.response.statusCode = HttpStatus.serviceUnavailable;
+    request.response.headers.contentType = ContentType('text', 'plain', charset: 'utf-8');
+    request.response.write('ဆိုင် Server ပိတ်ထားပြီး အင်တာနက်လိုင်းလည်း ချိတ်ဆက်မရပါ — လိုင်းပြန်စစ်ပြီး ထပ်စမ်းပါ');
     await request.response.close();
   }
 
@@ -2642,8 +2894,10 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       final prefs = await SharedPreferences.getInstance();
       final pUrl = _normalizePublicVpsUrl(prefs.getString(_prefVpsPackUrl) ?? '');
       final mUrl = _normalizePublicVpsUrl(prefs.getString(_prefVpsMetaUrl) ?? '');
+      final aUrl = _normalizePublicVpsUrl(prefs.getString(_prefVpsApkUrl) ?? '');
       if (pUrl.isNotEmpty) _vpsPackUrl = pUrl;
       if (mUrl.isNotEmpty) _vpsMetaUrl = mUrl;
+      if (aUrl.isNotEmpty) _vpsApkUrl = aUrl;
       _installedPackVersion = (prefs.getString(_prefInstalledPackVersion) ?? '').trim();
       _installedPackSize = prefs.getInt(_prefInstalledPackSize) ?? 0;
       _installedPackSha256 = (prefs.getString(_prefInstalledPackSha256) ?? '').trim();
@@ -2656,6 +2910,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     try {
       final newPack = _normalizePublicVpsUrl((info['vps_pack_url'] ?? '').toString());
       final newMeta = _normalizePublicVpsUrl((info['vps_meta_url'] ?? '').toString());
+      final newApk = _normalizePublicVpsUrl((info['vps_apk_url'] ?? '').toString());
       bool changed = false;
       final prefs = await SharedPreferences.getInstance();
       if (newPack.isNotEmpty && newPack != _vpsPackUrl) {
@@ -2666,6 +2921,11 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       if (newMeta.isNotEmpty && newMeta != _vpsMetaUrl) {
         _vpsMetaUrl = newMeta;
         await prefs.setString(_prefVpsMetaUrl, newMeta);
+        changed = true;
+      }
+      if (newApk.isNotEmpty && newApk != _vpsApkUrl) {
+        _vpsApkUrl = newApk;
+        await prefs.setString(_prefVpsApkUrl, newApk);
         changed = true;
       }
       if (changed) {
