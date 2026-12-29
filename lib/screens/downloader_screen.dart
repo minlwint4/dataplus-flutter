@@ -1645,22 +1645,12 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                     ),
                   ],
                   const Spacer(),
-                  IconButton(
-                    icon: const Icon(Icons.settings_outlined, color: Color(0xFFC9D1D9), size: 22),
-                    onPressed: _showStorageSettingDialog,
-                    tooltip: "Settings & Update",
-                    padding: const EdgeInsets.all(6),
-                    constraints: const BoxConstraints(),
-                  ),
-                  const SizedBox(width: 4),
                   PopupMenuButton<String>(
                     icon: const Icon(Icons.more_vert_rounded, color: Color(0xFFC9D1D9), size: 22),
                     color: const Color(0xFF1E232B),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                     onSelected: (val) {
-                      if (val == 'add_url') {
-                        _showAddUrlDialog();
-                      } else if (val == 'download_selected' && selectedItems.isNotEmpty) {
+                      if (val == 'download_selected' && selectedItems.isNotEmpty) {
                         engine.startSelected(selectedItems);
                       } else if (val == 'select_all') {
                         setState(() {
@@ -1678,16 +1668,6 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       }
                     },
                     itemBuilder: (ctx) => [
-                      const PopupMenuItem<String>(
-                        value: 'add_url',
-                        child: Row(
-                          children: [
-                            Icon(Icons.add_link_rounded, color: Color(0xFF00E676), size: 18),
-                            SizedBox(width: 10),
-                            Text("Download Link ထည့်ရန်", style: TextStyle(color: Colors.white, fontSize: 13)),
-                          ],
-                        ),
-                      ),
                       if (qCount > 0)
                         PopupMenuItem<String>(
                           value: 'select_all',
