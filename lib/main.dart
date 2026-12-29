@@ -281,9 +281,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
       _cartController.navigateTo('/cart');
       _cartController.refreshStorage();
     } else if (clamped == 3) {
-      if (resetWatchHome) {
-        _watchHomeResetTrigger.value++;
-      }
+      _watchHomeResetTrigger.value++;
       _engine.updateStorageInfo();
     }
     if (syncEngine) {
@@ -468,7 +466,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => _selectTab(index, resetWatchHome: index == 2),
+        onTap: () => _selectTab(index, resetWatchHome: index == 2 || index == 3),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
