@@ -11,10 +11,31 @@ import '../services/offline_cache_service.dart';
 import 'downloader_screen.dart';
 import '../main.dart';
 
+class WebPortalController {
+  _WebPortalScreenState? _state;
+
+  void navigateTo(String route) {
+    _state?.navigateToRoute(route);
+  }
+
+  void refreshStorage() {
+    _state?.refreshStorageBridge();
+  }
+}
+
 class WebPortalScreen extends StatefulWidget {
   final Function(int)? onTabChangeRequested;
+  final VoidCallback? onOpenSettingRequested;
+  final ValueChanged<int>? onCartCountChanged;
+  final WebPortalController? controller;
 
-  const WebPortalScreen({super.key, this.onTabChangeRequested});
+  const WebPortalScreen({
+    super.key,
+    this.onTabChangeRequested,
+    this.onOpenSettingRequested,
+    this.onCartCountChanged,
+    this.controller,
+  });
 
   @override
   State<WebPortalScreen> createState() => _WebPortalScreenState();
@@ -43,6 +64,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   @override
   void initState() {
     super.initState();
+    widget.controller?._state = this;
     _initController();
     OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
     OfflineCacheService.instance.catalogSyncCompletedVersion.addListener(_onCatalogPackCompleted);
@@ -51,9 +73,27 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
   @override
   void dispose() {
+    if (identical(widget.controller?._state, this)) {
+      widget.controller?._state = null;
+    }
     OfflineCacheService.instance.catalogSyncCompletedVersion.removeListener(_onCatalogPackCompleted);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
     super.dispose();
+  }
+
+  void navigateToRoute(String route) {
+    if (!mounted) return;
+    final cleanRoute = route.startsWith('/') ? route : '/$route';
+    final uri = Uri.parse('${OfflineCacheService.instance.localBaseUrl}$cleanRoute');
+    setState(() {
+      _isConnectionError = false;
+    });
+    _controller.loadRequest(uri);
+  }
+
+  Future<void> refreshStorageBridge() async {
+    if (!mounted) return;
+    await _sendStorageToWeb();
   }
 
   void _onCatalogPackCompleted() {
@@ -926,6 +966,19 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
           } else if (raw.startsWith('page:')) {
             final pageUrl = raw.substring(5).trim();
             OfflineCacheService.instance.reportPageUrl(pageUrl);
+          }
+        },
+      )
+      ..addJavaScriptChannel(
+        'DataPlusNavBridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          if (!mounted) return;
+          final msg = message.message.trim();
+          if (msg.startsWith('cart:')) {
+            final count = int.tryParse(msg.substring(5).trim()) ?? 0;
+            widget.onCartCountChanged?.call(count < 0 ? 0 : count);
+          } else if (msg == 'open_setting') {
+            widget.onOpenSettingRequested?.call();
           }
         },
       )
