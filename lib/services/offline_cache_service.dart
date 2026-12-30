@@ -30,6 +30,8 @@ class OfflineCacheService {
       ValueNotifier<CacheSyncUiState>(const CacheSyncUiState.idle());
   final ValueNotifier<VpsCacheUpdateState> vpsUpdateNotifier =
       ValueNotifier<VpsCacheUpdateState>(const VpsCacheUpdateState.idle());
+  final ValueNotifier<VpsApkUpdateInfo?> vpsApkUpdateNotifier =
+      ValueNotifier<VpsApkUpdateInfo?>(null);
   final ValueNotifier<int> directApkDownloadTrigger = ValueNotifier<int>(0);
 
   // ☁️ VPS FileBrowser Catalog Update defaults (dynamically synced from Shop PC /api/cache/pack/info)
@@ -3112,6 +3114,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
       final decoded = jsonDecode(body);
       if (decoded is! Map) return;
+      _parseVpsApkMeta(decoded);
       if (decoded['exists'] != true) return;
 
       final String remoteVersion = (decoded['version'] ?? '').toString().trim();
@@ -3182,6 +3185,65 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       } catch (_) {}
     } finally {
       _isCheckingVps = false;
+    }
+  }
+
+  VpsApkUpdateInfo? _parseVpsApkMeta(Map decoded) {
+    final String apkVerName = (decoded['apk_version_name'] ?? '').toString().trim();
+    final dynamic rawCode = decoded['apk_version_code'];
+    int apkVerCode = rawCode is int ? rawCode : (int.tryParse((rawCode ?? '').toString()) ?? 0);
+    if (apkVerCode <= 0 && apkVerName.isNotEmpty) {
+      final parts = apkVerName.split('.');
+      if (parts.isNotEmpty) {
+        apkVerCode = int.tryParse(parts.last) ?? 0;
+      }
+    }
+    final int apkSize = (decoded['apk_size_bytes'] is num) ? (decoded['apk_size_bytes'] as num).toInt() : 0;
+    final String apkSha = (decoded['apk_sha256'] ?? '').toString().trim().toLowerCase();
+    final String apkLog = (decoded['apk_changelog'] ?? '').toString().trim();
+
+    if (apkVerCode > 0 && apkVerName.isNotEmpty && _vpsApkUrl.isNotEmpty) {
+      final info = VpsApkUpdateInfo(
+        versionCode: apkVerCode,
+        versionName: apkVerName,
+        apkUrl: _vpsApkUrl,
+        sizeBytes: apkSize,
+        sha256: apkSha,
+        changelog: apkLog,
+      );
+      vpsApkUpdateNotifier.value = info;
+      return info;
+    }
+    return null;
+  }
+
+  /// Manual VPS APK version lookup (used by Setting -> Update စစ်မည် when away from Shop LAN).
+  /// Never forces an update lock; returns VpsApkUpdateInfo if reachable & present, or null.
+  Future<VpsApkUpdateInfo?> checkVpsApkUpdateManual() async {
+    await _loadVpsPrefs();
+    if (_vpsMetaUrl.isEmpty || _vpsApkUrl.isEmpty) return null;
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      final req = await client.getUrl(_withCacheBuster(_vpsMetaUrl));
+      req.headers.set('Cache-Control', 'no-cache');
+      req.headers.set('Accept', 'application/json');
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) {
+        await resp.drain();
+        client.close();
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+      client.close();
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return null;
+      return _parseVpsApkMeta(decoded);
+    } catch (_) {
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+      return null;
     }
   }
 
@@ -6037,4 +6099,23 @@ class VpsCacheUpdateState {
       'message': message,
     };
   }
+}
+
+
+class VpsApkUpdateInfo {
+  final int versionCode;
+  final String versionName;
+  final String apkUrl;
+  final int sizeBytes;
+  final String sha256;
+  final String changelog;
+
+  const VpsApkUpdateInfo({
+    required this.versionCode,
+    required this.versionName,
+    required this.apkUrl,
+    this.sizeBytes = 0,
+    this.sha256 = '',
+    this.changelog = '',
+  });
 }
