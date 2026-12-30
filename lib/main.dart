@@ -208,17 +208,131 @@ class MainNavigationScreen extends StatefulWidget {
       }
     }
 
-    if (isManual && context != null && context.mounted) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('⚠️ Server သို့ ချိတ်ဆက်၍မရပါ (10.10.10.10 နှင့် 192.168.1.50 ကို စစ်ဆေးပါ)'),
-          backgroundColor: Color(0xFFB91C1C),
-          duration: Duration(seconds: 4),
-        ),
-      );
+    // Away from Shop LAN: check VPS optional APK update (never triggers Force Update Lock)
+    if (isManual) {
+      final vpsInfo = await OfflineCacheService.instance.checkVpsApkUpdateManual();
+      if (context != null && context.mounted) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        if (vpsInfo != null) {
+          if (vpsInfo.versionCode > currentVersionCode) {
+            await showOptionalVpsApkUpdateDialog(context, vpsInfo);
+            return false;
+          } else {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('✅ နောက်ဆုံးထွက် ဗားရှင်း ($kAppVersion) ကို အသုံးပြုနေပါသည် (VPS)'),
+                backgroundColor: const Color(0xFF238636),
+                duration: const Duration(seconds: 3),
+              ),
+            );
+            return false;
+          }
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('⚠️ Server နှင့် VPS သို့ ချိတ်ဆက်၍မရပါ — Wi-Fi / အင်တာနက်လိုင်း စစ်ဆေးပါ'),
+            backgroundColor: Color(0xFFB91C1C),
+            duration: Duration(seconds: 4),
+          ),
+        );
+      }
     }
     return forcedUpdateNotifier.value != null;
+  }
+
+  /// Optional (dismissible) VPS APK update prompt — asks the user instead of forcing update.
+  static Future<bool> showOptionalVpsApkUpdateDialog(
+    BuildContext context,
+    VpsApkUpdateInfo info,
+  ) async {
+    if (!context.mounted) return false;
+    final String sizeText = info.sizeBytes > 0
+        ? '${(info.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+        : '';
+
+    final shouldDownload = await showDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF141419),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(4),
+          side: const BorderSide(color: Color(0xFFF59E0B), width: 1.2),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.system_update_rounded, color: Color(0xFFF59E0B), size: 22),
+            SizedBox(width: 8),
+            Text(
+              'App Update',
+              style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w800),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'version အသစ် ${info.versionName} ထွက်ရှိပါသည်။ ဒေါင်းမလား',
+              style: const TextStyle(
+                color: Color(0xFFFAFAFA),
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                height: 1.45,
+              ),
+            ),
+            if (sizeText.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                'ဖိုင်ဆိုဒ်: $sizeText (VPS)',
+                style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11.5),
+              ),
+            ],
+            if (info.changelog.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                info.changelog,
+                style: const TextStyle(color: Color(0xFFD4D4D8), fontSize: 12, height: 1.35),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text(
+              'ပိတ်မည်',
+              style: TextStyle(color: Color(0xFFA1A1AA), fontWeight: FontWeight.w700),
+            ),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF10B981),
+              foregroundColor: const Color(0xFF052E16),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            icon: const Icon(Icons.download_rounded, size: 16),
+            label: const Text('ဒေါင်းမည်', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldDownload == true && context.mounted) {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _DirectApkDownloadDialog(
+          preferVpsOnly: true,
+          overrideVpsUrl: info.apkUrl,
+          versionName: info.versionName,
+        ),
+      );
+      return true;
+    }
+    return false;
   }
 
   @override
@@ -233,6 +347,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   final ValueNotifier<int> _watchHomeResetTrigger = ValueNotifier<int>(0);
   int _currentIndex = 0;
   bool _directApkDialogOpen = false;
+  bool _vpsApkPromptOpen = false;
+  int _dismissedVpsApkCode = 0;
 
   @override
   void initState() {
@@ -240,12 +356,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     WidgetsBinding.instance.addObserver(this);
     OfflineCacheService.instance.onlineNotifier.addListener(_onConnectivityChanged);
     OfflineCacheService.instance.directApkDownloadTrigger.addListener(_onDirectApkDownloadRequested);
+    OfflineCacheService.instance.vpsApkUpdateNotifier.addListener(_onVpsApkUpdateDetected);
     _engine.activeTab.addListener(_onEngineTabChanged);
     _syncPersistentUser();
 
     Future.delayed(const Duration(milliseconds: 900), () {
       if (mounted) {
         MainNavigationScreen.checkLocalServerUpdate(context, isManual: false);
+        _onVpsApkUpdateDetected();
       }
     });
   }
@@ -253,6 +371,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   @override
   void dispose() {
     _engine.activeTab.removeListener(_onEngineTabChanged);
+    OfflineCacheService.instance.vpsApkUpdateNotifier.removeListener(_onVpsApkUpdateDetected);
     OfflineCacheService.instance.onlineNotifier.removeListener(_onConnectivityChanged);
     OfflineCacheService.instance.directApkDownloadTrigger.removeListener(_onDirectApkDownloadRequested);
     _watchHomeResetTrigger.dispose();
@@ -340,10 +459,33 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     });
   }
 
+  Future<void> _onVpsApkUpdateDetected() async {
+    if (!mounted || _vpsApkPromptOpen || _directApkDialogOpen) return;
+    if (MainNavigationScreen.forcedUpdateNotifier.value != null) return;
+    if (OfflineCacheService.instance.isOnline) return;
+    final info = OfflineCacheService.instance.vpsApkUpdateNotifier.value;
+    if (info == null) return;
+    if (info.versionCode <= MainNavigationScreen.getCurrentVersionCode()) return;
+    if (_dismissedVpsApkCode == info.versionCode) return;
+
+    _vpsApkPromptOpen = true;
+    try {
+      final started = await MainNavigationScreen.showOptionalVpsApkUpdateDialog(context, info);
+      if (!started) {
+        _dismissedVpsApkCode = info.versionCode;
+      }
+    } finally {
+      _vpsApkPromptOpen = false;
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       MainNavigationScreen.checkLocalServerUpdate(context, isManual: false);
+      if (!OfflineCacheService.instance.isOnline) {
+        unawaited(OfflineCacheService.instance.checkVpsCacheUpdate(manual: false));
+      }
     }
   }
 
@@ -1333,7 +1475,15 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
 //    automatically falls back to the VPS Share Link when LAN is offline.
 // ============================================================================
 class _DirectApkDownloadDialog extends StatefulWidget {
-  const _DirectApkDownloadDialog();
+  final bool preferVpsOnly;
+  final String? overrideVpsUrl;
+  final String? versionName;
+
+  const _DirectApkDownloadDialog({
+    this.preferVpsOnly = false,
+    this.overrideVpsUrl,
+    this.versionName,
+  });
 
   @override
   State<_DirectApkDownloadDialog> createState() => _DirectApkDownloadDialogState();
@@ -1643,16 +1793,20 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
 
     bool ok = false;
 
-    // 1. Try Shop LAN first
-    final lanUrl = await _findFastLanApkUrl();
-    if (_canceled || !mounted) return;
-    if (lanUrl != null) {
-      ok = await _downloadFromUrl(lanUrl, isVps: false);
+    // 1. Try Shop LAN first unless explicitly requested from VPS update prompt
+    if (!widget.preferVpsOnly) {
+      final lanUrl = await _findFastLanApkUrl();
+      if (_canceled || !mounted) return;
+      if (lanUrl != null) {
+        ok = await _downloadFromUrl(lanUrl, isVps: false);
+      }
     }
 
-    // 2. Automatically fall back to VPS share link when LAN server is off/unreachable
+    // 2. Download from VPS share link
     if (!ok && !_canceled && mounted) {
-      final vpsUrl = OfflineCacheService.instance.vpsApkUrl.trim();
+      final vpsUrl = (widget.overrideVpsUrl != null && widget.overrideVpsUrl!.trim().isNotEmpty)
+          ? widget.overrideVpsUrl!.trim()
+          : OfflineCacheService.instance.vpsApkUrl.trim();
       if (vpsUrl.isNotEmpty) {
         ok = await _downloadFromUrl(vpsUrl, isVps: true);
       }
@@ -1734,10 +1888,12 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog> {
                       size: 22,
                     ),
                     const SizedBox(width: 8),
-                    const Expanded(
+                    Expanded(
                       child: Text(
-                        'DATA PLUS App (dataplus.apk)',
-                        style: TextStyle(
+                        (widget.versionName != null && widget.versionName!.trim().isNotEmpty)
+                            ? 'DATA PLUS v${widget.versionName!.trim()}'
+                            : 'DATA PLUS App (dataplus.apk)',
+                        style: const TextStyle(
                           color: Colors.white,
                           fontSize: 14,
                           fontWeight: FontWeight.w800,
