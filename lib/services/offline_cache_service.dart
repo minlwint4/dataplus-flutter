@@ -3092,9 +3092,9 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       return;
     }
     _isCheckingVps = true;
-    _lastVpsCheckAt = DateTime.now();
 
     HttpClient? client;
+    bool gotValidResponse = false;
     try {
       final activeClient = HttpClient()..connectionTimeout = const Duration(seconds: 5);
       client = activeClient;
@@ -3114,6 +3114,8 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
       final decoded = jsonDecode(body);
       if (decoded is! Map) return;
+      gotValidResponse = true;
+      _lastVpsCheckAt = DateTime.now();
       _parseVpsApkMeta(decoded);
       if (decoded['exists'] != true) return;
 
@@ -3184,6 +3186,10 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         client?.close(force: true);
       } catch (_) {}
     } finally {
+      if (!gotValidResponse) {
+        // Retry in ~15 seconds if startup/offline network wasn't ready yet
+        _lastVpsCheckAt = DateTime.now().subtract(_vpsCheckInterval - const Duration(seconds: 15));
+      }
       _isCheckingVps = false;
     }
   }
