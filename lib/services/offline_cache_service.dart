@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart' show FileImage, PaintingBinding;
 import 'package:flutter/services.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:shared_preferences/shared_preferences.dart';
 
 class OfflineCacheService {
@@ -63,6 +64,7 @@ class OfflineCacheService {
 
   // 📦 DPK1 Single-Pack Index, Persistent RandomAccessFile & RAM Slice Cache
   RandomAccessFile? _dpkRaf;
+  bool _isSwappingDpk = false;
   Future<void> _dpkReadQueue = Future<void>.value();
   final Map<String, _DpkEntry> _dpkBinaryIndex = {};
   final Map<String, _DpkEntry> _dpkPageIndex = {};
@@ -173,6 +175,10 @@ class OfflineCacheService {
         final again = _dpkRamSliceCache[ramKey];
         if (again != null && again.isNotEmpty) {
           completer.complete(again);
+          return;
+        }
+        if (_isSwappingDpk) {
+          completer.complete(null);
           return;
         }
         if (_dpkRaf == null) {
@@ -3081,6 +3087,15 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     return uri.replace(queryParameters: q);
   }
 
+  Uri _withVersionParam(String rawUrl, String version) {
+    final uri = Uri.parse(rawUrl);
+    final v = version.trim();
+    if (v.isEmpty) return uri;
+    final q = Map<String, String>.from(uri.queryParameters);
+    q['_v'] = v;
+    return uri.replace(queryParameters: q);
+  }
+
   /// Checks `cache_pack_meta.json` (~250 bytes, GET + cache-buster; never HEAD!)
   /// on the VPS when the phone is away from the Shop LAN.
   /// Never auto-downloads `cache.dpk` so SIM mobile data is respected.
@@ -3288,6 +3303,20 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     }
   }
 
+  Future<void> _copyFileStreaming(File src, File dst) async {
+    final parent = dst.parent;
+    if (!await parent.exists()) {
+      await parent.create(recursive: true);
+    }
+    final sink = dst.openWrite(mode: FileMode.write);
+    try {
+      await sink.addStream(src.openRead());
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+  }
+
   Future<bool> _verifyAndInstallVpsPack({
     required File tmpFile,
     required String remoteVersion,
@@ -3295,10 +3324,22 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     required String expectedSha256,
     required int itemCount,
   }) async {
-    if (!await tmpFile.exists()) return false;
+    if (!await tmpFile.exists()) {
+      await _deleteVpsPartialFiles();
+      throw const FormatException('ဒေါင်းထားသော temp ဖိုင် မတွေ့ပါ — ပြန်စမ်းပါ');
+    }
     final int actualLen = await tmpFile.length();
-    if (actualLen < 16 || (expectedBytes > 0 && actualLen != expectedBytes)) {
-      return false;
+    if (actualLen < 16) {
+      await _deleteVpsPartialFiles();
+      throw const FormatException('ဒေါင်းလုဒ်ဖိုင် မပြည့်စုံပါ — ပြန်စမ်းပါ');
+    }
+    if (expectedBytes > 0 && actualLen != expectedBytes) {
+      await _deleteVpsPartialFiles();
+      final actMb = (actualLen / (1024 * 1024)).toStringAsFixed(2);
+      final expMb = (expectedBytes / (1024 * 1024)).toStringAsFixed(2);
+      throw FormatException(
+        'ဖိုင်အရွယ်အစား မကိုက်ညီပါ ($actMb MB ≠ $expMb MB) — VPS cache နှင့် meta မတူနိုင်ပါ',
+      );
     }
 
     // Check DPK1 magic header
@@ -3311,10 +3352,10 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         hdr[2] != 0x4B || // K
         hdr[3] != 0x31) { // 1
       await _deleteVpsPartialFiles();
-      throw const FormatException('DPK1 header မမှန်ပါ');
+      throw const FormatException('DPK1 header မမှန်ပါ — VPS Download Link ပြန်စစ်ပါ');
     }
 
-    // Verify SHA-256 in background isolate so UI stays smooth
+    // Verify SHA-256 via low-memory streaming compute() isolate (<128 KB RAM)
     if (expectedSha256.isNotEmpty) {
       final actualSha = await compute(_computeFileSha256Isolate, tmpFile.path);
       if (actualSha.isEmpty || actualSha.toLowerCase() != expectedSha256.toLowerCase()) {
@@ -3343,22 +3384,76 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
     final bakFile = File('${_dpkFile.path}.bak');
     bool backedUp = false;
-    await _closeDpkReader();
+    _isSwappingDpk = true;
     try {
-      if (await bakFile.exists()) await bakFile.delete();
-      if (await _dpkFile.exists()) {
-        await _dpkFile.rename(bakFile.path);
-        backedUp = true;
+      await _closeDpkReader();
+      bool swapped = false;
+      Object? lastSwapErr;
+
+      // Strategy 1: Atomic backup + rename
+      try {
+        if (await bakFile.exists()) {
+          try { await bakFile.delete(); } catch (_) {}
+        }
+        if (await _dpkFile.exists()) {
+          await _dpkFile.rename(bakFile.path);
+          backedUp = true;
+        }
+        await tmpFile.rename(_dpkFile.path);
+        swapped = true;
+      } catch (e1) {
+        lastSwapErr = e1;
+        debugPrint('[OfflineCache] VPS swap strategy 1 (rename) failed: $e1');
       }
-      await tmpFile.rename(_dpkFile.path);
-    } catch (_) {
-      if (backedUp && !await _dpkFile.exists() && await bakFile.exists()) {
+
+      // Strategy 2: Delete existing cache.dpk directly then rename tmpFile
+      if (!swapped) {
         try {
-          await bakFile.rename(_dpkFile.path);
-        } catch (_) {}
+          if (await _dpkFile.exists()) {
+            await _dpkFile.delete();
+          }
+          await tmpFile.rename(_dpkFile.path);
+          swapped = true;
+        } catch (e2) {
+          lastSwapErr = e2;
+          debugPrint('[OfflineCache] VPS swap strategy 2 (delete+rename) failed: $e2');
+        }
       }
-      await _loadDpkIndex();
-      return false;
+
+      // Strategy 3: Stream-copy tmpFile directly over cache.dpk (works on Android FUSE where rename fails)
+      if (!swapped) {
+        try {
+          await _copyFileStreaming(tmpFile, _dpkFile);
+          try {
+            if (await tmpFile.exists()) await tmpFile.delete();
+          } catch (_) {}
+          swapped = true;
+        } catch (e3) {
+          lastSwapErr = e3;
+          debugPrint('[OfflineCache] VPS swap strategy 3 (stream-copy) failed: $e3');
+        }
+      }
+
+      if (!swapped) {
+        if (backedUp && !await _dpkFile.exists() && await bakFile.exists()) {
+          try {
+            await bakFile.rename(_dpkFile.path);
+          } catch (_) {}
+        }
+        _isSwappingDpk = false;
+        await _loadDpkIndex();
+        final errStr = (lastSwapErr ?? '').toString();
+        if (errStr.toLowerCase().contains('permission') ||
+            errStr.toLowerCase().contains('operation not permitted') ||
+            errStr.toLowerCase().contains('errno = 13')) {
+          throw const FormatException(
+            'ဖုန်း Storage ခွင့်ပြုချက် မရှိသေးပါ — SETTING တွင် Offline Cache ရှင်းပြီး ထပ်စမ်းပါ',
+          );
+        }
+        throw FormatException('ဖိုင်အစားထိုးမရပါ ($errStr)');
+      }
+    } finally {
+      _isSwappingDpk = false;
     }
 
     final bool loaded = await _loadDpkIndex();
@@ -3471,11 +3566,13 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
           final activeClient = HttpClient()
             ..connectionTimeout = const Duration(seconds: 10)
-            ..idleTimeout = const Duration(seconds: 20);
+            ..idleTimeout = const Duration(seconds: 20)
+            ..autoUncompress = false;
           _activeVpsClient = activeClient;
 
-          final req = await activeClient.getUrl(Uri.parse(dlUrl));
+          final req = await activeClient.getUrl(_withVersionParam(dlUrl, remoteVersion));
           req.headers.set('Cache-Control', 'no-cache');
+          req.headers.set('Accept-Encoding', 'identity');
           if (committed > 0) {
             req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
           }
@@ -3539,14 +3636,25 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           if (!await parentDir.exists()) {
             await parentDir.create(recursive: true);
           }
+          if (openAppend && await tmpFile.exists()) {
+            final curFileLen = await tmpFile.length();
+            if (curFileLen != committed) {
+              // Avoid POSIX O_APPEND offset drift: restart cleanly if partial file size diverged
+              await resp.drain();
+              activeClient.close(force: true);
+              _activeVpsClient = null;
+              if (!restartedZero) {
+                restartedZero = true;
+                committed = 0;
+                await _deleteVpsPartialFiles();
+                continue;
+              }
+              openAppend = false;
+              committed = 0;
+            }
+          }
           final RandomAccessFile activeRaf =
               await tmpFile.open(mode: openAppend ? FileMode.append : FileMode.write);
-          if (openAppend) {
-            if (await activeRaf.length() != committed) {
-              await activeRaf.truncate(committed);
-            }
-            await activeRaf.setPosition(committed);
-          }
 
           final writeBuf = BytesBuilder(copy: false);
           const int flushLimit = 512 * 1024;
@@ -5919,13 +6027,13 @@ class _DpkEntry {
   });
 }
 
-// Pure-Dart SHA-256 (FIPS 180-4) executed inside compute() isolate — zero extra pubspec dependencies.
-String _computeFileSha256Isolate(String filePath) {
+// Streaming SHA-256 executed inside compute() isolate using package:crypto (<128 KB RAM, no OOM on 25-80 MB packs).
+Future<String> _computeFileSha256Isolate(String filePath) async {
   try {
     final file = File(filePath);
     if (!file.existsSync()) return '';
-    final bytes = file.readAsBytesSync();
-    return _sha256HexPureDart(bytes);
+    final digest = await crypto.sha256.bind(file.openRead()).first;
+    return digest.toString().toLowerCase();
   } catch (_) {
     return '';
   }
