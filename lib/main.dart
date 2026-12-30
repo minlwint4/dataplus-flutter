@@ -278,8 +278,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     if (clamped == 0) {
       _webController.navigateTo('/');
     } else if (clamped == 1) {
-      _cartController.navigateTo('/cart');
-      _cartController.refreshStorage();
+      _cartController.openCartTab(
+        hasNewCartItems: MainNavigationScreen.cartCountNotifier.value > 0,
+      );
     } else if (clamped == 3) {
       _watchHomeResetTrigger.value++;
       _engine.updateStorageInfo();
@@ -560,6 +561,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
               WebPortalScreen(
                 controller: _webController,
                 initialRoute: '/',
+                isActiveTab: _currentIndex == 0,
                 onTabChangeRequested: (index) => _selectTab(index),
                 onOpenSettingRequested: () => _openSettingSheet(context),
                 onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
@@ -567,6 +569,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
               WebPortalScreen(
                 controller: _cartController,
                 initialRoute: '/cart',
+                isActiveTab: _currentIndex == 1,
                 onTabChangeRequested: (index) => _selectTab(index),
                 onOpenSettingRequested: () => _openSettingSheet(context),
                 onCartCountChanged: (cnt) => MainNavigationScreen.cartCountNotifier.value = cnt,
