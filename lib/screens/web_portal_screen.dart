@@ -21,6 +21,10 @@ class WebPortalController {
   void refreshStorage() {
     _state?.refreshStorageBridge();
   }
+
+  Future<void> openCartTab({required bool hasNewCartItems}) async {
+    await _state?.openCartTab(hasNewCartItems: hasNewCartItems);
+  }
 }
 
 class WebPortalScreen extends StatefulWidget {
@@ -29,6 +33,7 @@ class WebPortalScreen extends StatefulWidget {
   final ValueChanged<int>? onCartCountChanged;
   final WebPortalController? controller;
   final String initialRoute;
+  final bool isActiveTab;
 
   const WebPortalScreen({
     super.key,
@@ -37,6 +42,7 @@ class WebPortalScreen extends StatefulWidget {
     this.onCartCountChanged,
     this.controller,
     this.initialRoute = '/',
+    this.isActiveTab = true,
   });
 
   @override
@@ -95,6 +101,44 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
   Future<void> refreshStorageBridge() async {
     if (!mounted) return;
+    await _sendStorageToWeb();
+  }
+
+  Future<void> openCartTab({required bool hasNewCartItems}) async {
+    if (!mounted) return;
+    String curUrl = '';
+    try {
+      curUrl = await _controller.currentUrl() ?? '';
+    } catch (_) {}
+    final curPath = Uri.tryParse(curUrl)?.path.toLowerCase() ?? '';
+
+    // Keep the /download/<code> ("DOWNLOADER ဖြင့် ဒေါင်းမည်") page open in CART
+    // unless the user has actually added new items to Cart.
+    if (curPath.startsWith('/download/')) {
+      if (!hasNewCartItems) {
+        return;
+      }
+      navigateToRoute('/cart');
+      await _sendStorageToWeb();
+      return;
+    }
+
+    // If already on /cart, refresh items without disrupting active code-entry / submitted UI
+    if (curPath == '/cart') {
+      try {
+        await _controller.runJavaScript('''
+          (function() {
+            if (typeof loadCart === 'function' && !window.isCodeSectionOpen && !window.isSavingCart && !window.isCartSavedSuccess) {
+              loadCart();
+            }
+          })();
+        ''');
+      } catch (_) {}
+      await _sendStorageToWeb();
+      return;
+    }
+
+    navigateToRoute('/cart');
     await _sendStorageToWeb();
   }
 
@@ -982,8 +1026,6 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
             widget.onCartCountChanged?.call(count < 0 ? 0 : count);
           } else if (msg == 'open_setting') {
             widget.onOpenSettingRequested?.call();
-          } else if (msg == 'open_queue') {
-            widget.onTabChangeRequested?.call(2);
           }
         },
       )
@@ -1303,6 +1345,7 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
 
     if (finalUrls.isNotEmpty) {
       _engine.addUrls(finalUrls);
+      widget.onTabChangeRequested?.call(2);
 
       final mediaUrls = finalUrls.where((u) => !u.toLowerCase().endsWith('.apk')).toList();
 
@@ -1475,9 +1518,9 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: false,
+      canPop: !widget.isActiveTab,
       onPopInvokedWithResult: (bool didPop, Object? result) async {
-        if (didPop) return;
+        if (didPop || !widget.isActiveTab) return;
 
         if (await _controller.canGoBack()) {
           await _controller.goBack();
