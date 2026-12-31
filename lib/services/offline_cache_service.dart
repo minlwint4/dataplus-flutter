@@ -69,6 +69,8 @@ class OfflineCacheService {
   final Map<String, _DpkEntry> _dpkBinaryIndex = {};
   final Map<String, _DpkEntry> _dpkPageIndex = {};
   final Map<String, String> _dpkPosterVersions = {};
+  final Map<String, Map<String, String>> _dpkManifestFolders = {};
+  final Map<String, String> _dpkBaseThumbMap = {};
   final Set<String> _dpkExtractingKeys = {};
   final Map<String, Uint8List> _dpkRamSliceCache = {};
   final Map<String, DateTime> _lastRouteRefreshAt = {};
@@ -272,6 +274,8 @@ class OfflineCacheService {
     _dpkBinaryIndex.clear();
     _dpkPageIndex.clear();
     _dpkPosterVersions.clear();
+    _dpkManifestFolders.clear();
+    _dpkBaseThumbMap.clear();
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
@@ -385,33 +389,29 @@ class OfflineCacheService {
               if (mVer.isNotEmpty) {
                 _dpkManifestVersion = mVer;
               }
-              final Map<String, dynamic> syncedManifest = {};
               final foldersRaw = parsed['folders'];
               if (foldersRaw is Map) {
                 foldersRaw.forEach((relKey, val) {
                   if (val is Map) {
                     final relStr = relKey.toString();
                     final posterPath = (val['poster'] ?? '$relStr/folder.jpg').toString();
-                    final modStr = (val['modified_time'] ?? val['poster_v'] ?? '').toString();
-                    final posterV = (val['poster_v'] ?? modStr).toString();
+                    final modStr = _normTs((val['modified_time'] ?? val['poster_v'] ?? '').toString());
+                    final posterV = _normTs((val['poster_v'] ?? modStr).toString());
                     final cKey = _normalizeCanonicalBinaryKey(
                       Uri(path: '/api/poster', queryParameters: {'path': posterPath}),
                     );
                     if (posterV.isNotEmpty) {
                       _dpkPosterVersions[cKey] = posterV;
                     }
-                    syncedManifest[relStr] = {
+                    _dpkManifestFolders[relStr] = {
                       'modified_time': modStr,
                       'poster': posterPath,
                     };
                   }
                 });
               }
-              if (syncedManifest.isNotEmpty && _cacheRoot != null) {
-                try {
-                  final mf = File('${_cacheRoot!.path}/manifest.json');
-                  await mf.writeAsString(jsonEncode(syncedManifest));
-                } catch (_) {}
+              if (_dpkManifestFolders.isNotEmpty && _cacheRoot != null) {
+                await _compactDiskManifestFile();
               }
               final thumbsRaw = parsed['thumb_map'];
               if (thumbsRaw is Map) {
@@ -419,10 +419,11 @@ class OfflineCacheService {
                   final ks = k.toString().trim().toLowerCase();
                   final vs = v.toString().trim();
                   if (ks.isNotEmpty && vs.isNotEmpty) {
+                    _dpkBaseThumbMap[ks] = vs;
                     _thumbMap[ks] = vs;
                   }
                 });
-                await _saveThumbMap();
+                await _compactDiskThumbMapFile();
               }
             }
           } catch (_) {}
@@ -576,9 +577,13 @@ class OfflineCacheService {
     if (_server != null) return;
 
     await _initDirectories();
+    await _sweepStaleTrashDirs();
     await _loadVpsPrefs();
     await _loadDpkIndex();
     await buildPosterIndex();
+    if (_dpkBinaryIndex.isNotEmpty || _dpkPageIndex.isNotEmpty) {
+      await _pruneDuplicateDiskCacheFiles(keepUpdatedCorePages: false);
+    }
     await _startLocalProxyServer();
     _listenNativeWifiChanges();
     await _ensureWifiBound();
@@ -652,7 +657,7 @@ class OfflineCacheService {
     final asInt = int.tryParse(s);
     if (asInt != null) return asInt.toString();
     final asNum = double.tryParse(s);
-    if (asNum != null && asNum.isFinite) return asNum.round().toString();
+    if (asNum != null && asNum.isFinite) return asNum.truncate().toString();
     return s;
   }
 
@@ -770,22 +775,9 @@ class OfflineCacheService {
     return decodedPath;
   }
 
-  bool _isCategoryBannerKey(String canonNorm) {
-    final qIdx = canonNorm.indexOf('?path=');
-    if (qIdx == -1) return false;
-    final relP = canonNorm.substring(qIdx + 6);
-    if (relP.isEmpty) return false;
-    return '/'.allMatches(relP).length <= 1;
-  }
-
   bool _isWatchBannerKey(String canonNorm) {
     return canonNorm == '/static/watch_movies.jpg' ||
         canonNorm == '/static/watch_series.jpg';
-  }
-
-  bool _isSharedStaticAssetKey(String canonNorm) {
-    return canonNorm == '/static/detail.css' ||
-        canonNorm == '/static/detail.js';
   }
 
   String _defaultMimeForPath(String path) {
@@ -2437,9 +2429,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       return;
     }
 
-    final bool isCategoryBanner = _isCategoryBannerKey(canonNorm) || _isWatchBannerKey(canonNorm);
-    final bool dpkFresh = !isCategoryBanner &&
-        dpkEntry != null &&
+    final bool dpkFresh = dpkEntry != null &&
         (incomingV.isEmpty ||
             (cleanPackedV.isNotEmpty && incomingV == cleanPackedV) ||
             incomingTs == 0 ||
@@ -2526,7 +2516,23 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         final bodyBytes = await _readAllBytes(upResp).timeout(const Duration(milliseconds: 2200));
         final bodyStr = utf8.decode(bodyBytes, allowMalformed: true);
         final contentType = upResp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
-        await _savePageCache(cacheFile, contentType, bodyStr);
+        final normKey = _normalizeRouteKey(uri);
+        final dpkEntry = _dpkPageIndex[normKey];
+        bool sameAsPack = false;
+        if (dpkEntry != null) {
+          final dpkBytes = await _readDpkSlice(dpkEntry);
+          if (dpkBytes != null && dpkBytes.isNotEmpty) {
+            final dpkStr = utf8.decode(dpkBytes, allowMalformed: true);
+            sameAsPack = (dpkStr == bodyStr);
+          }
+        }
+        if (sameAsPack) {
+          try {
+            if (await cacheFile.exists()) await cacheFile.delete();
+          } catch (_) {}
+        } else {
+          await _savePageCache(cacheFile, contentType, bodyStr);
+        }
       } else {
         await upResp.drain().timeout(const Duration(milliseconds: 600));
       }
@@ -4095,6 +4101,114 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     }
   }
 
+  Future<void> _sweepStaleTrashDirs() async {
+    try {
+      final root = _cacheRoot;
+      if (root == null || !await root.exists()) return;
+      final stale = <Directory>[];
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is Directory) {
+          final name = entity.path.split('/').last;
+          if (name.contains('_trash_')) {
+            stale.add(entity);
+          }
+        }
+      }
+      if (stale.isNotEmpty) {
+        await Future.wait(stale.map(_deleteDirectoryFast));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _writeDeltaManifestFile(Map fullManifest) async {
+    try {
+      final root = _cacheRoot;
+      if (root == null) return;
+      final mf = File('${root.path}/manifest.json');
+      if (_dpkManifestFolders.isEmpty) {
+        await mf.writeAsString(jsonEncode(fullManifest));
+        return;
+      }
+      final Map<String, dynamic> delta = {};
+      fullManifest.forEach((relKey, val) {
+        if (val is! Map) return;
+        final rel = relKey.toString();
+        final mod = _normTs((val['modified_time'] ?? '').toString());
+        final poster = (val['poster'] ?? '$rel/folder.jpg').toString();
+        final base = _dpkManifestFolders[rel];
+        if (base == null || _normTs(base['modified_time'] ?? '') != mod || (base['poster'] ?? '') != poster) {
+          delta[rel] = {'modified_time': mod, 'poster': poster};
+        }
+      });
+      if (delta.isEmpty) {
+        if (await mf.exists()) await mf.delete();
+      } else {
+        await mf.writeAsString(jsonEncode(delta));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _compactDiskManifestFile() async {
+    try {
+      final root = _cacheRoot;
+      if (root == null) return;
+      final mf = File('${root.path}/manifest.json');
+      if (!await mf.exists()) return;
+      final parsed = jsonDecode(await mf.readAsString());
+      if (parsed is Map) {
+        await _writeDeltaManifestFile(parsed);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _compactDiskThumbMapFile() async {
+    try {
+      final f = _thumbMapFile;
+      if (f == null || !await f.exists()) return;
+      final parsed = jsonDecode(await f.readAsString());
+      if (parsed is Map) {
+        parsed.forEach((k, v) {
+          final ks = k.toString().trim().toLowerCase();
+          final vs = v.toString().trim();
+          if (ks.isNotEmpty && vs.isNotEmpty) {
+            _thumbMap[ks] = vs;
+          }
+        });
+      }
+      await _saveThumbMap();
+    } catch (_) {}
+  }
+
+  Future<Map<String, String>?> _fetchTextInMemory(
+    String host,
+    String pathWithQuery,
+    String devId,
+  ) async {
+    try {
+      final parsed = Uri.parse('http://$host:1000$pathWithQuery');
+      final fetchQuery = Map<String, String>.from(parsed.queryParameters);
+      if (devId.isNotEmpty) fetchQuery['device_id'] = devId;
+      final fetchUri = parsed.replace(queryParameters: fetchQuery.isEmpty ? null : fetchQuery);
+
+      final client = _getSyncHttpClient();
+      final req = await client.getUrl(fetchUri);
+      req.headers.set('Connection', 'keep-alive');
+      req.headers.set('X-DP-Cache-Sync', '1');
+      if (devId.isNotEmpty) {
+        req.headers.set('X-DP-Device-ID', devId);
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      if (resp.statusCode == 200) {
+        final bytes = await _readAllBytes(resp).timeout(const Duration(seconds: 4));
+        final bodyStr = utf8.decode(bytes, allowMalformed: true);
+        final ct = resp.headers.contentType?.toString() ?? 'text/html; charset=utf-8';
+        return {'body': bodyStr, 'ct': ct};
+      }
+      await resp.drain().timeout(const Duration(milliseconds: 800));
+    } catch (_) {}
+    return null;
+  }
+
   // ==================== HYBRID (SINGLE PACK + DELTA) CATALOG SYNC ENGINE ====================
   Future<void> syncCatalogInBackground(String host, {bool forceRestart = false}) async {
     if (_isSyncing && !forceRestart) return;
@@ -4127,6 +4241,9 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
       final manifestFile = File('${_cacheRoot!.path}/manifest.json');
       final Map manifest = {};
+      _dpkManifestFolders.forEach((rel, meta) {
+        manifest[rel] = Map<String, String>.from(meta);
+      });
       if (await manifestFile.exists()) {
         try {
           final parsedManifest = jsonDecode(await manifestFile.readAsString());
@@ -4239,6 +4356,10 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
             total: 100,
             syncing: true,
           ));
+          manifest.clear();
+          _dpkManifestFolders.forEach((rel, meta) {
+            manifest[rel] = Map<String, String>.from(meta);
+          });
           if (await manifestFile.exists()) {
             try {
               final parsedAfter = jsonDecode(await manifestFile.readAsString());
@@ -4269,6 +4390,16 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       }
       _needsPackRetry = false;
 
+      // Always refresh tiny user-specific JSONs; hold core HTML/JSON in RAM first so pages/ doesn't bloat with duplicates
+      final userPaths = [
+        if (userName.isNotEmpty) '/api/user/history?name=${Uri.encodeComponent(userName)}',
+        if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
+      ];
+      for (final p in userPaths) {
+        if (!_isOnline || _syncGeneration != myGen) break;
+        await _prefetchTextPath(host, p, devId);
+      }
+
       final corePaths = [
         '/',
         '/folder/MOVIES',
@@ -4276,16 +4407,26 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         '/cart',
         '/profile',
         '/api/folders/all',
-        if (userName.isNotEmpty) '/api/user/history?name=${Uri.encodeComponent(userName)}',
-        if (userName.isNotEmpty) '/api/user/copied_movies?name=${Uri.encodeComponent(userName)}',
       ];
-
-      final Map cachedHtmlMap = {};
-      for (final p in corePaths) {
-        if (!_isOnline || _syncGeneration != myGen) break;
-        final html = await _prefetchTextPath(host, p, devId);
-        if (html != null) {
-          cachedHtmlMap[p] = html;
+      final Map<String, Map<String, String>> coreMemMap = {};
+      if (!packInstalled) {
+        for (final p in corePaths) {
+          if (!_isOnline || _syncGeneration != myGen) break;
+          final normKey = _normalizeRouteKey(Uri.parse('http://$host:1000$p'));
+          if (!_dpkPageIndex.containsKey(normKey)) {
+            final html = await _prefetchTextPath(host, p, devId);
+            if (html != null) {
+              coreMemMap[p] = {
+                'body': html,
+                'ct': p == '/api/folders/all' ? 'application/json; charset=utf-8' : 'text/html; charset=utf-8',
+              };
+            }
+          } else if (p == '/' || p == '/folder/MOVIES' || p == '/folder/SERIES' || p == '/api/folders/all') {
+            final fetched = await _fetchTextInMemory(host, p, devId);
+            if (fetched != null) {
+              coreMemMap[p] = fetched;
+            }
+          }
         }
       }
 
@@ -4303,22 +4444,20 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         if (!_isOnline || _syncGeneration != myGen) break;
         final sUri = Uri.parse('http://$host:1000$staticPath');
         final cKey = _normalizeCanonicalBinaryKey(sUri);
-        // Always check conditional update (ETag/Last-Modified) for Watch banners & shared CSS/JS so server edits sync automatically
-        if (!_isWatchBannerKey(cKey) &&
-            !_isSharedStaticAssetKey(cKey) &&
-            _dpkBinaryIndex.containsKey(cKey)) {
+        // Never duplicate static assets already bundled in cache.dpk
+        if (_dpkBinaryIndex.containsKey(cKey)) {
           continue;
         }
         await _syncSingleBinaryAsset(host, sUri, forceRefresh: false);
       }
 
-      // Prefetch home ('/') featured images not in cache.dpk, plus always keep HD category banners (MOVIES/SERIES) updated
-      final homeHtml = (cachedHtmlMap['/'] ?? '').toString();
+      // Prefetch home ('/') featured images only if not already bundled in cache.dpk
+      final homeHtml = (coreMemMap['/']?['body'] ?? '').toString();
       if (homeHtml.isNotEmpty) {
         for (final imgUri in _extractImageUrisFromHtml(host, homeHtml)) {
           if (!_isOnline || _syncGeneration != myGen) break;
           final cKey = _normalizeCanonicalBinaryKey(imgUri);
-          if (!_isCategoryBannerKey(cKey) && _dpkBinaryIndex.containsKey(cKey)) continue;
+          if (_dpkBinaryIndex.containsKey(cKey)) continue;
           await _yieldIfUserBrowsing();
           await _syncSingleBinaryAsset(host, imgUri, forceRefresh: false);
         }
@@ -4327,7 +4466,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       final Map uniqueFolders = {};
 
       for (final catPath in ['/folder/MOVIES', '/folder/SERIES']) {
-        final html = (cachedHtmlMap[catPath] ?? '').toString();
+        final html = (coreMemMap[catPath]?['body'] ?? '').toString();
         final cardMatches =
             RegExp(r'data-rel="([^"]+)"[^>]*data-mod="([^"]*)"').allMatches(html);
         for (final m in cardMatches) {
@@ -4344,12 +4483,13 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       }
 
       try {
-        final foldersUri = Uri.parse('http://$host:1000/api/folders/all');
-        final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-        final req = await client.getUrl(foldersUri);
-        final resp = await req.close().timeout(const Duration(seconds: 6));
-        if (resp.statusCode == 200) {
-          final body = await resp.transform(utf8.decoder).join();
+        String? foldersJsonBody = coreMemMap['/api/folders/all']?['body'];
+        if (foldersJsonBody == null || foldersJsonBody.isEmpty) {
+          final memFolders = await _fetchTextInMemory(host, '/api/folders/all', devId);
+          foldersJsonBody = memFolders?['body'];
+        }
+        if (foldersJsonBody != null && foldersJsonBody.isNotEmpty) {
+          final body = foldersJsonBody;
           final folders = jsonDecode(body);
           if (folders is List) {
             for (final rawItem in folders) {
@@ -4367,7 +4507,6 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
             }
           }
         }
-        client.close();
       } catch (_) {}
 
 
@@ -4388,23 +4527,13 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         final pageExistsOnDisk = File('${_pagesDir!.path}/$pageKey.json').existsSync();
         final inPack = _dpkPageIndex.containsKey(routeNorm);
 
-        String normTs(String raw) {
-          final s = raw.trim();
-          if (s.isEmpty) return '';
-          final asInt = int.tryParse(s);
-          if (asInt != null) return asInt.toString();
-          final asNum = double.tryParse(s);
-          if (asNum != null && asNum.isFinite) return asNum.round().toString();
-          return s;
-        }
-
-        final cleanModTime = normTs(modTime);
+        final cleanModTime = _normTs(modTime);
         final prev = manifest[rel];
-        final prevMod = prev != null ? normTs(prev['modified_time'].toString()) : '';
+        final prevMod = prev != null ? _normTs(prev['modified_time'].toString()) : '';
         final posterNorm = _normalizeCanonicalBinaryKey(
           Uri(path: '/api/poster', queryParameters: {'path': item['poster'].toString()}),
         );
-        final packMod = normTs(_dpkPosterVersions[posterNorm] ?? '');
+        final packMod = _normTs(_dpkPosterVersions[posterNorm] ?? '');
 
         final bool matchedManifest = prev != null && prevMod == cleanModTime && pageExistsOnDisk;
         final bool matchedPack = inPack && (packMod.isEmpty || packMod == cleanModTime);
@@ -4418,6 +4547,16 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
       _syncTotalCount = itemsToSync.length;
       _syncDoneCount = 0;
+      if (_syncTotalCount > 0 && coreMemMap.isNotEmpty) {
+        for (final entry in coreMemMap.entries) {
+          final p = entry.key;
+          if (p == '/' || p == '/folder/MOVIES' || p == '/folder/SERIES' || p == '/api/folders/all') {
+            final parsed = Uri.parse('http://$host:1000$p');
+            final cFile = File('${_pagesDir!.path}/${_hashKey(_normalizeRouteKey(parsed))}.json');
+            await _savePageCache(cFile, entry.value['ct'] ?? 'text/html; charset=utf-8', entry.value['body'] ?? '');
+          }
+        }
+      }
       if (_syncTotalCount > 0) {
         reportedCacheSync = true;
         unawaited(_reportCacheProgress(
@@ -4442,7 +4581,8 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           final mod = item['modified_time'];
           final poster = (item['poster'] ?? '').toString();
           if (poster.isNotEmpty) {
-            final posterQuery = 'path=${Uri.encodeComponent(poster)}${mod != null ? '&v=$mod' : ''}';
+            final cleanMod = mod != null ? _normTs(mod.toString()) : '';
+            final posterQuery = 'path=${Uri.encodeComponent(poster)}${cleanMod.isNotEmpty ? '&v=$cleanMod' : ''}';
             final posterUri = Uri.parse('http://$host:1000/api/poster?$posterQuery');
             await _syncSingleBinaryAsset(host, posterUri, forceRefresh: true);
           }
@@ -4499,7 +4639,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
               if (canonImgKey.startsWith('/api/thumbnail') || !canonImgKey.endsWith('/folder.jpg')) {
                 continue;
               }
-              if (!_isCategoryBannerKey(canonImgKey) && _dpkBinaryIndex.containsKey(canonImgKey)) {
+              if (_dpkBinaryIndex.containsKey(canonImgKey)) {
                 continue;
               }
               final k = _hashKey(canonImgKey);
@@ -4540,7 +4680,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
         if (i % 48 == 0 && i > 0) {
           try {
-            await manifestFile.writeAsString(jsonEncode(manifest));
+            await _writeDeltaManifestFile(manifest);
           } catch (_) {}
         }
         if (!syncUiNotifier.value.isBlockingOverlay) {
@@ -4550,9 +4690,9 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
       if (_syncGeneration == myGen) {
         _lastCatalogSyncAt = DateTime.now();
-        await manifestFile.writeAsString(jsonEncode(manifest));
+        await _writeDeltaManifestFile(manifest);
         await _saveThumbMap();
-        await _pruneDuplicateDiskCacheFiles();
+        await _pruneDuplicateDiskCacheFiles(keepUpdatedCorePages: _syncTotalCount > 0);
         await buildPosterIndex();
         await _enforceCacheSizeLimit();
       }
@@ -4840,33 +4980,75 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         }
       }
 
-      if (trashDirs.isNotEmpty) {
-        unawaited(Future.delayed(const Duration(seconds: 1), () async {
+      unawaited(Future.delayed(const Duration(seconds: 1), () async {
+        if (trashDirs.isNotEmpty) {
           await Future.wait(trashDirs.map(_deleteDirectoryFast));
-        }));
-      }
+        }
+        await _sweepStaleTrashDirs();
+      }));
     } catch (_) {}
   }
 
   /// Removes any loose files in `posters/` and `pages/` whose exact content is
   /// already bundled inside `cache.dpk` so total cache stays at single-copy size.
-  Future<void> _pruneDuplicateDiskCacheFiles() async {
+  Future<void> _pruneDuplicateDiskCacheFiles({bool keepUpdatedCorePages = false}) async {
     if (_dpkBinaryIndex.isEmpty && _dpkPageIndex.isEmpty) return;
 
     try {
+      // Identify genuine delta folders (newer/changed compared to _dpkManifestFolders)
+      final Set<String> deltaRouteHashes = {};
+      final Set<String> deltaPosterHashes = {};
+      if (_cacheRoot != null && _dpkManifestFolders.isNotEmpty) {
+        final mf = File('${_cacheRoot!.path}/manifest.json');
+        if (await mf.exists()) {
+          try {
+            final parsed = jsonDecode(await mf.readAsString());
+            if (parsed is Map) {
+              parsed.forEach((relKey, val) {
+                if (val is! Map) return;
+                final rel = relKey.toString().replaceAll('\\', '/').trim();
+                final mod = _normTs((val['modified_time'] ?? '').toString());
+                final poster = (val['poster'] ?? '$rel/folder.jpg').toString();
+                final base = _dpkManifestFolders[rel];
+                if (base == null ||
+                    _normTs(base['modified_time'] ?? '') != mod ||
+                    (base['poster'] ?? '') != poster) {
+                  final rKey = _normalizeRouteKey(Uri(path: '/folder/$rel'));
+                  deltaRouteHashes.add(_hashKey(rKey));
+                  final pKey = _normalizeCanonicalBinaryKey(
+                    Uri(path: '/api/poster', queryParameters: {'path': poster}),
+                  );
+                  deltaPosterHashes.add(_hashKey(pKey));
+                }
+              });
+            }
+          } catch (_) {}
+        }
+      }
+
       if (_postersDir != null && await _postersDir!.exists() && _dpkBinaryIndex.isNotEmpty) {
         final Map<String, String> packedHashToCanon = {};
         for (final canonKey in _dpkBinaryIndex.keys) {
-          if (_isCategoryBannerKey(canonKey) || _isWatchBannerKey(canonKey) || _isSharedStaticAssetKey(canonKey)) continue;
+          // Keep only the 2 materialized Watch-tab banners for 0ms Flutter FileImage rendering
+          if (_isWatchBannerKey(canonKey)) continue;
           packedHashToCanon[_hashKey(canonKey)] = canonKey;
         }
 
         await for (final entity in _postersDir!.list(followLinks: false)) {
-          if (entity is! File || !entity.path.endsWith('.bin')) continue;
+          if (entity is! File) continue;
           final fileName = entity.path.split('/').last;
+          if (fileName.endsWith('.meta')) {
+            final hash = fileName.substring(0, fileName.length - 5);
+            if (!File('${_postersDir!.path}/$hash.bin').existsSync()) {
+              try { await entity.delete(); } catch (_) {}
+            }
+            continue;
+          }
+          if (!fileName.endsWith('.bin')) continue;
           final hash = fileName.substring(0, fileName.length - 4);
           final canonKey = packedHashToCanon[hash];
           if (canonKey == null) continue;
+          if (deltaPosterHashes.contains(hash)) continue;
 
           final metaFile = File('${_postersDir!.path}/$hash.meta');
           bool keepNewerDelta = false;
@@ -4895,7 +5077,11 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       if (_pagesDir != null && await _pagesDir!.exists() && _dpkPageIndex.isNotEmpty) {
         final Set<String> packedPageHashes = {};
         for (final routeKey in _dpkPageIndex.keys) {
-          if (routeKey == '/' || routeKey == '/folder/movies' || routeKey == '/folder/series') {
+          if (keepUpdatedCorePages &&
+              (routeKey == '/' ||
+                  routeKey == '/folder/movies' ||
+                  routeKey == '/folder/series' ||
+                  routeKey == '/api/folders/all')) {
             continue;
           }
           packedPageHashes.add(_hashKey(routeKey));
@@ -4906,17 +5092,20 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           final fileName = entity.path.split('/').last;
           final hash = fileName.substring(0, fileName.length - 5);
           if (!packedPageHashes.contains(hash)) continue;
+          if (deltaRouteHashes.contains(hash)) continue;
 
           bool keepNewerPage = false;
-          try {
-            final raw = jsonDecode(await entity.readAsString());
-            if (raw is Map && raw['updated_at'] is num && _dpkBuiltAt > 0) {
-              final updatedSec = (raw['updated_at'] as num).toInt() ~/ 1000;
-              if (updatedSec > _dpkBuiltAt + 60) {
-                keepNewerPage = true;
+          if (keepUpdatedCorePages) {
+            try {
+              final raw = jsonDecode(await entity.readAsString());
+              if (raw is Map && raw['updated_at'] is num && _dpkBuiltAt > 0) {
+                final updatedSec = (raw['updated_at'] as num).toInt() ~/ 1000;
+                if (updatedSec > _dpkBuiltAt + 60) {
+                  keepNewerPage = true;
+                }
               }
-            }
-          } catch (_) {}
+            } catch (_) {}
+          }
 
           if (!keepNewerPage) {
             try {
@@ -5028,6 +5217,8 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     _dpkBinaryIndex.clear();
     _dpkPageIndex.clear();
     _dpkPosterVersions.clear();
+    _dpkManifestFolders.clear();
+    _dpkBaseThumbMap.clear();
     _dpkExtractingKeys.clear();
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
@@ -5124,11 +5315,12 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         }());
       }
 
-      if (trashDirs.isNotEmpty) {
-        unawaited(Future.delayed(const Duration(seconds: 2), () async {
+      unawaited(Future.delayed(const Duration(seconds: 2), () async {
+        if (trashDirs.isNotEmpty) {
           await Future.wait(trashDirs.map(_deleteDirectoryFast));
-        }));
-      }
+        }
+        await _sweepStaleTrashDirs();
+      }));
 
       return true;
     } catch (e) {
@@ -5248,8 +5440,26 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
   Future<void> _saveThumbMap() async {
     try {
       final f = _thumbMapFile;
-      if (f == null || _thumbMap.isEmpty) return;
-      await f.writeAsString(jsonEncode(_thumbMap));
+      if (f == null) return;
+      if (_dpkBaseThumbMap.isEmpty) {
+        if (_thumbMap.isEmpty) {
+          if (await f.exists()) await f.delete();
+        } else {
+          await f.writeAsString(jsonEncode(_thumbMap));
+        }
+        return;
+      }
+      final Map<String, String> delta = {};
+      _thumbMap.forEach((k, v) {
+        if (_dpkBaseThumbMap[k] != v) {
+          delta[k] = v;
+        }
+      });
+      if (delta.isEmpty) {
+        if (await f.exists()) await f.delete();
+      } else {
+        await f.writeAsString(jsonEncode(delta));
+      }
     } catch (_) {}
   }
 
@@ -5338,7 +5548,10 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         await _initDirectories();
       }
 
-      // 1. Load saved thumb_map.json
+      // 1. Seed from RAM base thumb_map, then overlay saved delta thumb_map.json
+      _dpkBaseThumbMap.forEach((k, v) {
+        _thumbMap.putIfAbsent(k, () => v);
+      });
       final tFile = _thumbMapFile;
       if (tFile != null && await tFile.exists()) {
         try {
@@ -5386,32 +5599,46 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         }
       } catch (_) {}
 
-      // 3. Load manifest.json for folder-name fallback matching
+      // 3. Load manifest from RAM (_dpkManifestFolders) + delta manifest.json for folder-name matching
       _manifestPosterEntries.clear();
+      final Map<String, Map<String, String>> combinedManifest = {};
+      _dpkManifestFolders.forEach((rel, meta) {
+        combinedManifest[rel] = meta;
+      });
       final manifestFile = File('${_cacheRoot!.path}/manifest.json');
       if (await manifestFile.exists()) {
         try {
           final parsed = jsonDecode(await manifestFile.readAsString());
           if (parsed is Map) {
             parsed.forEach((relKey, val) {
-              final rel = relKey.toString().replaceAll('\\', '/').trim();
-              if (rel.isEmpty || !rel.contains('/')) return;
-              final poster = (val is Map && val['poster'] != null && val['poster'].toString().trim().isNotEmpty)
-                  ? val['poster'].toString().trim()
-                  : '$rel/folder.jpg';
-              final folderName = rel.split('/').last;
-              final normFull = _normalizeNameForMatch(folderName);
-              final normNoYear = _normalizeNameForMatch(folderName, stripYear: true);
-              if (normFull.isEmpty && normNoYear.isEmpty) return;
-              _manifestPosterEntries.add(_ManifestPosterEntry(
-                posterRel: poster,
-                normFull: normFull,
-                normNoYear: normNoYear,
-              ));
+              if (val is Map) {
+                final rel = relKey.toString().replaceAll('\\', '/').trim();
+                final poster = (val['poster'] ?? '$rel/folder.jpg').toString().trim();
+                final mod = (val['modified_time'] ?? '').toString();
+                if (rel.isNotEmpty) {
+                  combinedManifest[rel] = {'modified_time': mod, 'poster': poster};
+                }
+              }
             });
           }
         } catch (_) {}
       }
+      combinedManifest.forEach((relKey, val) {
+        final rel = relKey.replaceAll('\\', '/').trim();
+        if (rel.isEmpty || !rel.contains('/')) return;
+        final poster = (val['poster'] != null && val['poster']!.trim().isNotEmpty)
+            ? val['poster']!.trim()
+            : '$rel/folder.jpg';
+        final folderName = rel.split('/').last;
+        final normFull = _normalizeNameForMatch(folderName);
+        final normNoYear = _normalizeNameForMatch(folderName, stripYear: true);
+        if (normFull.isEmpty && normNoYear.isEmpty) return;
+        _manifestPosterEntries.add(_ManifestPosterEntry(
+          posterRel: poster,
+          normFull: normFull,
+          normNoYear: normNoYear,
+        ));
+      });
 
       // Sort longest folder name first so specific titles match before shorter prefixes
       _manifestPosterEntries.sort((a, b) => b.normFull.length.compareTo(a.normFull.length));
