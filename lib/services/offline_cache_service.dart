@@ -2216,12 +2216,31 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         client.connectionTimeout = const Duration(seconds: 2);
         final targetUri = Uri.parse(
             'http://$host:1000${request.uri.path}${request.uri.hasQuery ? '?${request.uri.query}' : ''}');
+        final bool isRequestUpload = path == '/api/request/submit';
+        if (isRequestUpload) {
+          client.connectionTimeout = const Duration(seconds: 8);
+        }
         final upReq = await client.openUrl(request.method, targetUri);
         final ct = request.headers.contentType;
         if (ct != null) upReq.headers.contentType = ct;
+        if (isRequestUpload) {
+          final cookieHeader = request.headers.value('cookie');
+          if (cookieHeader != null) {
+            upReq.headers.set('Cookie', cookieHeader);
+          }
+          final devId = await _getDeviceIdFast();
+          if (devId.isNotEmpty) {
+            upReq.headers.set('X-DP-Device-ID', devId);
+          }
+        }
+        if (bodyBytes.isNotEmpty) {
+          upReq.contentLength = bodyBytes.length;
+        }
         upReq.add(bodyBytes);
 
-        final upResp = await upReq.close().timeout(const Duration(seconds: 4));
+        final upResp = await upReq.close().timeout(
+          isRequestUpload ? const Duration(seconds: 60) : const Duration(seconds: 4),
+        );
         final respBytes = await _readAllBytes(upResp);
         final respText = utf8.decode(respBytes, allowMalformed: true);
 
@@ -2259,7 +2278,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         client.close();
         return;
       } catch (_) {
-        if (!_isSyncing) _markOfflineNow();
+        if (!_isSyncing && path != '/api/request/submit') _markOfflineNow();
         try {
           client?.close();
         } catch (_) {}
