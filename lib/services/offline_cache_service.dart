@@ -76,6 +76,8 @@ class OfflineCacheService {
   int _dpkRamSliceBytesUsed = 0;
   int _dpkBuiltAt = 0;
   String _dpkManifestVersion = '';
+  String _dpkDetailShellPre = '';
+  String _dpkDetailShellSuf = '';
 
   // ☁️ VPS Update State & Resume Download Control
   String _vpsPackUrl = _defaultVpsPackUrl;
@@ -193,12 +195,57 @@ class OfflineCacheService {
         final bytes = await _dpkRaf!.read(entry.length);
         if (bytes.length == entry.length) {
           Uint8List finalBytes = bytes;
-          if ((entry.kind == 2 || entry.kind == 3) &&
+          final lowMime = entry.mime.toLowerCase();
+          final shouldGunzip = entry.kind == 2 ||
+              entry.kind == 3 ||
+              entry.kind == 4 ||
+              (entry.kind == 1 &&
+                  (lowMime.startsWith('text/') ||
+                      lowMime.contains('javascript') ||
+                      lowMime.contains('json')));
+          if (shouldGunzip &&
               bytes.length >= 2 &&
               bytes[0] == 0x1F &&
               bytes[1] == 0x8B) {
             try {
               finalBytes = Uint8List.fromList(gzip.decode(bytes));
+            } catch (_) {
+              completer.complete(null);
+              return;
+            }
+          }
+          if (entry.kind == 4) {
+            if (_dpkDetailShellPre.isEmpty || _dpkDetailShellSuf.isEmpty) {
+              completer.complete(null);
+              return;
+            }
+            try {
+              final nlIdx = finalBytes.indexOf(0x0A);
+              if (nlIdx <= 0) {
+                completer.complete(null);
+                return;
+              }
+              final hdrJson = jsonDecode(
+                utf8.decode(Uint8List.sublistView(finalBytes, 0, nlIdx), allowMalformed: true),
+              );
+              if (hdrJson is! Map) {
+                completer.complete(null);
+                return;
+              }
+              final title = (hdrJson['t'] ?? '').toString();
+              final mAct = hdrJson['m'] == 1 || hdrJson['m'] == true;
+              final sAct = hdrJson['s'] == 1 || hdrJson['s'] == true;
+              final varsScript = (hdrJson['v'] ?? '').toString();
+              final bodyHtml = utf8.decode(
+                Uint8List.sublistView(finalBytes, nlIdx + 1),
+                allowMalformed: true,
+              );
+              final pre = _dpkDetailShellPre.replaceFirst('{{DP_TITLE}}', title);
+              final suf = _dpkDetailShellSuf
+                  .replaceFirst('{{DP_M_ACT}}', mAct ? ' active' : '')
+                  .replaceFirst('{{DP_S_ACT}}', sAct ? ' active' : '')
+                  .replaceFirst('{{DP_VARS}}', varsScript);
+              finalBytes = Uint8List.fromList(utf8.encode('$pre$bodyHtml$suf'));
             } catch (_) {
               completer.complete(null);
               return;
@@ -229,6 +276,8 @@ class OfflineCacheService {
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
     _dpkManifestVersion = '';
+    _dpkDetailShellPre = '';
+    _dpkDetailShellSuf = '';
 
     try {
       final f = _dpkFile;
@@ -264,6 +313,8 @@ class OfflineCacheService {
 
       int pos = 0;
       _DpkEntry? manifestEntry;
+      _DpkEntry? shellEntry;
+      bool hasKind4Pages = false;
 
       for (int i = 0; i < entryCount; i++) {
         if (pos + 3 > idxBytes.length) break;
@@ -296,14 +347,33 @@ class OfflineCacheService {
 
         if (kind == 1) {
           _dpkBinaryIndex[key] = entry;
-        } else if (kind == 2) {
+        } else if (kind == 2 || kind == 4) {
           _dpkPageIndex[key] = entry;
+          if (kind == 4) hasKind4Pages = true;
         } else if (kind == 3 && key == '__manifest__') {
           manifestEntry = entry;
+        } else if (kind == 3 && key == '__detail_shell__') {
+          shellEntry = entry;
         }
       }
 
       _dpkRaf = raf;
+
+      if (shellEntry != null) {
+        final sBytes = await _readDpkSlice(shellEntry);
+        if (sBytes != null && sBytes.isNotEmpty) {
+          try {
+            final parsedShell = jsonDecode(utf8.decode(sBytes, allowMalformed: true));
+            if (parsedShell is Map) {
+              _dpkDetailShellPre = (parsedShell['pre'] ?? '').toString();
+              _dpkDetailShellSuf = (parsedShell['suf'] ?? '').toString();
+            }
+          } catch (_) {}
+        }
+      }
+      if (hasKind4Pages && (_dpkDetailShellPre.isEmpty || _dpkDetailShellSuf.isEmpty)) {
+        _dpkPageIndex.removeWhere((_, e) => e.kind == 4);
+      }
 
       if (manifestEntry != null) {
         final mBytes = await _readDpkSlice(manifestEntry);
@@ -4121,7 +4191,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       final int localDpkBytes = hasDpkOnDisk ? await _dpkFile.length() : 0;
       final bool serverPackMuchSmaller = hasValidDpk &&
           packSizeBytes > 10240 &&
-          localDpkBytes > packSizeBytes + (15 * 1024 * 1024);
+          localDpkBytes > packSizeBytes + (5 * 1024 * 1024);
 
       // cache.dpk မရှိသေးသော ဖုန်းအသစ်/အရွယ်အစားကြီးနေသော pack အဟောင်းများကို lean cache.dpk ဖြင့် အစားထိုးမည်
       final bool needsSinglePack = packExists &&
@@ -4963,6 +5033,8 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
     _dpkManifestVersion = '';
+    _dpkDetailShellPre = '';
+    _dpkDetailShellSuf = '';
     _installedPackVersion = '';
     _installedPackSize = 0;
     _installedPackSha256 = '';
