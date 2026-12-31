@@ -1280,12 +1280,30 @@ class _WebPortalScreenState extends State<WebPortalScreen> {
     if (_controller.platform is AndroidWebViewController) {
       final androidController = _controller.platform as AndroidWebViewController;
       androidController.setOnShowFileSelector((FileSelectorParams params) async {
+        const channel = MethodChannel('com.dataplus/storage');
+        final bool allowMultiple = params.mode == FileSelectorMode.openMultiple;
         try {
-          const channel = MethodChannel('com.dataplus/storage');
-          final String? pickedPath = await channel.invokeMethod<String>('pickImage');
-          if (pickedPath != null && pickedPath.isNotEmpty) {
-            return [Uri.file(pickedPath).toString()];
+          final List<String>? pickedPaths = await channel.invokeListMethod<String>(
+            'pickImages',
+            <String, dynamic>{'allowMultiple': allowMultiple},
+          );
+          if (pickedPaths != null && pickedPaths.isNotEmpty) {
+            final validUris = pickedPaths
+                .where((p) => p.trim().isNotEmpty)
+                .map((p) => Uri.file(p).toString())
+                .toList();
+            if (validUris.isNotEmpty) {
+              return allowMultiple ? validUris : <String>[validUris.first];
+            }
           }
+          return [];
+        } on MissingPluginException {
+          try {
+            final String? pickedPath = await channel.invokeMethod<String>('pickImage');
+            if (pickedPath != null && pickedPath.isNotEmpty) {
+              return [Uri.file(pickedPath).toString()];
+            }
+          } catch (_) {}
         } catch (_) {}
         return [];
       });
