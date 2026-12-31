@@ -1422,7 +1422,9 @@ jobs:
           import android.net.Network
           import android.net.NetworkCapabilities
           import android.net.NetworkRequest
+          import android.net.Uri
           import android.net.wifi.WifiManager
+          import android.webkit.MimeTypeMap
           import android.os.Build
           import android.os.Bundle
           import android.os.Environment
@@ -1505,9 +1507,11 @@ jobs:
               private val CHANNEL = "com.dataplus/storage"
               private var storageChannel: MethodChannel? = null
               private var pendingPickResult: MethodChannel.Result? = null
+              private var pendingPickMultiResult: MethodChannel.Result? = null
               private var pendingPlayerResult: MethodChannel.Result? = null
               private val PICK_IMAGE_REQ = 9001
               private val NATIVE_PLAYER_REQ = 9002
+              private val PICK_IMAGES_REQ = 9003
               private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
               @Volatile private var boundWifiNetwork: Network? = null
 
@@ -1681,6 +1685,29 @@ jobs:
                   } catch (_: Exception) {}
               }
 
+              private fun copyPickedUriToCache(uri: Uri, index: Int, stamp: Long): String? {
+                  return try {
+                      val mime = contentResolver.getType(uri)
+                      val detectedExt = if (!mime.isNullOrBlank()) {
+                          MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase()
+                      } else {
+                          null
+                      }
+                      val allowedExts = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
+                      val ext = if (detectedExt != null && detectedExt in allowedExts) detectedExt else "jpg"
+                      val tempFile = File(cacheDir, "req_photo_${stamp}_${index}.${ext}")
+                      val inputStream = contentResolver.openInputStream(uri) ?: return null
+                      inputStream.use { input ->
+                          tempFile.outputStream().use { output ->
+                              input.copyTo(output)
+                          }
+                      }
+                      if (tempFile.exists() && tempFile.length() > 0L) tempFile.absolutePath else null
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
               override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
                   super.onActivityResult(requestCode, resultCode, data)
                   if (requestCode == PICK_IMAGE_REQ) {
@@ -1688,25 +1715,44 @@ jobs:
                       pendingPickResult = null
                       if (res != null) {
                           if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                              try {
-                                  val uri = data.data!!
-                                  val inputStream = contentResolver.openInputStream(uri)
-                                  val tempFile = File(cacheDir, "req_photo_${System.currentTimeMillis()}.jpg")
-                                  if (inputStream != null) {
-                                      inputStream.use { input ->
-                                          tempFile.outputStream().use { output ->
-                                              input.copyTo(output)
-                                          }
-                                      }
-                                      res.success(tempFile.absolutePath)
-                                  } else {
-                                      res.success(null)
-                                  }
-                              } catch (e: Exception) {
-                                  res.success(null)
-                              }
+                              val uri = data.data!!
+                              val stamp = System.currentTimeMillis()
+                              Thread {
+                                  val path = copyPickedUriToCache(uri, 1, stamp)
+                                  runOnUiThread { res.success(path) }
+                              }.start()
                           } else {
                               res.success(null)
+                          }
+                      }
+                  } else if (requestCode == PICK_IMAGES_REQ) {
+                      val res = pendingPickMultiResult
+                      pendingPickMultiResult = null
+                      if (res != null) {
+                          if (resultCode == Activity.RESULT_OK && data != null) {
+                              val uris = ArrayList<Uri>()
+                              val clip = data.clipData
+                              if (clip != null && clip.itemCount > 0) {
+                                  for (i in 0 until clip.itemCount) {
+                                      clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                                  }
+                              } else {
+                                  data.data?.let { uris.add(it) }
+                              }
+                              if (uris.isEmpty()) {
+                                  res.success(emptyList<String>())
+                              } else {
+                                  val stamp = System.currentTimeMillis()
+                                  Thread {
+                                      val savedPaths = ArrayList<String>()
+                                      uris.forEachIndexed { idx, uri ->
+                                          copyPickedUriToCache(uri, idx + 1, stamp)?.let { savedPaths.add(it) }
+                                      }
+                                      runOnUiThread { res.success(savedPaths) }
+                                  }.start()
+                              }
+                          } else {
+                              res.success(emptyList<String>())
                           }
                       }
                   } else if (requestCode == NATIVE_PLAYER_REQ) {
@@ -1811,6 +1857,7 @@ jobs:
                           }
                           "pickImage" -> {
                               try {
+                                  pendingPickResult?.success(null)
                                   pendingPickResult = result
                                   val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                                       type = "image/*"
@@ -1820,6 +1867,25 @@ jobs:
                               } catch (e: Exception) {
                                   pendingPickResult = null
                                   result.success(null)
+                              }
+                          }
+                          "pickImages" -> {
+                              try {
+                                  val allowMultiple = call.argument<Boolean>("allowMultiple") ?: true
+                                  pendingPickMultiResult?.success(emptyList<String>())
+                                  pendingPickMultiResult = result
+                                  val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                                      type = "image/*"
+                                      addCategory(Intent.CATEGORY_OPENABLE)
+                                      if (allowMultiple) {
+                                          putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                      }
+                                  }
+                                  val title = if (allowMultiple) "ဓာတ်ပုံများ ရွေးချယ်ပါ" else "ဓာတ်ပုံ ရွေးချယ်ပါ"
+                                  startActivityForResult(Intent.createChooser(intent, title), PICK_IMAGES_REQ)
+                              } catch (e: Exception) {
+                                  pendingPickMultiResult = null
+                                  result.success(emptyList<String>())
                               }
                           }
                           "keepScreenOn" -> {
