@@ -3812,6 +3812,36 @@ class _NativeSettingScreenState extends State<_NativeSettingScreen> {
             Text('SETTING', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
           ],
         ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 10),
+            child: Center(
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFFCA5A5),
+                  backgroundColor: const Color(0xFF7F1D1D).withOpacity(0.35),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(3),
+                    side: const BorderSide(color: Color(0xFFEF4444), width: 0.9),
+                  ),
+                ),
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.close_rounded, size: 15, color: Color(0xFFFCA5A5)),
+                label: const Text(
+                  'ထွက်မည်',
+                  style: TextStyle(
+                    color: Color(0xFFFCA5A5),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
         bottom: const PreferredSize(
           preferredSize: Size.fromHeight(1.5),
           child: Divider(height: 1.5, thickness: 1.5, color: Color(0xFFF59E0B)),
