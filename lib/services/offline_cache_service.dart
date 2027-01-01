@@ -47,6 +47,8 @@ class OfflineCacheService {
   static const String _prefInstalledPackSha256 = 'dp_installed_pack_sha256';
   static const String _prefInstalledPackItems = 'dp_installed_pack_item_count';
   static const String _prefDismissedVpsVersion = 'dp_dismissed_vps_version';
+  static const String _prefVpsAutoResumeVersion = 'dp_vps_auto_resume_version';
+  static const String _prefVpsUserPausedVersion = 'dp_vps_user_paused_version';
   static const Duration _vpsCheckInterval = Duration(minutes: 5);
 
   HttpServer? _server;
@@ -91,13 +93,19 @@ class OfflineCacheService {
   String _installedPackSha256 = '';
   int _installedPackItems = 0;
   String _dismissedVpsVersion = '';
+  String _vpsAutoResumeVersion = '';
+  String _vpsUserPausedVersion = '';
   bool _vpsPrefsLoaded = false;
   bool _isCheckingVps = false;
+  bool _isProbingVps = false;
   bool _isDownloadingVpsPack = false;
   bool _vpsDownloadPaused = false;
+  bool _vpsDownloadUserPaused = false;
+  bool _vpsAutoResumePending = false;
   int _vpsDownloadGen = 0;
   HttpClient? _activeVpsClient;
   DateTime _lastVpsCheckAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastVpsAutoRetryAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   String? _activeUpstreamHost;
   bool _isOnline = false;
@@ -1359,7 +1367,12 @@ class OfflineCacheService {
         }
       } else {
         _markOfflineNow();
-        if (!_isDownloadingVpsPack && !_vpsDownloadPaused) {
+        if (_vpsDownloadPaused && !_vpsDownloadUserPaused) {
+          // Was paused silently (e.g., temporarily on Shop LAN) — allow auto-resume offline
+          _vpsDownloadPaused = false;
+        }
+        if (!_isDownloadingVpsPack && !_vpsDownloadUserPaused) {
+          unawaited(_maybeAutoResumeVpsPack());
           unawaited(checkVpsCacheUpdate(manual: false));
         }
       }
@@ -1546,7 +1559,7 @@ class OfflineCacheService {
     }
     if (path == '/__vps_update_pause' && request.method == 'POST') {
       request.response.headers.contentType = ContentType.json;
-      pauseVpsCacheDownload();
+      pauseVpsCacheDownload(byUser: true);
       request.response.write(jsonEncode({'ok': true, 'state': vpsUpdateNotifier.value.toJson()}));
       await request.response.close();
       return;
@@ -1825,9 +1838,13 @@ class OfflineCacheService {
       HttpClient? vClient;
       bool responseCommitted = false;
       try {
-        vClient = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+        vClient = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 20)
+          ..idleTimeout = const Duration(seconds: 45)
+          ..autoUncompress = false;
         final vReq = await vClient.getUrl(Uri.parse(_vpsApkUrl));
         vReq.headers.set('Cache-Control', 'no-cache');
+        vReq.headers.set('Accept-Encoding', 'identity');
         final incomingRange = request.headers.value('range');
         if (isHeadReq) {
           vReq.headers.set('Range', 'bytes=0-0');
@@ -1835,7 +1852,7 @@ class OfflineCacheService {
           vReq.headers.set('Range', incomingRange);
         }
 
-        final vResp = await vReq.close().timeout(const Duration(seconds: 15));
+        final vResp = await vReq.close().timeout(const Duration(seconds: 35));
         final int vStatus = vResp.statusCode;
         if (vStatus == HttpStatus.ok ||
             vStatus == HttpStatus.partialContent ||
@@ -2732,7 +2749,8 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 .dp-vps-x{background:transparent;color:#a1a1aa;padding:4px 6px;font-size:13px;}
 #dpVpsTrack{display:none;width:100%;height:4px;background:#27272a;border-radius:2px;overflow:hidden;margin-top:6px;}
 #dpVpsFill{height:100%;width:0%;background:#10b981;transition:width .25s ease;}
-#dpVpsUpdateBar.is-paused #dpVpsFill{background:#f59e0b;}
+#dpVpsUpdateBar.is-paused #dpVpsFill,#dpVpsUpdateBar.is-waiting #dpVpsFill{background:#f59e0b;}
+#dpVpsUpdateBar.is-waiting{border-left-color:#f59e0b;}
 #dpVpsUpdateBar.is-err #dpVpsFill{background:#ef4444;}
 </style>
 <div id="dpVpsUpdateBar" role="region" aria-label="Catalog Update">
@@ -2777,9 +2795,9 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     curStage = st.stage || 'idle';
     if (curStage === 'idle' || st.dismissed) {
       bar.style.display = 'none';
-      if (curStage === 'idle' && idleChecks < 4) {
+      if (curStage === 'idle') {
         idleChecks++;
-        scheduleNext(idleChecks === 1 ? 1800 : (idleChecks === 2 ? 4000 : 8000));
+        scheduleNext(idleChecks === 1 ? 1800 : (idleChecks === 2 ? 4000 : (idleChecks <= 4 ? 8000 : 12000)));
       }
       return;
     }
@@ -2817,8 +2835,12 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         disBtn.style.display = 'none';
         fill.style.width = '100%';
       } else {
-        titleEl.textContent = 'Catalog Update ဒေါင်းနေသည်... ' + pct + '%';
-        subEl.textContent = fmtMB(dl) + ' / ' + fmtMB(total) + spd;
+        titleEl.textContent = st.message
+          ? ('ပြန်ဆက်နေသည်... ' + pct + '%')
+          : ('Catalog Update ဒေါင်းနေသည်... ' + pct + '%');
+        subEl.textContent = st.message
+          ? (fmtMB(dl) + ' / ' + fmtMB(total) + ' • ' + st.message)
+          : (fmtMB(dl) + ' / ' + fmtMB(total) + spd);
         actBtn.style.display = 'inline-block';
         actBtn.className = 'dp-vps-btn dp-vps-pause';
         actBtn.textContent = 'ခဏရပ်';
@@ -2827,6 +2849,17 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       }
       track.style.display = 'block';
       scheduleNext(500);
+    } else if (curStage === 'waiting') {
+      bar.className = 'is-waiting';
+      titleEl.textContent = 'လိုင်းပြန်စောင့်နေသည် (' + pct + '%)';
+      subEl.textContent = st.message || (fmtMB(dl) + ' / ' + fmtMB(total) + ' — လိုင်းရသည်နှင့် အလိုအလျောက် ဆက်ဒေါင်းပါမည်');
+      actBtn.style.display = 'inline-block';
+      actBtn.className = 'dp-vps-btn dp-vps-go';
+      actBtn.textContent = 'အခုပြန်စမ်း';
+      disBtn.style.display = 'inline-block';
+      track.style.display = 'block';
+      fill.style.width = pct + '%';
+      scheduleNext(1500);
     } else if (curStage === 'paused') {
       bar.className = 'is-paused';
       titleEl.textContent = 'Update ခဏရပ်ထားပါသည် (' + pct + '%)';
@@ -3040,6 +3073,33 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       _installedPackSha256 = (prefs.getString(_prefInstalledPackSha256) ?? '').trim();
       _installedPackItems = prefs.getInt(_prefInstalledPackItems) ?? 0;
       _dismissedVpsVersion = (prefs.getString(_prefDismissedVpsVersion) ?? '').trim();
+      _vpsAutoResumeVersion = (prefs.getString(_prefVpsAutoResumeVersion) ?? '').trim();
+      _vpsUserPausedVersion = (prefs.getString(_prefVpsUserPausedVersion) ?? '').trim();
+    } catch (_) {}
+  }
+
+  Future<void> _setVpsAutoResumePrefs({
+    String? autoResumeVersion,
+    String? userPausedVersion,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (autoResumeVersion != null) {
+        _vpsAutoResumeVersion = autoResumeVersion.trim();
+        if (_vpsAutoResumeVersion.isEmpty) {
+          await prefs.remove(_prefVpsAutoResumeVersion);
+        } else {
+          await prefs.setString(_prefVpsAutoResumeVersion, _vpsAutoResumeVersion);
+        }
+      }
+      if (userPausedVersion != null) {
+        _vpsUserPausedVersion = userPausedVersion.trim();
+        if (_vpsUserPausedVersion.isEmpty) {
+          await prefs.remove(_prefVpsUserPausedVersion);
+        } else {
+          await prefs.setString(_prefVpsUserPausedVersion, _vpsUserPausedVersion);
+        }
+      }
     } catch (_) {}
   }
 
@@ -3088,7 +3148,13 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       await prefs.setString(_prefInstalledPackSha256, _installedPackSha256);
       await prefs.setInt(_prefInstalledPackItems, _installedPackItems);
       await prefs.remove(_prefDismissedVpsVersion);
+      await prefs.remove(_prefVpsAutoResumeVersion);
+      await prefs.remove(_prefVpsUserPausedVersion);
       _dismissedVpsVersion = '';
+      _vpsAutoResumeVersion = '';
+      _vpsUserPausedVersion = '';
+      _vpsAutoResumePending = false;
+      _vpsDownloadUserPaused = false;
     } catch (_) {}
   }
 
@@ -3100,6 +3166,12 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       await prefs.remove(_prefInstalledPackSha256);
       await prefs.remove(_prefInstalledPackItems);
       await prefs.remove(_prefDismissedVpsVersion);
+      await prefs.remove(_prefVpsAutoResumeVersion);
+      await prefs.remove(_prefVpsUserPausedVersion);
+      _vpsAutoResumeVersion = '';
+      _vpsUserPausedVersion = '';
+      _vpsAutoResumePending = false;
+      _vpsDownloadUserPaused = false;
     } catch (_) {}
   }
 
@@ -3206,19 +3278,21 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     HttpClient? client;
     bool gotValidResponse = false;
     try {
-      final activeClient = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      final activeClient = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 12)
+        ..idleTimeout = const Duration(seconds: 25);
       client = activeClient;
       final req = await activeClient.getUrl(_withCacheBuster(_vpsMetaUrl));
       req.headers.set('Cache-Control', 'no-cache');
       req.headers.set('Accept', 'application/json');
-      final resp = await req.close().timeout(const Duration(seconds: 8));
+      final resp = await req.close().timeout(const Duration(seconds: 20));
       if (resp.statusCode != 200) {
         await resp.drain();
         activeClient.close();
         client = null;
         return;
       }
-      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 15));
       activeClient.close();
       client = null;
 
@@ -3276,10 +3350,24 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         sizeBytes: remoteSize,
         sha256: remoteSha,
       );
+      if (_isOnline || _isDownloadingVpsPack) return;
+
       final bool isDismissed = !manual && _dismissedVpsVersion == remoteVersion;
+      final bool isUserPausedForVer = !manual && _vpsUserPausedVersion == remoteVersion;
+      final bool shouldAutoResume = !isDismissed &&
+          !isUserPausedForVer &&
+          (partialBytes > 0 || _vpsAutoResumeVersion == remoteVersion);
+
+      if (isUserPausedForVer) {
+        _vpsDownloadUserPaused = true;
+        _vpsAutoResumePending = false;
+      } else if (shouldAutoResume) {
+        _vpsDownloadUserPaused = false;
+        _vpsAutoResumePending = true;
+      }
 
       vpsUpdateNotifier.value = VpsCacheUpdateState(
-        stage: partialBytes > 0 ? 'paused' : 'available',
+        stage: partialBytes > 0 ? (shouldAutoResume ? 'waiting' : 'paused') : 'available',
         dismissed: isDismissed,
         remoteVersion: remoteVersion,
         remoteSha256: remoteSha,
@@ -3289,8 +3377,14 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         itemCount: remoteItems,
         updatedAt: remoteUpdatedAt,
         speedMbps: 0.0,
-        message: '',
+        message: shouldAutoResume
+            ? 'လိုင်းပြန်ရပြီ — အလိုအလျောက် ဆက်ဒေါင်းနေပါသည်...'
+            : '',
       );
+
+      if (shouldAutoResume && !_isOnline && !_isDownloadingVpsPack) {
+        unawaited(startVpsCacheDownload(autoTriggered: true));
+      }
     } catch (_) {
       try {
         client?.close(force: true);
@@ -3340,17 +3434,19 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     if (_vpsMetaUrl.isEmpty || _vpsApkUrl.isEmpty) return null;
     HttpClient? client;
     try {
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+      client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 12)
+        ..idleTimeout = const Duration(seconds: 25);
       final req = await client.getUrl(_withCacheBuster(_vpsMetaUrl));
       req.headers.set('Cache-Control', 'no-cache');
       req.headers.set('Accept', 'application/json');
-      final resp = await req.close().timeout(const Duration(seconds: 8));
+      final resp = await req.close().timeout(const Duration(seconds: 20));
       if (resp.statusCode != 200) {
         await resp.drain();
         client.close();
         return null;
       }
-      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+      final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 15));
       client.close();
       final decoded = jsonDecode(body);
       if (decoded is! Map) return null;
@@ -3365,12 +3461,18 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
   Future<void> dismissVpsCacheBanner() async {
     final cur = vpsUpdateNotifier.value;
+    _vpsDownloadUserPaused = true;
+    _vpsAutoResumePending = false;
+    if (_isDownloadingVpsPack) {
+      pauseVpsCacheDownload(silent: true, byUser: true);
+    }
     if (cur.remoteVersion.isNotEmpty) {
       _dismissedVpsVersion = cur.remoteVersion;
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString(_prefDismissedVpsVersion, cur.remoteVersion);
       } catch (_) {}
+      unawaited(_setVpsAutoResumePrefs(userPausedVersion: cur.remoteVersion));
     }
     vpsUpdateNotifier.value = cur.copyWith(dismissed: true);
   }
@@ -3381,20 +3483,130 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     }
   }
 
-  void pauseVpsCacheDownload({bool silent = false}) {
-    if (!_isDownloadingVpsPack && silent) return;
+  void pauseVpsCacheDownload({bool silent = false, bool byUser = false}) {
+    if (byUser) {
+      _vpsDownloadUserPaused = true;
+      _vpsAutoResumePending = false;
+      final ver = vpsUpdateNotifier.value.remoteVersion;
+      if (ver.isNotEmpty) {
+        unawaited(_setVpsAutoResumePrefs(userPausedVersion: ver));
+      }
+    }
+    if (!_isDownloadingVpsPack && !byUser && silent) return;
     _vpsDownloadGen++;
     _vpsDownloadPaused = true;
     try {
       _activeVpsClient?.close(force: true);
     } catch (_) {}
     _activeVpsClient = null;
-    if (!silent && vpsUpdateNotifier.value.stage == 'downloading') {
+    final st = vpsUpdateNotifier.value.stage;
+    if (!silent && (st == 'downloading' || st == 'waiting')) {
       vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
         stage: 'paused',
         speedMbps: 0.0,
         message: 'Update ခဏရပ်ထားပါသည်',
       );
+    }
+  }
+
+  Future<void> _truncateFileTo(File file, int targetLen) async {
+    if (!await file.exists()) return;
+    final safeLen = targetLen < 0 ? 0 : targetLen;
+    final raf = await file.open(mode: FileMode.writeOnlyAppend);
+    try {
+      await raf.truncate(safeLen);
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+  }
+
+  Future<bool> _sleepVpsBackoff(int seconds, int myGen) async {
+    final int steps = seconds * 4;
+    for (int i = 0; i < steps; i++) {
+      if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) {
+        return false;
+      }
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+    return _vpsDownloadGen == myGen && !_vpsDownloadPaused && !_isOnline;
+  }
+
+  Future<bool> _probeVpsReachable() async {
+    final target = _vpsMetaUrl.isNotEmpty ? _vpsMetaUrl : _vpsPackUrl;
+    if (target.isEmpty) return false;
+    HttpClient? client;
+    try {
+      client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 4)
+        ..idleTimeout = const Duration(seconds: 6)
+        ..autoUncompress = false;
+      final req = await client.getUrl(_withCacheBuster(target));
+      req.headers.set('Cache-Control', 'no-cache');
+      req.headers.set('Accept-Encoding', 'identity');
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+      final resp = await req.close().timeout(const Duration(seconds: 6));
+      final code = resp.statusCode;
+      try {
+        await resp.drain().timeout(const Duration(milliseconds: 500));
+      } catch (_) {}
+      client.close(force: true);
+      return code == HttpStatus.ok ||
+          code == HttpStatus.partialContent ||
+          code == HttpStatus.requestedRangeNotSatisfiable;
+    } catch (_) {
+      try {
+        client?.close(force: true);
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  Future<void> _maybeAutoResumeVpsPack({bool forceNow = false}) async {
+    if (_isOnline || _isDownloadingVpsPack || _vpsDownloadUserPaused || _isProbingVps) {
+      return;
+    }
+    await _loadVpsPrefs();
+    final st = vpsUpdateNotifier.value;
+    final bool hasCandidateState = _vpsAutoResumePending ||
+        st.stage == 'waiting' ||
+        (st.remoteVersion.isNotEmpty &&
+            st.downloadedBytes > 0 &&
+            st.stage != 'done' &&
+            st.stage != 'verifying' &&
+            _vpsUserPausedVersion != st.remoteVersion &&
+            _dismissedVpsVersion != st.remoteVersion) ||
+        (st.remoteVersion.isNotEmpty &&
+            _vpsAutoResumeVersion == st.remoteVersion &&
+            _vpsUserPausedVersion != st.remoteVersion &&
+            _dismissedVpsVersion != st.remoteVersion &&
+            st.stage != 'done' &&
+            st.stage != 'verifying');
+    if (!hasCandidateState) return;
+    if (st.remoteVersion.isNotEmpty && _vpsUserPausedVersion == st.remoteVersion) {
+      return;
+    }
+    if (!forceNow && DateTime.now().difference(_lastVpsAutoRetryAt) < const Duration(seconds: 6)) {
+      return;
+    }
+    _lastVpsAutoRetryAt = DateTime.now();
+    _isProbingVps = true;
+    bool reachable = false;
+    try {
+      reachable = await _probeVpsReachable();
+    } finally {
+      _isProbingVps = false;
+    }
+    if (!reachable || _isOnline || _isDownloadingVpsPack || _vpsDownloadUserPaused) {
+      return;
+    }
+    await startVpsCacheDownload(autoTriggered: true);
+  }
+
+  /// Called by main.dart when app returns to foreground (AppLifecycleState.resumed).
+  Future<void> onAppResumed() async {
+    if (!_isOnline && !_isDownloadingVpsPack && !_vpsDownloadUserPaused) {
+      await _maybeAutoResumeVpsPack(forceNow: true);
     }
   }
 
@@ -3594,8 +3806,9 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
   }
 
   /// Downloads `cache.dpk` from the VPS FileBrowser direct link using HTTP Range resume
-  /// (`GET` only; never `HEAD`), verifies `DPK1` + `SHA-256`, and atomically swaps it in.
-  Future<bool> startVpsCacheDownload() async {
+  /// (`GET` only; never `HEAD`), automatic retry with backoff on flaky networks,
+  /// truncate-safe partial recovery, `DPK1` + `SHA-256` verification, and atomic install.
+  Future<bool> startVpsCacheDownload({bool autoTriggered = false}) async {
     if (_isDownloadingVpsPack) return true;
     if (_isOnline) {
       // Already on Shop LAN — use fast local server sync instead of internet data
@@ -3608,16 +3821,31 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     await _loadVpsPrefs();
     var state = vpsUpdateNotifier.value;
     if (state.remoteVersion.isEmpty || state.sizeBytes <= 0) {
-      await checkVpsCacheUpdate(manual: true);
+      await checkVpsCacheUpdate(manual: !autoTriggered);
       state = vpsUpdateNotifier.value;
     }
     if (state.remoteVersion.isEmpty || state.sizeBytes <= 0 || _vpsPackUrl.isEmpty) {
       return false;
     }
 
+    if (autoTriggered &&
+        (_vpsDownloadUserPaused || _vpsUserPausedVersion == state.remoteVersion)) {
+      return false;
+    }
+
     final int myGen = ++_vpsDownloadGen;
     _isDownloadingVpsPack = true;
     _vpsDownloadPaused = false;
+    if (!autoTriggered) {
+      _vpsDownloadUserPaused = false;
+      _vpsAutoResumePending = true;
+      unawaited(_setVpsAutoResumePrefs(
+        autoResumeVersion: state.remoteVersion,
+        userPausedVersion: '',
+      ));
+    } else {
+      _vpsAutoResumePending = true;
+    }
 
     final String remoteVersion = state.remoteVersion;
     final int expectedBytes = state.sizeBytes;
@@ -3645,194 +3873,151 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       itemCount: itemCount,
       updatedAt: updatedAt,
       speedMbps: 0.0,
-      message: 'VPS မှ ဒေါင်းလုဒ် စတင်နေပါသည်...',
+      message: resumeFrom > 0
+          ? 'ရောက်သည့်နေရာမှ ဆက်ဒေါင်းနေပါသည်...'
+          : 'VPS မှ ဒေါင်းလုဒ် စတင်နေပါသည်...',
     );
 
     // Run download asynchronously so local HTTP proxy POST /__vps_update_start responds immediately
     unawaited(() async {
       int committed = resumeFrom;
       bool restartedZero = false;
+      int retryAttempt = 0;
+      const List<int> backoffSecs = [2, 4, 6, 10, 15, 20];
 
       try {
-        while (_vpsDownloadGen == myGen && !_vpsDownloadPaused) {
+        while (_vpsDownloadGen == myGen && !_vpsDownloadPaused && !_isOnline) {
           if (expectedBytes > 0 && committed >= expectedBytes) {
             break;
           }
 
-          final activeClient = HttpClient()
-            ..connectionTimeout = const Duration(seconds: 10)
-            ..idleTimeout = const Duration(seconds: 20)
-            ..autoUncompress = false;
-          _activeVpsClient = activeClient;
+          HttpClient? activeClient;
+          RandomAccessFile? activeRaf;
+          final int attemptStartCommitted = committed;
 
-          final req = await activeClient.getUrl(_withVersionParam(dlUrl, remoteVersion));
-          req.headers.set('Cache-Control', 'no-cache');
-          req.headers.set('Accept-Encoding', 'identity');
-          if (committed > 0) {
-            req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
-          }
-          final resp = await req.close().timeout(const Duration(seconds: 20));
+          try {
+            activeClient = HttpClient()
+              ..connectionTimeout = const Duration(seconds: 20)
+              ..idleTimeout = const Duration(seconds: 45)
+              ..autoUncompress = false;
+            _activeVpsClient = activeClient;
 
-          if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
-            final crTotal = _parseContentRangeTotal(resp.headers.value('content-range'));
-            await resp.drain();
-            activeClient.close();
-            _activeVpsClient = null;
-            if ((crTotal != null && committed == crTotal) ||
-                (expectedBytes > 0 && committed == expectedBytes)) {
-              break;
+            final req = await activeClient
+                .getUrl(_withVersionParam(dlUrl, remoteVersion))
+                .timeout(const Duration(seconds: 20));
+            req.headers.set('Cache-Control', 'no-cache');
+            req.headers.set('Accept-Encoding', 'identity');
+            if (committed > 0) {
+              req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
             }
-            if (!restartedZero) {
-              restartedZero = true;
-              committed = 0;
-              await _deleteVpsPartialFiles();
-              continue;
-            }
-            throw const HttpException('HTTP 416 Range error');
-          }
+            final resp = await req.close().timeout(const Duration(seconds: 35));
 
-          if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
-            final code = resp.statusCode;
-            await resp.drain();
-            activeClient.close();
-            _activeVpsClient = null;
-            if (code == 404 || code == 410) {
-              await _deleteVpsPartialFiles();
-              throw HttpException('Download Link မတွေ့ပါ (HTTP $code) — ဆိုင်သို့ ပြန်ချိတ်ပြီး Link အသစ်ယူပါ');
-            }
-            throw HttpException('Server Error (HTTP $code)');
-          }
-
-          bool openAppend = false;
-          if (committed > 0) {
-            if (resp.statusCode == HttpStatus.ok) {
-              // Server ignored Range header; restart cleanly from byte 0
-              committed = 0;
-              openAppend = false;
-            } else {
-              final crStart = _parseContentRangeStart(resp.headers.value('content-range'));
-              if (crStart != null && crStart != committed) {
-                await resp.drain();
-                activeClient.close();
-                _activeVpsClient = null;
-                if (!restartedZero) {
-                  restartedZero = true;
-                  committed = 0;
-                  await _deleteVpsPartialFiles();
-                  continue;
-                }
-                throw HttpException('Content-Range mismatch ($crStart != $committed)');
-              }
-              openAppend = true;
-            }
-          }
-
-          final parentDir = tmpFile.parent;
-          if (!await parentDir.exists()) {
-            await parentDir.create(recursive: true);
-          }
-          if (openAppend && await tmpFile.exists()) {
-            final curFileLen = await tmpFile.length();
-            if (curFileLen != committed) {
-              // Avoid POSIX O_APPEND offset drift: restart cleanly if partial file size diverged
-              await resp.drain();
+            if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+              final crTotal = _parseContentRangeTotal(resp.headers.value('content-range'));
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 500));
+              } catch (_) {}
               activeClient.close(force: true);
               _activeVpsClient = null;
+              if ((crTotal != null && committed == crTotal) ||
+                  (expectedBytes > 0 && committed == expectedBytes)) {
+                break;
+              }
               if (!restartedZero) {
                 restartedZero = true;
                 committed = 0;
                 await _deleteVpsPartialFiles();
                 continue;
               }
-              openAppend = false;
-              committed = 0;
+              throw const FormatException('HTTP 416 Range error');
             }
-          }
-          final RandomAccessFile activeRaf =
-              await tmpFile.open(mode: openAppend ? FileMode.append : FileMode.write);
 
-          final writeBuf = BytesBuilder(copy: false);
-          const int flushLimit = 512 * 1024;
-          int downloaded = committed;
-          int bytesSinceSpeed = 0;
-          double smoothMbps = 0.0;
-          DateTime lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
-          DateTime lastSpeedTick = DateTime.now();
-          DateTime lastMetaTick = DateTime.now();
-
-          await _saveVpsPartialMeta(
-            url: dlUrl,
-            version: remoteVersion,
-            sizeBytes: expectedBytes,
-            sha256: expectedSha,
-            downloadedBytes: committed,
-          );
-
-          try {
-            await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
-              if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) break;
-              writeBuf.add(chunk);
-              downloaded += chunk.length;
-              bytesSinceSpeed += chunk.length;
-
-              if (writeBuf.length >= flushLimit) {
-                final bytes = writeBuf.takeBytes();
-                await activeRaf.writeFrom(bytes);
-                committed += bytes.length;
-              }
-
-              final now = DateTime.now();
-              final dtSec = now.difference(lastSpeedTick).inMilliseconds / 1000.0;
-              if (dtSec >= 0.4) {
-                final inst = (bytesSinceSpeed / (1024 * 1024)) / dtSec;
-                smoothMbps = smoothMbps <= 0 ? inst : (smoothMbps * 0.45 + inst * 0.55);
-                bytesSinceSpeed = 0;
-                lastSpeedTick = now;
-              }
-
-              if (now.difference(lastMetaTick) >= const Duration(seconds: 2)) {
-                lastMetaTick = now;
-                await _saveVpsPartialMeta(
-                  url: dlUrl,
-                  version: remoteVersion,
-                  sizeBytes: expectedBytes,
-                  sha256: expectedSha,
-                  downloadedBytes: committed,
-                );
-              }
-
-              if (now.difference(lastUiTick) >= const Duration(milliseconds: 250)) {
-                lastUiTick = now;
-                vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
-                  stage: 'downloading',
-                  dismissed: false,
-                  downloadedBytes: downloaded,
-                  progress: expectedBytes > 0 ? (downloaded / expectedBytes).clamp(0.0, 0.99) : 0.0,
-                  speedMbps: smoothMbps,
-                  message: '',
-                );
-              }
-            }
-          } finally {
-            if (writeBuf.isNotEmpty) {
+            if (resp.statusCode != HttpStatus.ok &&
+                resp.statusCode != HttpStatus.partialContent) {
+              final code = resp.statusCode;
               try {
-                final rem = writeBuf.takeBytes();
-                await activeRaf.writeFrom(rem);
-                committed += rem.length;
+                await resp.drain().timeout(const Duration(milliseconds: 500));
               } catch (_) {}
-            }
-            try {
-              await activeRaf.flush();
-            } catch (_) {}
-            try {
-              await activeRaf.close();
-            } catch (_) {}
-            try {
               activeClient.close(force: true);
-            } catch (_) {}
-            if (identical(_activeVpsClient, activeClient)) {
               _activeVpsClient = null;
+              if (code == 404 || code == 410) {
+                await _deleteVpsPartialFiles();
+                throw FormatException(
+                  'Download Link မတွေ့ပါ (HTTP $code) — ဆိုင်သို့ ပြန်ချိတ်ပြီး Link အသစ်ယူပါ',
+                );
+              }
+              throw HttpException('Server Error (HTTP $code)');
             }
+
+            bool openAppend = false;
+            if (committed > 0) {
+              if (resp.statusCode == HttpStatus.ok) {
+                // Server ignored Range header; restart cleanly from byte 0
+                committed = 0;
+                openAppend = false;
+              } else {
+                final crStart = _parseContentRangeStart(resp.headers.value('content-range'));
+                if (crStart != null && crStart != committed) {
+                  try {
+                    await resp.drain().timeout(const Duration(milliseconds: 500));
+                  } catch (_) {}
+                  activeClient.close(force: true);
+                  _activeVpsClient = null;
+                  if (!restartedZero) {
+                    restartedZero = true;
+                    committed = 0;
+                    await _deleteVpsPartialFiles();
+                    continue;
+                  }
+                  throw FormatException('Content-Range mismatch ($crStart != $committed)');
+                }
+                openAppend = true;
+              }
+            }
+
+            final parentDir = tmpFile.parent;
+            if (!await parentDir.exists()) {
+              await parentDir.create(recursive: true);
+            }
+
+            // Truncate-safe partial recovery: never discard megabytes on minor offset drift
+            if (openAppend) {
+              if (!await tmpFile.exists()) {
+                try {
+                  await resp.drain().timeout(const Duration(milliseconds: 500));
+                } catch (_) {}
+                activeClient.close(force: true);
+                _activeVpsClient = null;
+                committed = 0;
+                continue;
+              }
+              final curFileLen = await tmpFile.length();
+              if (curFileLen > committed) {
+                await _truncateFileTo(tmpFile, committed);
+              } else if (curFileLen < committed) {
+                committed = curFileLen;
+                try {
+                  await resp.drain().timeout(const Duration(milliseconds: 500));
+                } catch (_) {}
+                activeClient.close(force: true);
+                _activeVpsClient = null;
+                continue;
+              }
+            }
+
+            activeRaf = await tmpFile.open(
+              mode: openAppend ? FileMode.append : FileMode.write,
+            );
+
+            final writeBuf = BytesBuilder(copy: false);
+            const int flushLimit = 256 * 1024;
+            int downloaded = committed;
+            int bytesSinceSpeed = 0;
+            double smoothMbps = 0.0;
+            DateTime lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
+            DateTime lastSpeedTick = DateTime.now();
+            DateTime lastMetaTick = DateTime.now();
+
             await _saveVpsPartialMeta(
               url: dlUrl,
               version: remoteVersion,
@@ -3840,19 +4025,182 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
               sha256: expectedSha,
               downloadedBytes: committed,
             );
-          }
 
-          if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) {
+            try {
+              await for (final chunk in resp.timeout(const Duration(seconds: 45))) {
+                if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) break;
+                writeBuf.add(chunk);
+                downloaded += chunk.length;
+                bytesSinceSpeed += chunk.length;
+
+                if (writeBuf.length >= flushLimit) {
+                  final bytes = writeBuf.takeBytes();
+                  await activeRaf.writeFrom(bytes);
+                  committed += bytes.length;
+                  if (committed - attemptStartCommitted >= 128 * 1024) {
+                    retryAttempt = 0;
+                  }
+                }
+
+                final now = DateTime.now();
+                final dtSec = now.difference(lastSpeedTick).inMilliseconds / 1000.0;
+                if (dtSec >= 0.4) {
+                  final inst = (bytesSinceSpeed / (1024 * 1024)) / dtSec;
+                  smoothMbps = smoothMbps <= 0 ? inst : (smoothMbps * 0.45 + inst * 0.55);
+                  bytesSinceSpeed = 0;
+                  lastSpeedTick = now;
+                }
+
+                if (now.difference(lastMetaTick) >= const Duration(milliseconds: 1500)) {
+                  lastMetaTick = now;
+                  await _saveVpsPartialMeta(
+                    url: dlUrl,
+                    version: remoteVersion,
+                    sizeBytes: expectedBytes,
+                    sha256: expectedSha,
+                    downloadedBytes: committed,
+                  );
+                }
+
+                if (now.difference(lastUiTick) >= const Duration(milliseconds: 250)) {
+                  lastUiTick = now;
+                  vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+                    stage: 'downloading',
+                    dismissed: false,
+                    downloadedBytes: downloaded,
+                    progress: expectedBytes > 0 ? (downloaded / expectedBytes).clamp(0.0, 0.99) : 0.0,
+                    speedMbps: smoothMbps,
+                    message: '',
+                  );
+                }
+              }
+            } finally {
+              if (writeBuf.isNotEmpty) {
+                try {
+                  final rem = writeBuf.takeBytes();
+                  await activeRaf.writeFrom(rem);
+                  committed += rem.length;
+                } catch (_) {}
+              }
+              try {
+                await activeRaf.flush();
+              } catch (_) {}
+              try {
+                await activeRaf.close();
+              } catch (_) {}
+              activeRaf = null;
+              try {
+                activeClient.close(force: true);
+              } catch (_) {}
+              if (identical(_activeVpsClient, activeClient)) {
+                _activeVpsClient = null;
+              }
+              await _saveVpsPartialMeta(
+                url: dlUrl,
+                version: remoteVersion,
+                sizeBytes: expectedBytes,
+                sha256: expectedSha,
+                downloadedBytes: committed,
+              );
+            }
+
+            if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) {
+              return;
+            }
+
+            if (expectedBytes > 0 && committed < expectedBytes) {
+              // Connection closed early before full file arrived — retry from committed!
+              throw const HttpException('Connection closed early');
+            }
+            break;
+          } catch (e) {
+            try {
+              await activeRaf?.close();
+            } catch (_) {}
+            try {
+              activeClient?.close(force: true);
+            } catch (_) {}
+            if (identical(_activeVpsClient, activeClient)) {
+              _activeVpsClient = null;
+            }
+
+            if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) {
+              if (_vpsDownloadUserPaused) {
+                vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+                  stage: 'paused',
+                  downloadedBytes: committed,
+                  progress: expectedBytes > 0 ? (committed / expectedBytes).clamp(0.0, 0.99) : 0.0,
+                  speedMbps: 0.0,
+                  message: 'Update ခဏရပ်ထားပါသည်',
+                );
+              }
+              return;
+            }
+
+            // Re-sync committed offset from actual file length safely
+            try {
+              if (await tmpFile.exists()) {
+                final len = await tmpFile.length();
+                if (len < committed) committed = len;
+              }
+            } catch (_) {}
+
+            final String errLow = e.toString().toLowerCase();
+            final bool isPermanent = e is FormatException ||
+                errLow.contains('http 404') ||
+                errLow.contains('http 410') ||
+                errLow.contains('sha-256') ||
+                errLow.contains('dpk1') ||
+                errLow.contains('storage');
+            if (isPermanent) {
+              rethrow;
+            }
+
+            if (committed - attemptStartCommitted >= 128 * 1024) {
+              retryAttempt = 0;
+            }
+            retryAttempt++;
+
+            if (retryAttempt <= backoffSecs.length) {
+              final int waitSec = backoffSecs[retryAttempt - 1];
+              vpsUpdateNotifier.value = VpsCacheUpdateState(
+                stage: 'downloading',
+                dismissed: false,
+                remoteVersion: remoteVersion,
+                remoteSha256: expectedSha,
+                sizeBytes: expectedBytes,
+                downloadedBytes: committed,
+                progress: expectedBytes > 0 ? (committed / expectedBytes).clamp(0.0, 0.99) : 0.0,
+                itemCount: itemCount,
+                updatedAt: updatedAt,
+                speedMbps: 0.0,
+                message: 'လိုင်းခဏပြတ် — ${waitSec}s အကြာ အလိုအလျောက် ပြန်ဆက်မည် ($retryAttempt/${backoffSecs.length})',
+              );
+              final shouldContinue = await _sleepVpsBackoff(waitSec, myGen);
+              if (!shouldContinue) return;
+              continue;
+            }
+
+            // Quick retries exhausted: stay armed in 'waiting' state; _monitorTimer & onAppResumed auto-resume!
+            _vpsAutoResumePending = true;
+            vpsUpdateNotifier.value = VpsCacheUpdateState(
+              stage: 'waiting',
+              dismissed: false,
+              remoteVersion: remoteVersion,
+              remoteSha256: expectedSha,
+              sizeBytes: expectedBytes,
+              downloadedBytes: committed,
+              progress: expectedBytes > 0 ? (committed / expectedBytes).clamp(0.0, 0.99) : 0.0,
+              itemCount: itemCount,
+              updatedAt: updatedAt,
+              speedMbps: 0.0,
+              message: 'အင်တာနက်လိုင်း ပြန်တက်ရန် စောင့်နေသည် — လိုင်းရသည်နှင့် အလိုအလျောက် ဆက်ဒေါင်းပါမည်',
+            );
             return;
           }
-          break;
         }
 
         if (_vpsDownloadGen != myGen || _vpsDownloadPaused || _isOnline) return;
-
-        if (expectedBytes > 0 && committed < expectedBytes) {
-          throw const HttpException('လိုင်းပြတ်သွားပါသည် — ဆက်ဒေါင်းမည် ကို နှိပ်ပါ');
-        }
 
         vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
           stage: 'verifying',
@@ -3870,9 +4218,11 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           itemCount: itemCount,
         );
         if (!installed) {
-          throw const HttpException('Update ဖိုင် သွင်း၍ မရပါ — ပြန်စမ်းပါ');
+          throw const FormatException('Update ဖိုင် သွင်း၍ မရပါ — ပြန်စမ်းပါ');
         }
 
+        _vpsAutoResumePending = false;
+        _vpsDownloadUserPaused = false;
         vpsUpdateNotifier.value = VpsCacheUpdateState(
           stage: 'done',
           dismissed: false,
@@ -3888,21 +4238,25 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         );
       } catch (e) {
         if (_vpsDownloadPaused || _vpsDownloadGen != myGen) {
-          vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
-            stage: 'paused',
-            downloadedBytes: committed,
-            progress: expectedBytes > 0 ? (committed / expectedBytes).clamp(0.0, 0.99) : 0.0,
-            speedMbps: 0.0,
-            message: 'Update ခဏရပ်ထားပါသည်',
-          );
+          if (_vpsDownloadUserPaused) {
+            vpsUpdateNotifier.value = vpsUpdateNotifier.value.copyWith(
+              stage: 'paused',
+              downloadedBytes: committed,
+              progress: expectedBytes > 0 ? (committed / expectedBytes).clamp(0.0, 0.99) : 0.0,
+              speedMbps: 0.0,
+              message: 'Update ခဏရပ်ထားပါသည်',
+            );
+          }
           return;
         }
-        String errText = e.toString().replaceFirst(RegExp(r'^(HttpException|FormatException|SocketException):\s*'), '').split('\n').first.trim();
-        if (errText.toLowerCase().contains('failed host lookup') ||
-            errText.toLowerCase().contains('network is unreachable') ||
-            errText.toLowerCase().contains('timed out')) {
-          errText = 'အင်တာနက်လိုင်း ပြတ်နေပါသည် — လိုင်းပြန်ကောင်းချိန် ဆက်ဒေါင်းပါ';
-        }
+        _vpsAutoResumePending = false;
+        unawaited(_setVpsAutoResumePrefs(autoResumeVersion: ''));
+        final String errText = e
+            .toString()
+            .replaceFirst(RegExp(r'^(HttpException|FormatException|SocketException):\s*'), '')
+            .split('\n')
+            .first
+            .trim();
         final int remPartial = await _readMatchingVpsPartialBytes(
           url: dlUrl,
           version: remoteVersion,
