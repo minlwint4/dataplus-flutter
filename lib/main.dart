@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -950,7 +951,7 @@ class _CacheSyncLoadingOverlay extends StatelessWidget {
 }
 
 // ============================================================================
-// 🔄 SHARED APK RANGE-RESUME & AUTO-RETRY HELPERS
+// 🔄 SHARED APK RANGE-RESUME, 3-WORKER 2MB SEGMENTED & AUTO-RETRY ENGINE
 // ============================================================================
 int? _apkParseContentRangeStart(String? headerVal) {
   if (headerVal == null) return null;
@@ -991,12 +992,38 @@ Future<void> _apkTruncateFileTo(File file, int targetLen) async {
   }
 }
 
-Future<void> _apkDeletePartialFiles(File tmpFile, File metaFile) async {
+Future<void> _apkDeletePartsDir(Directory partsDir) async {
+  try {
+    if (await partsDir.exists()) {
+      await partsDir.delete(recursive: true);
+    }
+  } catch (_) {}
+}
+
+Future<void> _apkDeletePartialFiles(File tmpFile, File metaFile, [Directory? partsDir]) async {
   for (final f in [tmpFile, metaFile]) {
     try {
       if (await f.exists()) await f.delete();
     } catch (_) {}
   }
+  if (partsDir != null) {
+    await _apkDeletePartsDir(partsDir);
+  }
+}
+
+Future<void> _apkDeletePartialIfUrlMatches(
+  File tmpFile,
+  File metaFile,
+  Directory partsDir,
+  String url,
+) async {
+  try {
+    if (!await metaFile.exists()) return;
+    final decoded = jsonDecode(await metaFile.readAsString());
+    if (decoded is Map && (decoded['url'] ?? '').toString() == url) {
+      await _apkDeletePartialFiles(tmpFile, metaFile, partsDir);
+    }
+  } catch (_) {}
 }
 
 Future<void> _apkSavePartialMeta(
@@ -1007,6 +1034,7 @@ Future<void> _apkSavePartialMeta(
   required int downloadedBytes,
   required String etag,
   required String lastModified,
+  int chunkSize = 0,
 }) async {
   try {
     await metaFile.writeAsString(jsonEncode({
@@ -1014,23 +1042,36 @@ Future<void> _apkSavePartialMeta(
       'version_name': versionName,
       'total_bytes': totalBytes,
       'downloaded_bytes': downloadedBytes,
-      'etag': etag,
-      'last_modified': lastModified,
+      'etag': _normalizeEtag(etag),
+      'last_modified': lastModified.trim(),
+      if (chunkSize > 0) 'chunk_size': chunkSize,
     }));
   } catch (_) {}
 }
 
 class _ApkPartialState {
+  final bool matched;
   final int committed;
   final int totalBytes;
   final String etag;
   final String lastModified;
+  final int chunkSize;
   const _ApkPartialState({
+    required this.matched,
     required this.committed,
     required this.totalBytes,
     required this.etag,
     required this.lastModified,
+    this.chunkSize = 0,
   });
+
+  const _ApkPartialState.empty()
+      : matched = false,
+        committed = 0,
+        totalBytes = 0,
+        etag = '',
+        lastModified = '',
+        chunkSize = 0;
 }
 
 Future<_ApkPartialState> _apkReadMatchingPartial(
@@ -1040,41 +1081,190 @@ Future<_ApkPartialState> _apkReadMatchingPartial(
   required String versionName,
 }) async {
   try {
-    if (!await tmpFile.exists() || !await metaFile.exists()) {
-      return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
+    if (!await metaFile.exists()) {
+      return const _ApkPartialState.empty();
     }
     final decoded = jsonDecode(await metaFile.readAsString());
     if (decoded is! Map) {
-      return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
+      return const _ApkPartialState.empty();
     }
     if ((decoded['url'] ?? '').toString() != url) {
-      return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
+      return const _ApkPartialState.empty();
     }
     final savedVer = (decoded['version_name'] ?? '').toString().trim();
     if (versionName.isNotEmpty && savedVer.isNotEmpty && savedVer != versionName) {
-      return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
+      return const _ApkPartialState.empty();
     }
     final int savedTotal =
         (decoded['total_bytes'] is num) ? (decoded['total_bytes'] as num).toInt() : 0;
     final int savedDl =
         (decoded['downloaded_bytes'] is num) ? (decoded['downloaded_bytes'] as num).toInt() : 0;
-    final int fileLen = await tmpFile.length();
-    final int valid = (savedDl > 0 && savedDl <= fileLen) ? savedDl : fileLen;
-    if (valid <= 0) {
-      return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
+    int valid = 0;
+    if (await tmpFile.exists()) {
+      final int fileLen = await tmpFile.length();
+      valid = (savedDl > 0 && savedDl <= fileLen) ? savedDl : (savedDl == 0 ? 0 : fileLen);
+      if (savedTotal > 0 && valid > savedTotal) valid = 0;
     }
-    if (savedTotal > 0 && valid > savedTotal) {
-      return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
-    }
+    final int savedChunk =
+        (decoded['chunk_size'] is num) ? (decoded['chunk_size'] as num).toInt() : 0;
     return _ApkPartialState(
-      committed: valid,
+      matched: true,
+      committed: valid > 0 ? valid : 0,
       totalBytes: savedTotal,
-      etag: (decoded['etag'] ?? '').toString().trim(),
+      etag: _normalizeEtag((decoded['etag'] ?? '').toString()),
       lastModified: (decoded['last_modified'] ?? '').toString().trim(),
+      chunkSize: savedChunk,
     );
   } catch (_) {
-    return const _ApkPartialState(committed: 0, totalBytes: 0, etag: '', lastModified: '');
+    return const _ApkPartialState.empty();
   }
+}
+
+class _ApkSegItem {
+  final int index;
+  final int start;
+  final int end;
+  final File partFile;
+  int bytes;
+  bool done;
+  int slowReconnects = 0;
+  double lastSlowBps = 0.0;
+
+  int get length => end - start + 1;
+
+  _ApkSegItem({
+    required this.index,
+    required this.start,
+    required this.end,
+    required this.partFile,
+    this.bytes = 0,
+    this.done = false,
+  });
+}
+
+class _ApkSlowStreamException implements Exception {
+  final String message;
+  const _ApkSlowStreamException(this.message);
+  @override
+  String toString() => message;
+}
+
+class _ApkProbeResult {
+  final bool reachable;
+  final bool supportsRange;
+  final bool permanentError;
+  final int totalBytes;
+  final String etag;
+  final String lastModified;
+  const _ApkProbeResult({
+    required this.reachable,
+    required this.supportsRange,
+    required this.permanentError,
+    required this.totalBytes,
+    required this.etag,
+    required this.lastModified,
+  });
+}
+
+Future<_ApkProbeResult> _apkProbeMetaForRange(
+  String rawUrl, {
+  required Set<HttpClient> activeClients,
+}) async {
+  HttpClient? c;
+  try {
+    c = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..idleTimeout = const Duration(seconds: 30)
+      ..autoUncompress = false;
+    activeClients.add(c);
+    final req = await c.getUrl(Uri.parse(rawUrl)).timeout(const Duration(seconds: 20));
+    req.persistentConnection = false;
+    req.headers.set('Connection', 'close');
+    req.headers.set('Range', 'bytes=0-0');
+    req.headers.set('Cache-Control', 'no-cache');
+    req.headers.set('Accept-Encoding', 'identity');
+    final resp = await req.close().timeout(const Duration(seconds: 30));
+    final code = resp.statusCode;
+    final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
+    final etag = _normalizeEtag(resp.headers.value('etag') ?? '');
+    final lastMod = (resp.headers.value('last-modified') ?? '').trim();
+    final contentLen = resp.contentLength;
+    try {
+      await resp.drain().timeout(const Duration(milliseconds: 500));
+    } catch (_) {}
+    if (code == 404 || code == 410) {
+      return const _ApkProbeResult(
+        reachable: true,
+        supportsRange: false,
+        permanentError: true,
+        totalBytes: 0,
+        etag: '',
+        lastModified: '',
+      );
+    }
+    if (code == HttpStatus.partialContent && crTotal != null && crTotal > 0) {
+      return _ApkProbeResult(
+        reachable: true,
+        supportsRange: true,
+        permanentError: false,
+        totalBytes: crTotal,
+        etag: etag,
+        lastModified: lastMod,
+      );
+    }
+    if (code == HttpStatus.ok) {
+      return _ApkProbeResult(
+        reachable: true,
+        supportsRange: false,
+        permanentError: false,
+        totalBytes: contentLen > 0 ? contentLen : 0,
+        etag: etag,
+        lastModified: lastMod,
+      );
+    }
+    return const _ApkProbeResult(
+      reachable: false,
+      supportsRange: false,
+      permanentError: false,
+      totalBytes: 0,
+      etag: '',
+      lastModified: '',
+    );
+  } catch (_) {
+    return const _ApkProbeResult(
+      reachable: false,
+      supportsRange: false,
+      permanentError: false,
+      totalBytes: 0,
+      etag: '',
+      lastModified: '',
+    );
+  } finally {
+    if (c != null) {
+      try {
+        c.close(force: true);
+      } catch (_) {}
+      activeClients.remove(c);
+    }
+  }
+}
+
+void _apkCloseAllClients(Set<HttpClient> activeClients) {
+  for (final c in activeClients.toList()) {
+    try {
+      c.close(force: true);
+    } catch (_) {}
+  }
+  activeClients.clear();
+}
+
+Future<bool> _apkSleepMs(int ms, bool Function() isCancelled) async {
+  final int steps = math.max(1, (ms / 50).ceil());
+  for (int i = 0; i < steps; i++) {
+    if (isCancelled()) return false;
+    await Future.delayed(const Duration(milliseconds: 50));
+  }
+  return !isCancelled();
 }
 
 Future<bool> _apkProbeUrlReachable(String rawUrl) async {
@@ -1087,6 +1277,8 @@ Future<bool> _apkProbeUrlReachable(String rawUrl) async {
       ..idleTimeout = const Duration(seconds: 6)
       ..autoUncompress = false;
     final req = await c.getUrl(uri);
+    req.persistentConnection = false;
+    req.headers.set('Connection', 'close');
     req.headers.set('Range', 'bytes=0-0');
     req.headers.set('Cache-Control', 'no-cache');
     req.headers.set('Accept-Encoding', 'identity');
@@ -1107,11 +1299,1190 @@ Future<bool> _apkProbeUrlReachable(String rawUrl) async {
   }
 }
 
+Future<bool> _apkValidateFile(File f) async {
+  try {
+    if (!await f.exists()) return false;
+    final len = await f.length();
+    if (len < 512 * 1024) return false;
+    final raf = await f.open();
+    final header = await raf.read(2);
+    await raf.close();
+    return header.length == 2 && header[0] == 0x50 && header[1] == 0x4B; // 'PK' zip magic
+  } catch (_) {
+    return false;
+  }
+}
+
 enum _ApkDlOutcome {
   success,
   permanentError,
   transientWaiting,
   canceled,
+}
+
+typedef _ApkProgressCallback = void Function({
+  required int downloaded,
+  required int total,
+  required double speedMbps,
+  String? statusText,
+});
+
+Future<_ApkDlOutcome> _downloadApkSingleStream({
+  required String url,
+  required bool isVps,
+  required String versionName,
+  required File tmpFile,
+  required File metaFile,
+  required File finalFile,
+  required Directory partsDir,
+  required Set<HttpClient> activeClients,
+  required bool Function() isCancelled,
+  required _ApkProgressCallback onProgress,
+  required bool allowRangeResume,
+  int initialCommitted = 0,
+  int initialTotal = 0,
+  String initialEtag = '',
+  String initialLastMod = '',
+}) async {
+  int committed = allowRangeResume ? initialCommitted : 0;
+  int total = initialTotal;
+  String savedEtag = initialEtag;
+  String savedLastMod = initialLastMod;
+  bool restartedZero = false;
+  int retryAttempt = 0;
+  int slowReconnects = 0;
+  double peakBps = 0.0;
+  final List<int> backoffSecs = isVps ? const [2, 4, 6, 10, 15, 20] : const [1];
+  const int flushLimit = 1024 * 1024; // 1 MB write buffer
+
+  while (!isCancelled()) {
+    if (total > 0 && committed >= total) break;
+
+    HttpClient? client;
+    RandomAccessFile? raf;
+    int attemptBytes = 0;
+    int flushedBytes = committed;
+    bool slowTriggered = false;
+
+    try {
+      client = HttpClient()
+        ..connectionTimeout = Duration(seconds: isVps ? 20 : 4)
+        ..idleTimeout = Duration(seconds: isVps ? 30 : 15)
+        ..autoUncompress = false;
+      activeClients.add(client);
+
+      final req = await client.getUrl(Uri.parse(url)).timeout(
+            Duration(seconds: isVps ? 20 : 5),
+          );
+      req.persistentConnection = false;
+      req.headers.set('Connection', 'close');
+      req.headers.set('Cache-Control', 'no-cache');
+      req.headers.set('Accept-Encoding', 'identity');
+      if (allowRangeResume && committed > 0) {
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
+      }
+      final resp = await req.close().timeout(Duration(seconds: isVps ? 30 : 10));
+
+      if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+        final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
+        try {
+          await resp.drain().timeout(const Duration(milliseconds: 500));
+        } catch (_) {}
+        if ((crTotal != null && committed == crTotal) || (total > 0 && committed == total)) {
+          break;
+        }
+        if (!restartedZero) {
+          restartedZero = true;
+          committed = 0;
+          total = 0;
+          await _apkDeletePartialIfUrlMatches(tmpFile, metaFile, partsDir, url);
+          continue;
+        }
+        return _ApkDlOutcome.permanentError;
+      }
+
+      if (resp.statusCode != HttpStatus.ok && resp.statusCode != HttpStatus.partialContent) {
+        final code = resp.statusCode;
+        try {
+          await resp.drain().timeout(const Duration(milliseconds: 500));
+        } catch (_) {}
+        if (code == 404 || code == 410) {
+          await _apkDeletePartialIfUrlMatches(tmpFile, metaFile, partsDir, url);
+          return _ApkDlOutcome.permanentError;
+        }
+        throw HttpException('HTTP $code');
+      }
+
+      final String respEtag = _normalizeEtag(resp.headers.value('etag') ?? '');
+      final String respLastMod = (resp.headers.value('last-modified') ?? '').trim();
+      bool openAppend = false;
+
+      if (allowRangeResume && committed > 0) {
+        if (resp.statusCode == HttpStatus.ok) {
+          committed = 0;
+          total = resp.contentLength > 0 ? resp.contentLength : 0;
+          savedEtag = respEtag;
+          savedLastMod = respLastMod;
+          openAppend = false;
+        } else {
+          final crStart = _apkParseContentRangeStart(resp.headers.value('content-range'));
+          final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
+          final bool etagChanged = savedEtag.isNotEmpty && respEtag.isNotEmpty && savedEtag != respEtag;
+          final bool lastModChanged = savedLastMod.isNotEmpty && respLastMod.isNotEmpty && savedLastMod != respLastMod;
+          final bool totalChanged = total > 0 && crTotal != null && crTotal != total;
+          if ((crStart != null && crStart != committed) || etagChanged || lastModChanged || totalChanged) {
+            try {
+              await resp.drain().timeout(const Duration(milliseconds: 500));
+            } catch (_) {}
+            if (!restartedZero) {
+              restartedZero = true;
+              committed = 0;
+              total = 0;
+              savedEtag = '';
+              savedLastMod = '';
+              await _apkDeletePartialFiles(tmpFile, metaFile, partsDir);
+              continue;
+            }
+            return _ApkDlOutcome.permanentError;
+          }
+          if (crTotal != null && crTotal > 0) {
+            total = crTotal;
+          } else if (total <= 0 && resp.contentLength > 0) {
+            total = committed + resp.contentLength;
+          }
+          if (respEtag.isNotEmpty) savedEtag = respEtag;
+          if (respLastMod.isNotEmpty) savedLastMod = respLastMod;
+          openAppend = true;
+        }
+      } else {
+        committed = 0;
+        total = resp.contentLength > 0 ? resp.contentLength : total;
+        savedEtag = respEtag;
+        savedLastMod = respLastMod;
+      }
+
+      if (openAppend) {
+        if (!await tmpFile.exists()) {
+          committed = 0;
+          openAppend = false;
+        } else {
+          final curLen = await tmpFile.length();
+          if (curLen > committed) {
+            await _apkTruncateFileTo(tmpFile, committed);
+          } else if (curLen < committed) {
+            committed = curLen;
+            continue;
+          }
+        }
+      }
+
+      flushedBytes = committed;
+      raf = await tmpFile.open(mode: openAppend ? FileMode.append : FileMode.write);
+      final writeBuf = BytesBuilder(copy: false);
+      int downloaded = committed;
+      int bytesSinceTick = 0;
+      double smoothMbps = 0.0;
+      final DateTime segStart = DateTime.now();
+      DateTime winStart = segStart;
+      int winBytes = 0;
+      DateTime lastSpeedAt = segStart;
+      DateTime lastUiAt = DateTime.fromMillisecondsSinceEpoch(0);
+      DateTime lastMetaAt = segStart;
+
+      if (isVps) {
+        await _apkSavePartialMeta(
+          metaFile,
+          url: url,
+          versionName: versionName,
+          totalBytes: total,
+          downloadedBytes: committed,
+          etag: savedEtag,
+          lastModified: savedLastMod,
+        );
+      }
+
+      try {
+        await for (final chunk in resp.timeout(Duration(seconds: isVps ? 25 : 20))) {
+          if (isCancelled()) break;
+          writeBuf.add(chunk);
+          downloaded += chunk.length;
+          attemptBytes += chunk.length;
+          bytesSinceTick += chunk.length;
+          winBytes += chunk.length;
+
+          if (writeBuf.length >= flushLimit) {
+            final bytes = writeBuf.takeBytes();
+            await raf.writeFrom(bytes);
+            committed += bytes.length;
+            flushedBytes = committed;
+            if (attemptBytes >= 128 * 1024) retryAttempt = 0;
+          }
+
+          final now = DateTime.now();
+          final dtSec = now.difference(lastSpeedAt).inMilliseconds / 1000.0;
+          if (dtSec >= 0.45) {
+            final instBps = bytesSinceTick / dtSec;
+            final instMbps = instBps / (1024 * 1024);
+            smoothMbps = smoothMbps <= 0 ? instMbps : (smoothMbps * 0.45 + instMbps * 0.55);
+            if (bytesSinceTick >= 64 * 1024 && instBps > peakBps) peakBps = instBps;
+            bytesSinceTick = 0;
+            lastSpeedAt = now;
+          }
+
+          if (isVps && allowRangeResume) {
+            final double winSec = now.difference(winStart).inMilliseconds / 1000.0;
+            if (winSec >= 10.0) {
+              final double winBps = winBytes / winSec;
+              final double totalSec = now.difference(segStart).inMilliseconds / 1000.0;
+              final double threshBps = peakBps >= 220 * 1024
+                  ? math.min(150.0 * 1024, math.max(56.0 * 1024, peakBps * 0.22))
+                  : 48.0 * 1024;
+              if (totalSec >= 10.0 && slowReconnects < 2 && winBps < threshBps) {
+                slowTriggered = true;
+                throw const _ApkSlowStreamException('Low speed');
+              }
+              winStart = now;
+              winBytes = 0;
+            }
+          }
+
+          if (isVps && now.difference(lastMetaAt) >= const Duration(seconds: 5)) {
+            lastMetaAt = now;
+            await _apkSavePartialMeta(
+              metaFile,
+              url: url,
+              versionName: versionName,
+              totalBytes: total,
+              downloadedBytes: committed,
+              etag: savedEtag,
+              lastModified: savedLastMod,
+            );
+          }
+
+          if (now.difference(lastUiAt) >= const Duration(milliseconds: 220)) {
+            lastUiAt = now;
+            onProgress(
+              downloaded: downloaded,
+              total: total,
+              speedMbps: smoothMbps,
+            );
+          }
+        }
+      } finally {
+        if (writeBuf.isNotEmpty) {
+          try {
+            final rem = writeBuf.takeBytes();
+            await raf.writeFrom(rem);
+            committed += rem.length;
+            flushedBytes = committed;
+          } catch (_) {}
+        }
+        try {
+          await raf.flush();
+        } catch (_) {}
+        try {
+          await raf.close();
+        } catch (_) {}
+        raf = null;
+        if (isVps) {
+          await _apkSavePartialMeta(
+            metaFile,
+            url: url,
+            versionName: versionName,
+            totalBytes: total,
+            downloadedBytes: committed,
+            etag: savedEtag,
+            lastModified: savedLastMod,
+          );
+        }
+      }
+
+      if (isCancelled()) return _ApkDlOutcome.canceled;
+      if (total > 0 && committed < total) {
+        throw const HttpException('Connection closed early');
+      }
+      break;
+    } catch (_) {
+      try {
+        await raf?.close();
+      } catch (_) {}
+      if (client != null) {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+        activeClients.remove(client);
+      }
+
+      if (isCancelled()) return _ApkDlOutcome.canceled;
+
+      try {
+        if (await tmpFile.exists()) {
+          final int len = await tmpFile.length();
+          if (len > flushedBytes) {
+            await _apkTruncateFileTo(tmpFile, flushedBytes);
+            committed = flushedBytes;
+          } else {
+            committed = len;
+          }
+        }
+      } catch (_) {}
+
+      if (slowTriggered) {
+        slowReconnects++;
+        if (!await _apkSleepMs(300, isCancelled)) return _ApkDlOutcome.canceled;
+        continue;
+      }
+
+      if (attemptBytes >= 128 * 1024) retryAttempt = 0;
+      retryAttempt++;
+      if (retryAttempt <= backoffSecs.length) {
+        final waitSec = backoffSecs[retryAttempt - 1];
+        onProgress(
+          downloaded: committed,
+          total: total,
+          speedMbps: 0.0,
+          statusText:
+              'လိုင်းခဏပြတ် — ${waitSec}s အကြာ အလိုအလျောက် ပြန်ဆက်မည် ($retryAttempt/${backoffSecs.length})',
+        );
+        if (!await _apkSleepMs(waitSec * 1000, isCancelled)) return _ApkDlOutcome.canceled;
+        continue;
+      }
+      return _ApkDlOutcome.transientWaiting;
+    } finally {
+      if (client != null) {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+        activeClients.remove(client);
+      }
+    }
+  }
+
+  if (isCancelled()) return _ApkDlOutcome.canceled;
+  final bool sizeOk = total <= 0 || committed == total;
+  if (sizeOk && await _apkValidateFile(tmpFile)) {
+    if (await finalFile.exists()) {
+      try {
+        await finalFile.delete();
+      } catch (_) {}
+    }
+    await tmpFile.rename(finalFile.path);
+    try {
+      if (await metaFile.exists()) await metaFile.delete();
+    } catch (_) {}
+    await _apkDeletePartsDir(partsDir);
+    onProgress(
+      downloaded: committed,
+      total: total > 0 ? total : committed,
+      speedMbps: 0.0,
+    );
+    return _ApkDlOutcome.success;
+  }
+  if (isVps) {
+    await _apkDeletePartialFiles(tmpFile, metaFile, partsDir);
+  }
+  return _ApkDlOutcome.permanentError;
+}
+
+Future<_ApkDlOutcome> _downloadApkSmart({
+  required String url,
+  required bool isVps,
+  required String versionName,
+  required String saveDirPath,
+  required String saveApkPath,
+  required Set<HttpClient> activeClients,
+  required bool Function() isCancelled,
+  required _ApkProgressCallback onProgress,
+}) async {
+  final saveDir = Directory(saveDirPath);
+  try {
+    if (!await saveDir.exists()) {
+      await saveDir.create(recursive: true);
+    }
+  } catch (_) {}
+
+  final tmpFile = File('$saveApkPath.tmp');
+  final metaFile = File('$saveApkPath.meta.json');
+  final partsDir = Directory('$saveApkPath.parts');
+  final finalFile = File(saveApkPath);
+
+  // Shop LAN: fast single-stream with 1 MB buffer (never spams shop PC with 3 threads)
+  if (!isVps) {
+    return _downloadApkSingleStream(
+      url: url,
+      isVps: false,
+      versionName: versionName,
+      tmpFile: tmpFile,
+      metaFile: metaFile,
+      finalFile: finalFile,
+      partsDir: partsDir,
+      activeClients: activeClients,
+      isCancelled: isCancelled,
+      onProgress: onProgress,
+      allowRangeResume: false,
+    );
+  }
+
+  // VPS Online: 3-worker 2 MB bounded fresh-TCP Range download + Low-Speed Watchdog
+  const int defaultChunkSize = 2 * 1024 * 1024;
+  const int maxWorkersCfg = 3;
+  const int workerFlushLimit = 512 * 1024;
+  const List<int> backoffSecs = [2, 4, 6, 10, 15, 20];
+
+  int committed = 0;
+  int total = 0;
+  String savedEtag = '';
+  String savedLastMod = '';
+  int chunkSize = defaultChunkSize;
+  bool restartedZero = false;
+
+  final partial = await _apkReadMatchingPartial(
+    tmpFile,
+    metaFile,
+    url: url,
+    versionName: versionName,
+  );
+  if (partial.matched) {
+    committed = partial.committed;
+    total = partial.totalBytes;
+    savedEtag = partial.etag;
+    savedLastMod = partial.lastModified;
+    if (partial.chunkSize >= 512 * 1024 && partial.chunkSize <= 8 * 1024 * 1024) {
+      chunkSize = partial.chunkSize;
+    }
+    if (await tmpFile.exists()) {
+      final int curLen = await tmpFile.length();
+      if (curLen > committed) {
+        await _apkTruncateFileTo(tmpFile, committed);
+      } else if (curLen < committed) {
+        committed = curLen;
+        await _apkDeletePartsDir(partsDir);
+      }
+    } else if (committed > 0) {
+      committed = 0;
+      await _apkDeletePartsDir(partsDir);
+    }
+  } else {
+    await _apkDeletePartialFiles(tmpFile, metaFile, partsDir);
+  }
+
+  // If total size is unknown, probe once with GET Range: bytes=0-0 (never HEAD)
+  if (total <= 0) {
+    int probeFail = 0;
+    while (!isCancelled()) {
+      final probe = await _apkProbeMetaForRange(url, activeClients: activeClients);
+      if (isCancelled()) return _ApkDlOutcome.canceled;
+      if (probe.permanentError) {
+        await _apkDeletePartialIfUrlMatches(tmpFile, metaFile, partsDir, url);
+        return _ApkDlOutcome.permanentError;
+      }
+      if (probe.reachable) {
+        if (!probe.supportsRange || probe.totalBytes <= 0) {
+          return _downloadApkSingleStream(
+            url: url,
+            isVps: true,
+            versionName: versionName,
+            tmpFile: tmpFile,
+            metaFile: metaFile,
+            finalFile: finalFile,
+            partsDir: partsDir,
+            activeClients: activeClients,
+            isCancelled: isCancelled,
+            onProgress: onProgress,
+            allowRangeResume: false,
+            initialTotal: probe.totalBytes,
+          );
+        }
+        total = probe.totalBytes;
+        savedEtag = probe.etag;
+        savedLastMod = probe.lastModified;
+        await _apkSavePartialMeta(
+          metaFile,
+          url: url,
+          versionName: versionName,
+          totalBytes: total,
+          downloadedBytes: committed,
+          etag: savedEtag,
+          lastModified: savedLastMod,
+          chunkSize: chunkSize,
+        );
+        break;
+      }
+      probeFail++;
+      if (probeFail > backoffSecs.length) {
+        return _ApkDlOutcome.transientWaiting;
+      }
+      final waitSec = backoffSecs[probeFail - 1];
+      onProgress(
+        downloaded: committed,
+        total: 0,
+        speedMbps: 0.0,
+        statusText:
+            'လိုင်းခဏပြတ် — ${waitSec}s အကြာ အလိုအလျောက် ပြန်ဆက်မည် ($probeFail/${backoffSecs.length})',
+      );
+      if (!await _apkSleepMs(waitSec * 1000, isCancelled)) return _ApkDlOutcome.canceled;
+    }
+  }
+
+  while (!isCancelled()) {
+    if (total > 0 && committed >= total) break;
+
+    if (!await partsDir.exists()) {
+      await partsDir.create(recursive: true);
+    }
+
+    final List<_ApkSegItem> segments = [];
+    final Set<String> expectedNames = <String>{};
+    int cursor = committed;
+    int segIdx = 0;
+    while (cursor < total) {
+      final int nextBoundary = ((cursor ~/ chunkSize) + 1) * chunkSize;
+      final int endInclusive = math.min(nextBoundary, total) - 1;
+      final String name = 'seg_${cursor}_$endInclusive.part';
+      expectedNames.add(name);
+      final File pFile = File('${partsDir.path}/$name');
+      int existingLen = 0;
+      bool isDone = false;
+      final int segLen = endInclusive - cursor + 1;
+      if (await pFile.exists()) {
+        final int fLen = await pFile.length();
+        if (fLen == segLen) {
+          existingLen = segLen;
+          isDone = true;
+        } else if (fLen > 0 && fLen < segLen) {
+          existingLen = fLen;
+        } else {
+          try {
+            await pFile.delete();
+          } catch (_) {}
+        }
+      }
+      segments.add(_ApkSegItem(
+        index: segIdx,
+        start: cursor,
+        end: endInclusive,
+        partFile: pFile,
+        bytes: existingLen,
+        done: isDone,
+      ));
+      cursor = endInclusive + 1;
+      segIdx++;
+    }
+
+    try {
+      await for (final entity in partsDir.list(followLinks: false)) {
+        if (entity is File) {
+          final n = entity.path.split('/').last;
+          if (!expectedNames.contains(n)) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+
+    int nextPickIdx = 0;
+    int nextMergeIdx = 0;
+    int activeMaxWorkers = maxWorkersCfg;
+    int globalConsecFail = 0;
+    int bytesSinceSpeed = 0;
+    double smoothMbps = 0.0;
+    double peakWorkerBps = 0.0;
+    DateTime lastSpeedAt = DateTime.now();
+    DateTime lastUiAt = DateTime.fromMillisecondsSinceEpoch(0);
+    DateTime lastGlobalProgressAt = DateTime.now();
+
+    bool stopLoop = false;
+    bool restartRequested = false;
+    bool switchSingleStream = false;
+    bool permanentFail = false;
+    bool enterWaiting = false;
+
+    final List<_ApkSegItem> retryQueue = [];
+    final Completer<bool> firstHeaderReady = Completer<bool>();
+    Future<void> mergeChain = Future<void>.value();
+
+    int calcDisplayed() {
+      int unmerged = 0;
+      for (int i = nextMergeIdx; i < segments.length; i++) {
+        unmerged += segments[i].bytes;
+      }
+      final int tNow = committed + unmerged;
+      return tNow > total ? total : tNow;
+    }
+
+    void pushUi({bool force = false, String? statusText}) {
+      if (isCancelled() || stopLoop) return;
+      final now = DateTime.now();
+      final dtSec = now.difference(lastSpeedAt).inMilliseconds / 1000.0;
+      if (dtSec >= 0.45) {
+        final double instMbps = (bytesSinceSpeed / (1024 * 1024)) / dtSec;
+        smoothMbps = smoothMbps <= 0 ? instMbps : (smoothMbps * 0.45 + instMbps * 0.55);
+        bytesSinceSpeed = 0;
+        lastSpeedAt = now;
+      }
+      if (!force && now.difference(lastUiAt) < const Duration(milliseconds: 220)) {
+        return;
+      }
+      lastUiAt = now;
+      onProgress(
+        downloaded: calcDisplayed(),
+        total: total,
+        speedMbps: smoothMbps,
+        statusText: statusText,
+      );
+    }
+
+    Future<void> drainMerges() async {
+      while (nextMergeIdx < segments.length &&
+          segments[nextMergeIdx].done &&
+          !isCancelled() &&
+          !stopLoop) {
+        final _ApkSegItem seg = segments[nextMergeIdx];
+        final int segLen = seg.length;
+        RandomAccessFile? srcRaf;
+        RandomAccessFile? dstRaf;
+        try {
+          if (!await seg.partFile.exists() || await seg.partFile.length() != segLen) {
+            seg.done = false;
+            seg.bytes = 0;
+            try {
+              if (await seg.partFile.exists()) await seg.partFile.delete();
+            } catch (_) {}
+            retryQueue.insert(0, seg);
+            return;
+          }
+          if (await tmpFile.exists()) {
+            final int curLen = await tmpFile.length();
+            if (curLen > committed) {
+              await _apkTruncateFileTo(tmpFile, committed);
+            } else if (curLen < committed) {
+              throw const HttpException('Partial APK shorter than offset');
+            }
+          } else if (committed > 0) {
+            throw const HttpException('Partial APK missing');
+          }
+          srcRaf = await seg.partFile.open(mode: FileMode.read);
+          dstRaf = await tmpFile.open(mode: FileMode.append);
+          final Uint8List copyBuf = Uint8List(512 * 1024);
+          int copied = 0;
+          while (true) {
+            final int n = await srcRaf.readInto(copyBuf);
+            if (n == 0) break;
+            await dstRaf.writeFrom(copyBuf, 0, n);
+            copied += n;
+          }
+          await dstRaf.flush();
+          await dstRaf.close();
+          dstRaf = null;
+          await srcRaf.close();
+          srcRaf = null;
+          if (copied != segLen) {
+            throw const HttpException('Segment merge mismatch');
+          }
+          committed += segLen;
+          nextMergeIdx++;
+          await _apkSavePartialMeta(
+            metaFile,
+            url: url,
+            versionName: versionName,
+            totalBytes: total,
+            downloadedBytes: committed,
+            etag: savedEtag,
+            lastModified: savedLastMod,
+            chunkSize: chunkSize,
+          );
+          try {
+            if (await seg.partFile.exists()) await seg.partFile.delete();
+          } catch (_) {}
+        } catch (_) {
+          try {
+            await dstRaf?.close();
+          } catch (_) {}
+          try {
+            await srcRaf?.close();
+          } catch (_) {}
+          try {
+            if (await tmpFile.exists() && await tmpFile.length() > committed) {
+              await _apkTruncateFileTo(tmpFile, committed);
+            }
+          } catch (_) {}
+          permanentFail = true;
+          stopLoop = true;
+          _apkCloseAllClients(activeClients);
+          return;
+        }
+      }
+    }
+
+    Future<void> scheduleMerge() {
+      mergeChain = mergeChain.then((_) => drainMerges());
+      return mergeChain;
+    }
+
+    await scheduleMerge();
+    if (isCancelled()) return _ApkDlOutcome.canceled;
+    if (permanentFail) return _ApkDlOutcome.permanentError;
+    if (committed >= total) break;
+
+    _ApkSegItem? pickNext() {
+      if (retryQueue.isNotEmpty) return retryQueue.removeAt(0);
+      while (nextPickIdx < segments.length) {
+        final cand = segments[nextPickIdx++];
+        if (!cand.done) return cand;
+      }
+      return null;
+    }
+
+    pushUi(
+      force: true,
+      statusText: committed > 0
+          ? 'VPS မှ ရောက်သည့်နေရာမှ ဆက်ဒေါင်းနေပါသည်...'
+          : 'Server ပိတ်ထားသဖြင့် VPS မှ dataplus.apk ဒေါင်းနေပါသည်...',
+    );
+
+    Future<void> workerLoop(int workerId) async {
+      try {
+        while (!isCancelled() && !stopLoop) {
+          if (workerId >= activeMaxWorkers && workerId > 0) return;
+          final _ApkSegItem? seg = pickNext();
+          if (seg == null) return;
+
+          HttpClient? client;
+          RandomAccessFile? segRaf;
+          int attemptBytes = 0;
+          int flushedBytes = seg.bytes;
+          bool slowTriggered = false;
+          bool needRequeue = false;
+          int requeueDelayMs = 0;
+          bool resetGlobal = false;
+
+          try {
+            if (await seg.partFile.exists()) {
+              final int fLen = await seg.partFile.length();
+              if (fLen == seg.length) {
+                seg.bytes = seg.length;
+                seg.done = true;
+                await scheduleMerge();
+                continue;
+              } else if (fLen > seg.length) {
+                try {
+                  await seg.partFile.delete();
+                } catch (_) {}
+                seg.bytes = 0;
+                flushedBytes = 0;
+              } else {
+                seg.bytes = fLen;
+                flushedBytes = fLen;
+              }
+            } else {
+              seg.bytes = 0;
+              flushedBytes = 0;
+            }
+
+            final int reqStart = seg.start + seg.bytes;
+            final int reqEnd = seg.end;
+            if (reqStart > reqEnd) {
+              seg.done = true;
+              await scheduleMerge();
+              continue;
+            }
+
+            client = HttpClient()
+              ..connectionTimeout = const Duration(seconds: 20)
+              ..idleTimeout = const Duration(seconds: 30)
+              ..autoUncompress = false;
+            activeClients.add(client);
+
+            final req = await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 20));
+            req.persistentConnection = false;
+            req.headers.set('Connection', 'close');
+            req.headers.set('Cache-Control', 'no-cache');
+            req.headers.set('Accept-Encoding', 'identity');
+            req.headers.set(HttpHeaders.rangeHeader, 'bytes=$reqStart-$reqEnd');
+            final resp = await req.close().timeout(const Duration(seconds: 30));
+
+            if (isCancelled() || stopLoop) {
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 300));
+              } catch (_) {}
+              return;
+            }
+
+            if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+              final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 400));
+              } catch (_) {}
+              if (crTotal != null && crTotal != total && !restartedZero) {
+                restartRequested = true;
+                stopLoop = true;
+                _apkCloseAllClients(activeClients);
+                return;
+              }
+              try {
+                if (await seg.partFile.exists()) await seg.partFile.delete();
+              } catch (_) {}
+              seg.bytes = 0;
+              needRequeue = true;
+              requeueDelayMs = 400;
+              throw const HttpException('HTTP 416');
+            }
+
+            if (resp.statusCode == HttpStatus.ok) {
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 400));
+              } catch (_) {}
+              if (!firstHeaderReady.isCompleted) {
+                switchSingleStream = true;
+                stopLoop = true;
+                firstHeaderReady.complete(false);
+                _apkCloseAllClients(activeClients);
+                return;
+              }
+              activeMaxWorkers = 1;
+              needRequeue = true;
+              requeueDelayMs = 1500;
+              throw const HttpException('Unexpected HTTP 200');
+            }
+
+            if (resp.statusCode != HttpStatus.partialContent) {
+              final code = resp.statusCode;
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 400));
+              } catch (_) {}
+              if (code == 404 || code == 410) {
+                await _apkDeletePartialIfUrlMatches(tmpFile, metaFile, partsDir, url);
+                permanentFail = true;
+                stopLoop = true;
+                _apkCloseAllClients(activeClients);
+                return;
+              }
+              if (code == 429 || code == 503) {
+                activeMaxWorkers = 1;
+                needRequeue = true;
+                requeueDelayMs = 3000;
+                throw HttpException('HTTP $code');
+              }
+              throw HttpException('HTTP $code');
+            }
+
+            final int? crStart = _apkParseContentRangeStart(resp.headers.value('content-range'));
+            final int? crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
+            final String respEtag = _normalizeEtag(resp.headers.value('etag') ?? '');
+            final String respLastMod = (resp.headers.value('last-modified') ?? '').trim();
+
+            final bool etagChanged = savedEtag.isNotEmpty && respEtag.isNotEmpty && savedEtag != respEtag;
+            final bool lastModChanged = savedLastMod.isNotEmpty && respLastMod.isNotEmpty && savedLastMod != respLastMod;
+            final bool totalChanged = total > 0 && crTotal != null && crTotal != total;
+            if (etagChanged || lastModChanged || totalChanged) {
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 400));
+              } catch (_) {}
+              if (!restartedZero) {
+                restartRequested = true;
+                stopLoop = true;
+                _apkCloseAllClients(activeClients);
+                return;
+              }
+              permanentFail = true;
+              stopLoop = true;
+              _apkCloseAllClients(activeClients);
+              return;
+            }
+
+            if (crStart != null && crStart != reqStart) {
+              try {
+                await resp.drain().timeout(const Duration(milliseconds: 400));
+              } catch (_) {}
+              try {
+                if (await seg.partFile.exists()) await seg.partFile.delete();
+              } catch (_) {}
+              seg.bytes = 0;
+              needRequeue = true;
+              requeueDelayMs = 500;
+              throw const HttpException('Content-Range mismatch');
+            }
+
+            if (savedEtag.isEmpty && respEtag.isNotEmpty) savedEtag = respEtag;
+            if (savedLastMod.isEmpty && respLastMod.isNotEmpty) savedLastMod = respLastMod;
+
+            if (!firstHeaderReady.isCompleted) {
+              await _apkSavePartialMeta(
+                metaFile,
+                url: url,
+                versionName: versionName,
+                totalBytes: total,
+                downloadedBytes: committed,
+                etag: savedEtag,
+                lastModified: savedLastMod,
+                chunkSize: chunkSize,
+              );
+              if (!firstHeaderReady.isCompleted) {
+                firstHeaderReady.complete(!isCancelled() && !stopLoop);
+              }
+            }
+            if (isCancelled() || stopLoop) return;
+
+            segRaf = await seg.partFile.open(mode: seg.bytes > 0 ? FileMode.append : FileMode.write);
+            final writeBuf = BytesBuilder(copy: false);
+            final DateTime segStart = DateTime.now();
+            DateTime winStart = segStart;
+            int winBytes = 0;
+            DateTime wpStart = segStart;
+            int wpBytes = 0;
+            final int remNeeded = seg.length - seg.bytes;
+            int gotThisResp = 0;
+
+            try {
+              await for (final chunk in resp.timeout(const Duration(seconds: 25))) {
+                if (isCancelled() || stopLoop) break;
+                final int take = math.min(chunk.length, remNeeded - gotThisResp);
+                if (take <= 0) break;
+                final List<int> slice = (take == chunk.length)
+                    ? chunk
+                    : Uint8List.sublistView(
+                        chunk is Uint8List ? chunk : Uint8List.fromList(chunk),
+                        0,
+                        take,
+                      );
+                writeBuf.add(slice);
+                gotThisResp += take;
+                seg.bytes += take;
+                attemptBytes += take;
+                bytesSinceSpeed += take;
+                winBytes += take;
+                wpBytes += take;
+                lastGlobalProgressAt = DateTime.now();
+
+                if (writeBuf.length >= workerFlushLimit) {
+                  final outBytes = writeBuf.takeBytes();
+                  await segRaf.writeFrom(outBytes);
+                  flushedBytes += outBytes.length;
+                  if (attemptBytes >= 128 * 1024) {
+                    globalConsecFail = 0;
+                    resetGlobal = true;
+                  }
+                }
+
+                final now = DateTime.now();
+                final double wpSec = now.difference(wpStart).inMilliseconds / 1000.0;
+                if (wpSec >= 0.8) {
+                  if (wpBytes >= 128 * 1024) {
+                    final double wBps = wpBytes / wpSec;
+                    if (wBps > peakWorkerBps) peakWorkerBps = wBps;
+                  }
+                  wpStart = now;
+                  wpBytes = 0;
+                }
+
+                final double winSec = now.difference(winStart).inMilliseconds / 1000.0;
+                if (winSec >= 10.0) {
+                  final double winBps = winBytes / winSec;
+                  final double totalSec = now.difference(segStart).inMilliseconds / 1000.0;
+                  final double threshBps = peakWorkerBps >= 220 * 1024
+                      ? math.min(150.0 * 1024, math.max(56.0 * 1024, peakWorkerBps * 0.22))
+                      : 48.0 * 1024;
+                  final bool allowWd = seg.slowReconnects < 2 ||
+                      (seg.slowReconnects < 3 && seg.lastSlowBps >= 85.0 * 1024);
+                  if (totalSec >= 8.0 && allowWd && winBps < threshBps) {
+                    seg.lastSlowBps = winBps;
+                    slowTriggered = true;
+                    throw const _ApkSlowStreamException('Low speed');
+                  }
+                  winStart = now;
+                  winBytes = 0;
+                }
+
+                pushUi();
+                if (gotThisResp >= remNeeded) break;
+              }
+            } finally {
+              if (writeBuf.isNotEmpty) {
+                try {
+                  final rem = writeBuf.takeBytes();
+                  await segRaf.writeFrom(rem);
+                  flushedBytes += rem.length;
+                } catch (_) {}
+              }
+              try {
+                await segRaf.flush();
+              } catch (_) {}
+              try {
+                await segRaf.close();
+              } catch (_) {}
+              segRaf = null;
+            }
+
+            if (isCancelled() || stopLoop) return;
+
+            if (flushedBytes >= seg.length) {
+              seg.bytes = seg.length;
+              seg.done = true;
+              globalConsecFail = 0;
+              pushUi(force: true);
+              await scheduleMerge();
+              continue;
+            }
+
+            seg.bytes = flushedBytes;
+            needRequeue = true;
+            if (attemptBytes >= 128 * 1024) {
+              globalConsecFail = 0;
+              requeueDelayMs = 150;
+            } else {
+              throw const HttpException('Segment closed early');
+            }
+          } catch (_) {
+            try {
+              await segRaf?.close();
+            } catch (_) {}
+            if (client != null) {
+              try {
+                client.close(force: true);
+              } catch (_) {}
+              activeClients.remove(client);
+            }
+            if (isCancelled() || stopLoop) return;
+
+            try {
+              if (await seg.partFile.exists()) {
+                final int fLen = await seg.partFile.length();
+                if (fLen > flushedBytes) {
+                  await _apkTruncateFileTo(seg.partFile, flushedBytes);
+                  seg.bytes = flushedBytes;
+                } else {
+                  seg.bytes = fLen;
+                }
+              } else {
+                seg.bytes = 0;
+              }
+            } catch (_) {}
+
+            retryQueue.insert(0, seg);
+
+            if (slowTriggered) {
+              seg.slowReconnects++;
+              if (!await _apkSleepMs(300, isCancelled)) return;
+              continue;
+            }
+            if (resetGlobal || attemptBytes >= 128 * 1024) {
+              globalConsecFail = 0;
+              if (!await _apkSleepMs(requeueDelayMs > 0 ? requeueDelayMs : 350, isCancelled)) {
+                return;
+              }
+              continue;
+            }
+            globalConsecFail++;
+            if (globalConsecFail > backoffSecs.length &&
+                DateTime.now().difference(lastGlobalProgressAt) >= const Duration(seconds: 12)) {
+              enterWaiting = true;
+              stopLoop = true;
+              _apkCloseAllClients(activeClients);
+              return;
+            }
+            final int waitSec = requeueDelayMs > 0
+                ? math.max(1, (requeueDelayMs / 1000).ceil())
+                : backoffSecs[math.min(globalConsecFail, backoffSecs.length) - 1];
+            if (DateTime.now().difference(lastGlobalProgressAt) >= const Duration(seconds: 3)) {
+              pushUi(
+                force: true,
+                statusText:
+                    'လိုင်းခဏပြတ် — ${waitSec}s အကြာ အလိုအလျောက် ပြန်ဆက်မည် (${math.min(globalConsecFail, backoffSecs.length)}/${backoffSecs.length})',
+              );
+            }
+            if (!await _apkSleepMs(waitSec * 1000, isCancelled)) return;
+            continue;
+          } finally {
+            if (client != null) {
+              try {
+                client.close(force: true);
+              } catch (_) {}
+              activeClients.remove(client);
+            }
+            if (needRequeue && !seg.done && !retryQueue.contains(seg) && !stopLoop && !isCancelled()) {
+              retryQueue.insert(0, seg);
+            }
+          }
+        }
+      } finally {
+        if (workerId == 0 && !firstHeaderReady.isCompleted) {
+          firstHeaderReady.complete(false);
+        }
+      }
+    }
+
+    final Future<void> w0 = workerLoop(0);
+    final bool rangeOk = await firstHeaderReady.future;
+    final List<Future<void>> allWorkers = [w0];
+    if (rangeOk && !stopLoop && !isCancelled() && activeMaxWorkers > 1) {
+      for (int wid = 1; wid < activeMaxWorkers; wid++) {
+        allWorkers.add(workerLoop(wid));
+      }
+    }
+    await Future.wait(allWorkers);
+    await mergeChain;
+
+    if (isCancelled()) return _ApkDlOutcome.canceled;
+    if (permanentFail) return _ApkDlOutcome.permanentError;
+    if (restartRequested && !restartedZero) {
+      restartedZero = true;
+      committed = 0;
+      savedEtag = '';
+      savedLastMod = '';
+      await _apkDeletePartialFiles(tmpFile, metaFile, partsDir);
+      continue;
+    }
+    if (switchSingleStream) {
+      await _apkDeletePartsDir(partsDir);
+      return _downloadApkSingleStream(
+        url: url,
+        isVps: true,
+        versionName: versionName,
+        tmpFile: tmpFile,
+        metaFile: metaFile,
+        finalFile: finalFile,
+        partsDir: partsDir,
+        activeClients: activeClients,
+        isCancelled: isCancelled,
+        onProgress: onProgress,
+        allowRangeResume: false,
+        initialTotal: total,
+      );
+    }
+    if (enterWaiting) {
+      return _ApkDlOutcome.transientWaiting;
+    }
+    if (committed < total) {
+      if (!await _apkSleepMs(250, isCancelled)) return _ApkDlOutcome.canceled;
+      continue;
+    }
+    break;
+  }
+
+  if (isCancelled()) return _ApkDlOutcome.canceled;
+  final bool sizeOk = total <= 0 || committed == total;
+  if (sizeOk && await _apkValidateFile(tmpFile)) {
+    if (await finalFile.exists()) {
+      try {
+        await finalFile.delete();
+      } catch (_) {}
+    }
+    await tmpFile.rename(finalFile.path);
+    try {
+      if (await metaFile.exists()) await metaFile.delete();
+    } catch (_) {}
+    await _apkDeletePartsDir(partsDir);
+    onProgress(
+      downloaded: committed,
+      total: total > 0 ? total : committed,
+      speedMbps: 0.0,
+    );
+    return _ApkDlOutcome.success;
+  }
+  await _apkDeletePartialFiles(tmpFile, metaFile, partsDir);
+  return _ApkDlOutcome.permanentError;
 }
 
 // ============================================================================
@@ -1147,7 +2518,8 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
   bool _installAttempted = false;
   String? _statusMessage;
   bool _isErrorStatus = false;
-  HttpClient? _activeClient;
+  final Set<HttpClient> _activeClients = <HttpClient>{};
+  Future<void>? _activeForceTask;
   Timer? _autoWaitTimer;
   String _waitProbeUrl = '';
 
@@ -1164,10 +2536,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
     _downloadGen++;
     _autoWaitTimer?.cancel();
     _autoWaitTimer = null;
-    try {
-      _activeClient?.close(force: true);
-    } catch (_) {}
-    _activeClient = null;
+    _apkCloseAllClients(_activeClients);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -1286,10 +2655,7 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
     _canceled = true;
     _downloadGen++;
     _stopWaitTimer();
-    try {
-      _activeClient?.close(force: true);
-    } catch (_) {}
-    _activeClient = null;
+    _apkCloseAllClients(_activeClients);
     if (mounted) {
       setState(() {
         _isDownloading = false;
@@ -1327,364 +2693,48 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
     }
   }
 
-  Future<bool> _sleepForceBackoff(int seconds, int myGen) async {
-    final steps = seconds * 4;
-    for (int i = 0; i < steps; i++) {
-      if (_canceled || _downloadGen != myGen || !mounted) return false;
-      await Future.delayed(const Duration(milliseconds: 250));
-    }
-    return !_canceled && _downloadGen == myGen && mounted;
-  }
 
   Future<_ApkDlOutcome> _downloadForceFromUrl(
     String url, {
     required bool isVps,
     required int myGen,
-  }) async {
-    final tmpFile = File('$_saveApkPath.tmp');
-    final metaFile = File('$_saveApkPath.meta.json');
-    final finalFile = File(_saveApkPath);
-
-    final partial = await _apkReadMatchingPartial(
-      tmpFile,
-      metaFile,
+  }) {
+    return _downloadApkSmart(
       url: url,
+      isVps: isVps,
       versionName: widget.info.versionName.trim(),
-    );
-    int committed = partial.committed;
-    int total = partial.totalBytes;
-    String savedEtag = _normalizeEtag(partial.etag);
-    String savedLastMod = partial.lastModified;
-    bool restartedZero = false;
-    int retryAttempt = 0;
-    final List<int> backoffSecs = isVps ? const [2, 4, 6, 10, 15, 20] : const [1];
-
-    while (!_canceled && _downloadGen == myGen && mounted) {
-      if (total > 0 && committed >= total) break;
-
-      HttpClient? client;
-      RandomAccessFile? raf;
-      final int attemptStartCommitted = committed;
-
-      try {
-        client = HttpClient()
-          ..connectionTimeout = Duration(seconds: isVps ? 20 : 3)
-          ..idleTimeout = const Duration(seconds: 45)
-          ..autoUncompress = false;
-        _activeClient = client;
-
-        final req = await client.getUrl(Uri.parse(url)).timeout(
-              Duration(seconds: isVps ? 20 : 4),
-            );
-        req.headers.set('Cache-Control', 'no-cache');
-        req.headers.set('Accept-Encoding', 'identity');
-        if (committed > 0) {
-          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
-        }
-        final resp = await req.close().timeout(Duration(seconds: isVps ? 35 : 10));
-
-        if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
-          final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
-          try {
-            await resp.drain().timeout(const Duration(milliseconds: 500));
-          } catch (_) {}
-          client.close(force: true);
-          if (identical(_activeClient, client)) _activeClient = null;
-          if ((crTotal != null && committed == crTotal) || (total > 0 && committed == total)) {
-            break;
-          }
-          if (!restartedZero) {
-            restartedZero = true;
-            committed = 0;
-            total = 0;
-            await _apkDeletePartialFiles(tmpFile, metaFile);
-            continue;
-          }
-          return _ApkDlOutcome.permanentError;
-        }
-
-        if (resp.statusCode != HttpStatus.ok &&
-            resp.statusCode != HttpStatus.partialContent) {
-          final code = resp.statusCode;
-          try {
-            await resp.drain().timeout(const Duration(milliseconds: 500));
-          } catch (_) {}
-          client.close(force: true);
-          if (identical(_activeClient, client)) _activeClient = null;
-          if (code == 404 || code == 410) {
-            await _apkDeletePartialFiles(tmpFile, metaFile);
-            return _ApkDlOutcome.permanentError;
-          }
-          throw HttpException('HTTP $code');
-        }
-
-        final String respEtag = _normalizeEtag(resp.headers.value('etag') ?? '');
-        final String respLastMod = (resp.headers.value('last-modified') ?? '').trim();
-        bool openAppend = false;
-
-        if (committed > 0) {
-          if (resp.statusCode == HttpStatus.ok) {
-            committed = 0;
-            total = resp.contentLength > 0 ? resp.contentLength : 0;
-            savedEtag = respEtag;
-            savedLastMod = respLastMod;
-            openAppend = false;
-          } else {
-            final crStart = _apkParseContentRangeStart(resp.headers.value('content-range'));
-            final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
-            final bool etagChanged = savedEtag.isNotEmpty && respEtag.isNotEmpty && savedEtag != respEtag;
-            final bool lastModChanged = savedLastMod.isNotEmpty && respLastMod.isNotEmpty && savedLastMod != respLastMod;
-            final bool totalChanged = total > 0 && crTotal != null && crTotal != total;
-            if ((crStart != null && crStart != committed) || etagChanged || lastModChanged || totalChanged) {
-              try {
-                await resp.drain().timeout(const Duration(milliseconds: 500));
-              } catch (_) {}
-              client.close(force: true);
-              if (identical(_activeClient, client)) _activeClient = null;
-              if (!restartedZero) {
-                restartedZero = true;
-                committed = 0;
-                total = 0;
-                savedEtag = '';
-                savedLastMod = '';
-                await _apkDeletePartialFiles(tmpFile, metaFile);
-                continue;
-              }
-              return _ApkDlOutcome.permanentError;
-            }
-            if (crTotal != null && crTotal > 0) {
-              total = crTotal;
-            } else if (total <= 0 && resp.contentLength > 0) {
-              total = committed + resp.contentLength;
-            }
-            if (respEtag.isNotEmpty) savedEtag = respEtag;
-            if (respLastMod.isNotEmpty) savedLastMod = respLastMod;
-            openAppend = true;
-          }
-        } else {
-          total = resp.contentLength > 0 ? resp.contentLength : total;
-          savedEtag = respEtag;
-          savedLastMod = respLastMod;
-        }
-
-        if (openAppend) {
-          if (!await tmpFile.exists()) {
-            try {
-              await resp.drain().timeout(const Duration(milliseconds: 500));
-            } catch (_) {}
-            client.close(force: true);
-            if (identical(_activeClient, client)) _activeClient = null;
-            committed = 0;
-            continue;
-          }
-          final curLen = await tmpFile.length();
-          if (curLen > committed) {
-            await _apkTruncateFileTo(tmpFile, committed);
-          } else if (curLen < committed) {
-            committed = curLen;
-            try {
-              await resp.drain().timeout(const Duration(milliseconds: 500));
-            } catch (_) {}
-            client.close(force: true);
-            if (identical(_activeClient, client)) _activeClient = null;
-            continue;
-          }
-        }
-
-        raf = await tmpFile.open(mode: openAppend ? FileMode.append : FileMode.write);
-        final writeBuf = BytesBuilder(copy: false);
-        const int flushLimit = 256 * 1024;
-        int downloaded = committed;
-        int bytesSinceSpeed = 0;
-        double smoothMbps = 0.0;
-        DateTime lastSpeedAt = DateTime.now();
-        DateTime lastUiAt = DateTime.fromMillisecondsSinceEpoch(0);
-        DateTime lastMetaAt = DateTime.now();
-
-        await _apkSavePartialMeta(
-          metaFile,
-          url: url,
-          versionName: widget.info.versionName.trim(),
-          totalBytes: total,
-          downloadedBytes: committed,
-          etag: savedEtag,
-          lastModified: savedLastMod,
-        );
-
-        if (mounted && !_canceled && _downloadGen == myGen) {
-          setState(() {
-            _isErrorStatus = false;
-            _downloadedBytes = downloaded;
-            _totalBytes = total;
-            _progress = total > 0 ? (downloaded / total).clamp(0.0, 0.99) : 0.0;
-            _statusMessage = isVps
-                ? (committed > 0
-                    ? 'VPS မှ ရောက်သည့်နေရာမှ ဆက်ဒေါင်းနေပါသည်...'
-                    : '⬇️ VPS မှ ဗားရှင်းအသစ် (${widget.info.versionName}) ဒေါင်းနေပါသည်...')
-                : '⬇️ ဆိုင် Server (LAN) မှ (${widget.info.versionName}) ဒေါင်းနေပါသည်...';
-          });
-        }
-
-        try {
-          await for (final chunk in resp.timeout(Duration(seconds: isVps ? 45 : 15))) {
-            if (_canceled || _downloadGen != myGen || !mounted) break;
-            writeBuf.add(chunk);
-            downloaded += chunk.length;
-            bytesSinceSpeed += chunk.length;
-
-            if (writeBuf.length >= flushLimit) {
-              final bytes = writeBuf.takeBytes();
-              await raf.writeFrom(bytes);
-              committed += bytes.length;
-              if (committed - attemptStartCommitted >= 128 * 1024) {
-                retryAttempt = 0;
-              }
-            }
-
-            final now = DateTime.now();
-            final dtSec = now.difference(lastSpeedAt).inMilliseconds / 1000.0;
-            if (dtSec >= 0.4) {
-              final inst = (bytesSinceSpeed / (1024 * 1024)) / dtSec;
-              smoothMbps = smoothMbps <= 0 ? inst : (smoothMbps * 0.45 + inst * 0.55);
-              bytesSinceSpeed = 0;
-              lastSpeedAt = now;
-            }
-
-            if (now.difference(lastMetaAt) >= const Duration(milliseconds: 1500)) {
-              lastMetaAt = now;
-              await _apkSavePartialMeta(
-                metaFile,
-                url: url,
-                versionName: widget.info.versionName.trim(),
-                totalBytes: total,
-                downloadedBytes: committed,
-                etag: savedEtag,
-                lastModified: savedLastMod,
-              );
-            }
-
-            if (now.difference(lastUiAt) >= const Duration(milliseconds: 220) && mounted) {
-              lastUiAt = now;
-              setState(() {
-                _downloadedBytes = downloaded;
-                _totalBytes = total;
-                _speedMbps = smoothMbps;
-                if (total > 0) {
-                  _progress = (downloaded / total).clamp(0.0, 0.99);
-                }
-              });
-            }
-          }
-        } finally {
-          if (writeBuf.isNotEmpty) {
-            try {
-              final rem = writeBuf.takeBytes();
-              await raf.writeFrom(rem);
-              committed += rem.length;
-            } catch (_) {}
-          }
-          try {
-            await raf.flush();
-          } catch (_) {}
-          try {
-            await raf.close();
-          } catch (_) {}
-          raf = null;
-          try {
-            client.close(force: true);
-          } catch (_) {}
-          if (identical(_activeClient, client)) _activeClient = null;
-          await _apkSavePartialMeta(
-            metaFile,
-            url: url,
-            versionName: widget.info.versionName.trim(),
-            totalBytes: total,
-            downloadedBytes: committed,
-            etag: savedEtag,
-            lastModified: savedLastMod,
-          );
-        }
-
-        if (_canceled || _downloadGen != myGen || !mounted) {
-          return _ApkDlOutcome.canceled;
-        }
-        if (total > 0 && committed < total) {
-          throw const HttpException('Connection closed early');
-        }
-        break;
-      } catch (_) {
-        try {
-          await raf?.close();
-        } catch (_) {}
-        try {
-          client?.close(force: true);
-        } catch (_) {}
-        if (identical(_activeClient, client)) _activeClient = null;
-
-        if (_canceled || _downloadGen != myGen || !mounted) {
-          return _ApkDlOutcome.canceled;
-        }
-
-        try {
-          if (await tmpFile.exists()) {
-            final len = await tmpFile.length();
-            if (len < committed) committed = len;
-          }
-        } catch (_) {}
-
-        if (committed - attemptStartCommitted >= 128 * 1024) {
-          retryAttempt = 0;
-        }
-        retryAttempt++;
-        if (retryAttempt <= backoffSecs.length) {
-          final waitSec = backoffSecs[retryAttempt - 1];
-          if (mounted) {
-            setState(() {
-              _isErrorStatus = false;
-              _downloadedBytes = committed;
-              _totalBytes = total;
-              _speedMbps = 0.0;
-              if (total > 0) _progress = (committed / total).clamp(0.0, 0.99);
-              _statusMessage =
-                  'လိုင်းခဏပြတ် — ${waitSec}s အကြာ အလိုအလျောက် ပြန်ဆက်မည် ($retryAttempt/${backoffSecs.length})';
-            });
-          }
-          final ok = await _sleepForceBackoff(waitSec, myGen);
-          if (!ok) return _ApkDlOutcome.canceled;
-          continue;
-        }
-        return _ApkDlOutcome.transientWaiting;
-      }
-    }
-
-    if (_canceled || _downloadGen != myGen || !mounted) {
-      return _ApkDlOutcome.canceled;
-    }
-
-    final bool sizeOk = total <= 0 || committed == total;
-    if (sizeOk && await _isApkFileValid(tmpFile)) {
-      if (await finalFile.exists()) {
-        try {
-          await finalFile.delete();
-        } catch (_) {}
-      }
-      await tmpFile.rename(finalFile.path);
-      try {
-        if (await metaFile.exists()) await metaFile.delete();
-      } catch (_) {}
-      if (mounted) {
+      saveDirPath: _saveDirPath,
+      saveApkPath: _saveApkPath,
+      activeClients: _activeClients,
+      isCancelled: () => _canceled || _downloadGen != myGen || !mounted,
+      onProgress: ({
+        required int downloaded,
+        required int total,
+        required double speedMbps,
+        String? statusText,
+      }) {
+        if (!mounted || _canceled || _downloadGen != myGen) return;
         setState(() {
-          _downloadedBytes = committed;
-          _totalBytes = total > 0 ? total : committed;
-          _progress = 1.0;
-          _speedMbps = 0.0;
+          _isErrorStatus = false;
+          _downloadedBytes = downloaded;
+          _totalBytes = total;
+          _speedMbps = speedMbps;
+          if (total > 0) {
+            _progress = (downloaded / total).clamp(
+              0.0,
+              (speedMbps == 0.0 && downloaded == total) ? 1.0 : 0.99,
+            );
+          }
+          if (statusText != null && statusText.isNotEmpty) {
+            _statusMessage = statusText;
+          } else if (isVps) {
+            _statusMessage = '⬇️ VPS မှ ဗားရှင်းအသစ် (${widget.info.versionName}) ဒေါင်းနေပါသည်...';
+          } else {
+            _statusMessage = '⬇️ ဆိုင် Server (LAN) မှ (${widget.info.versionName}) ဒေါင်းနေပါသည်...';
+          }
         });
-      }
-      return _ApkDlOutcome.success;
-    }
-
-    await _apkDeletePartialFiles(tmpFile, metaFile);
-    return _ApkDlOutcome.permanentError;
+      },
+    );
   }
 
   Future<void> _downloadAndInstall({bool autoTriggered = false}) async {
@@ -1726,62 +2776,82 @@ class _ForceUpdateLockScreenState extends State<_ForceUpdateLockScreen>
       }
     }
 
-    final saveDir = Directory(_saveDirPath);
+    final Future<void>? prevTask = _activeForceTask;
+    final Completer<void> taskDone = Completer<void>();
+    final Future<void> myTask = taskDone.future;
+    _activeForceTask = myTask;
     try {
-      if (!await saveDir.exists()) {
-        await saveDir.create(recursive: true);
-      }
-    } catch (_) {}
+        if (prevTask != null) {
+          try {
+            await prevTask.timeout(const Duration(seconds: 5));
+          } catch (_) {}
+        }
+        if (_canceled || _downloadGen != myGen || !mounted) return;
 
-    bool downloadOk = false;
-    String lastTransientVpsUrl = '';
+        final saveDir = Directory(_saveDirPath);
+        try {
+          if (!await saveDir.exists()) {
+            await saveDir.create(recursive: true);
+          }
+        } catch (_) {}
 
-    for (final url in candidateUrls) {
-      if (_canceled || _downloadGen != myGen || !mounted) return;
-      final bool isVps = vpsCandidates.contains(url) ||
-          url.toLowerCase().startsWith('https://');
-      final outcome = await _downloadForceFromUrl(url, isVps: isVps, myGen: myGen);
-      if (outcome == _ApkDlOutcome.success) {
-        downloadOk = true;
-        break;
+        bool downloadOk = false;
+        String lastTransientVpsUrl = '';
+
+        for (final url in candidateUrls) {
+          if (_canceled || _downloadGen != myGen || !mounted) return;
+          final bool isVps = vpsCandidates.contains(url) ||
+              url.toLowerCase().startsWith('https://');
+          final outcome = await _downloadForceFromUrl(url, isVps: isVps, myGen: myGen);
+          if (outcome == _ApkDlOutcome.success) {
+            downloadOk = true;
+            break;
+          }
+          if (outcome == _ApkDlOutcome.canceled) {
+            return;
+          }
+          if (outcome == _ApkDlOutcome.transientWaiting && isVps) {
+            lastTransientVpsUrl = url;
+          }
+        }
+
+        if (!mounted || _downloadGen != myGen) return;
+
+        if (downloadOk) {
+          setState(() {
+            _isDownloading = false;
+            _isWaitingNetwork = false;
+            _hasValidLocalApk = true;
+            _speedMbps = 0.0;
+          });
+          await Future.delayed(const Duration(milliseconds: 350));
+          if (mounted && !_canceled && _downloadGen == myGen) {
+            await _launchApkInstaller();
+          }
+          return;
+        }
+
+        if (lastTransientVpsUrl.isNotEmpty) {
+          _startWaitForNetworkForce(lastTransientVpsUrl);
+          return;
+        }
+
+        setState(() {
+          _isDownloading = false;
+          _isWaitingNetwork = false;
+          _speedMbps = 0.0;
+          _isErrorStatus = true;
+          _statusMessage =
+              '⚠️ Update APK ဒေါင်းလုဒ်ဆွဲ၍ မအောင်မြင်ပါ — ဆိုင် Wi-Fi (သို့) အင်တာနက်လိုင်း စစ်ဆေးပြီး ပြန်စမ်းပါ။';
+        });
+    } finally {
+      if (identical(_activeForceTask, myTask)) {
+        _activeForceTask = null;
       }
-      if (outcome == _ApkDlOutcome.canceled) {
-        return;
-      }
-      if (outcome == _ApkDlOutcome.transientWaiting && isVps) {
-        lastTransientVpsUrl = url;
+      if (!taskDone.isCompleted) {
+        taskDone.complete();
       }
     }
-
-    if (!mounted || _downloadGen != myGen) return;
-
-    if (downloadOk) {
-      setState(() {
-        _isDownloading = false;
-        _isWaitingNetwork = false;
-        _hasValidLocalApk = true;
-        _speedMbps = 0.0;
-      });
-      await Future.delayed(const Duration(milliseconds: 350));
-      if (mounted) {
-        await _launchApkInstaller();
-      }
-      return;
-    }
-
-    if (lastTransientVpsUrl.isNotEmpty) {
-      _startWaitForNetworkForce(lastTransientVpsUrl);
-      return;
-    }
-
-    setState(() {
-      _isDownloading = false;
-      _isWaitingNetwork = false;
-      _speedMbps = 0.0;
-      _isErrorStatus = true;
-      _statusMessage =
-          '⚠️ Update APK ဒေါင်းလုဒ်ဆွဲ၍ မအောင်မြင်ပါ — ဆိုင် Wi-Fi (သို့) အင်တာနက်လိုင်း စစ်ဆေးပြီး ပြန်စမ်းပါ။';
-    });
   }
 
   Future<void> _recheckServerVersion() async {
@@ -2116,7 +3186,8 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog>
   double _speedMbps = 0.0;
   String _sourceLabel = 'စစ်ဆေးနေသည်...';
   String _statusText = 'ဆိုင် Server နှင့် VPS ချိတ်ဆက်မှု စစ်ဆေးနေပါသည်...';
-  HttpClient? _activeClient;
+  static Future<void>? _activeDirectTask;
+  final Set<HttpClient> _activeClients = <HttpClient>{};
   Timer? _autoWaitTimer;
   String _waitProbeUrl = '';
 
@@ -2133,10 +3204,7 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog>
     _downloadGen++;
     _autoWaitTimer?.cancel();
     _autoWaitTimer = null;
-    try {
-      _activeClient?.close(force: true);
-    } catch (_) {}
-    _activeClient = null;
+    _apkCloseAllClients(_activeClients);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -2158,14 +3226,6 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog>
     _autoWaitTimer = null;
   }
 
-  Future<bool> _sleepDirectBackoff(int seconds, int myGen) async {
-    final steps = seconds * 4;
-    for (int i = 0; i < steps; i++) {
-      if (_canceled || _downloadGen != myGen || !mounted) return false;
-      await Future.delayed(const Duration(milliseconds: 250));
-    }
-    return !_canceled && _downloadGen == myGen && mounted;
-  }
 
   void _startWaitForNetworkDirect(String probeUrl) {
     _waitProbeUrl = probeUrl;
@@ -2267,361 +3327,50 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog>
     String url, {
     required bool isVps,
     required int myGen,
-  }) async {
-    final saveDir = Directory(_saveDirPath);
-    try {
-      if (!await saveDir.exists()) {
-        await saveDir.create(recursive: true);
-      }
-    } catch (_) {}
-
-    final tmpFile = File('$_saveApkPath.tmp');
-    final metaFile = File('$_saveApkPath.meta.json');
-    final finalFile = File(_saveApkPath);
-    final verTag = (widget.versionName ?? '').trim();
-
-    final partial = await _apkReadMatchingPartial(
-      tmpFile,
-      metaFile,
+  }) {
+    if (mounted && !_canceled && _downloadGen == myGen) {
+      setState(() {
+        _sourceLabel = isVps ? '🌐 VPS Online' : '🏠 Shop LAN';
+        _isError = false;
+      });
+    }
+    return _downloadApkSmart(
       url: url,
-      versionName: verTag,
-    );
-    int committed = partial.committed;
-    int total = partial.totalBytes;
-    String savedEtag = _normalizeEtag(partial.etag);
-    String savedLastMod = partial.lastModified;
-    bool restartedZero = false;
-    int retryAttempt = 0;
-    final List<int> backoffSecs = isVps ? const [2, 4, 6, 10, 15, 20] : const [1];
-
-    while (!_canceled && _downloadGen == myGen && mounted) {
-      if (total > 0 && committed >= total) break;
-
-      HttpClient? client;
-      RandomAccessFile? raf;
-      final int attemptStartCommitted = committed;
-
-      try {
-        if (mounted && !_canceled && _downloadGen == myGen) {
-          setState(() {
-            _sourceLabel = isVps ? '🌐 VPS Online' : '🏠 Shop LAN';
-            _isError = false;
-            _downloadedBytes = committed;
-            _totalBytes = total;
-            _progress = total > 0 ? (committed / total).clamp(0.0, 0.99) : 0.0;
-            _statusText = isVps
-                ? (committed > 0
-                    ? 'VPS မှ ရောက်သည့်နေရာမှ ဆက်ဒေါင်းနေပါသည်...'
-                    : 'Server ပိတ်ထားသဖြင့် VPS မှ dataplus.apk ဒေါင်းနေပါသည်...')
-                : 'ဆိုင် Server (LAN) မှ dataplus.apk ဒေါင်းနေပါသည်...';
-          });
-        }
-
-        client = HttpClient()
-          ..connectionTimeout = Duration(seconds: isVps ? 20 : 4)
-          ..idleTimeout = const Duration(seconds: 45)
-          ..autoUncompress = false;
-        _activeClient = client;
-
-        final req = await client.getUrl(Uri.parse(url)).timeout(
-              Duration(seconds: isVps ? 20 : 5),
-            );
-        req.headers.set('Cache-Control', 'no-cache');
-        req.headers.set('Accept-Encoding', 'identity');
-        if (committed > 0) {
-          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$committed-');
-        }
-        final resp = await req.close().timeout(Duration(seconds: isVps ? 35 : 10));
-
-        if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
-          final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
-          try {
-            await resp.drain().timeout(const Duration(milliseconds: 500));
-          } catch (_) {}
-          client.close(force: true);
-          if (identical(_activeClient, client)) _activeClient = null;
-          if ((crTotal != null && committed == crTotal) || (total > 0 && committed == total)) {
-            break;
-          }
-          if (!restartedZero) {
-            restartedZero = true;
-            committed = 0;
-            total = 0;
-            await _apkDeletePartialFiles(tmpFile, metaFile);
-            continue;
-          }
-          return _ApkDlOutcome.permanentError;
-        }
-
-        if (resp.statusCode != HttpStatus.ok &&
-            resp.statusCode != HttpStatus.partialContent) {
-          final code = resp.statusCode;
-          try {
-            await resp.drain().timeout(const Duration(milliseconds: 500));
-          } catch (_) {}
-          client.close(force: true);
-          if (identical(_activeClient, client)) _activeClient = null;
-          if (code == 404 || code == 410) {
-            await _apkDeletePartialFiles(tmpFile, metaFile);
-            return _ApkDlOutcome.permanentError;
-          }
-          throw HttpException('HTTP $code');
-        }
-
-        final String respEtag = _normalizeEtag(resp.headers.value('etag') ?? '');
-        final String respLastMod = (resp.headers.value('last-modified') ?? '').trim();
-        bool openAppend = false;
-
-        if (committed > 0) {
-          if (resp.statusCode == HttpStatus.ok) {
-            committed = 0;
-            total = resp.contentLength > 0 ? resp.contentLength : 0;
-            savedEtag = respEtag;
-            savedLastMod = respLastMod;
-            openAppend = false;
-          } else {
-            final crStart = _apkParseContentRangeStart(resp.headers.value('content-range'));
-            final crTotal = _apkParseContentRangeTotal(resp.headers.value('content-range'));
-            final bool etagChanged = savedEtag.isNotEmpty && respEtag.isNotEmpty && savedEtag != respEtag;
-            final bool lastModChanged = savedLastMod.isNotEmpty && respLastMod.isNotEmpty && savedLastMod != respLastMod;
-            final bool totalChanged = total > 0 && crTotal != null && crTotal != total;
-            if ((crStart != null && crStart != committed) || etagChanged || lastModChanged || totalChanged) {
-              try {
-                await resp.drain().timeout(const Duration(milliseconds: 500));
-              } catch (_) {}
-              client.close(force: true);
-              if (identical(_activeClient, client)) _activeClient = null;
-              if (!restartedZero) {
-                restartedZero = true;
-                committed = 0;
-                total = 0;
-                savedEtag = '';
-                savedLastMod = '';
-                await _apkDeletePartialFiles(tmpFile, metaFile);
-                continue;
-              }
-              return _ApkDlOutcome.permanentError;
-            }
-            if (crTotal != null && crTotal > 0) {
-              total = crTotal;
-            } else if (total <= 0 && resp.contentLength > 0) {
-              total = committed + resp.contentLength;
-            }
-            if (respEtag.isNotEmpty) savedEtag = respEtag;
-            if (respLastMod.isNotEmpty) savedLastMod = respLastMod;
-            openAppend = true;
-          }
-        } else {
-          total = resp.contentLength > 0 ? resp.contentLength : total;
-          savedEtag = respEtag;
-          savedLastMod = respLastMod;
-        }
-
-        if (openAppend) {
-          if (!await tmpFile.exists()) {
-            try {
-              await resp.drain().timeout(const Duration(milliseconds: 500));
-            } catch (_) {}
-            client.close(force: true);
-            if (identical(_activeClient, client)) _activeClient = null;
-            committed = 0;
-            continue;
-          }
-          final curLen = await tmpFile.length();
-          if (curLen > committed) {
-            await _apkTruncateFileTo(tmpFile, committed);
-          } else if (curLen < committed) {
-            committed = curLen;
-            try {
-              await resp.drain().timeout(const Duration(milliseconds: 500));
-            } catch (_) {}
-            client.close(force: true);
-            if (identical(_activeClient, client)) _activeClient = null;
-            continue;
-          }
-        }
-
-        raf = await tmpFile.open(mode: openAppend ? FileMode.append : FileMode.write);
-        final writeBuf = BytesBuilder(copy: false);
-        const int flushLimit = 256 * 1024;
-        int downloaded = committed;
-        int bytesSinceTick = 0;
-        double smoothMbps = 0.0;
-        DateTime lastSpeedAt = DateTime.now();
-        DateTime lastUiAt = DateTime.fromMillisecondsSinceEpoch(0);
-        DateTime lastMetaAt = DateTime.now();
-
-        await _apkSavePartialMeta(
-          metaFile,
-          url: url,
-          versionName: verTag,
-          totalBytes: total,
-          downloadedBytes: committed,
-          etag: savedEtag,
-          lastModified: savedLastMod,
-        );
-
-        try {
-          await for (final chunk in resp.timeout(Duration(seconds: isVps ? 45 : 15))) {
-            if (_canceled || _downloadGen != myGen || !mounted) break;
-            writeBuf.add(chunk);
-            downloaded += chunk.length;
-            bytesSinceTick += chunk.length;
-
-            if (writeBuf.length >= flushLimit) {
-              final bytes = writeBuf.takeBytes();
-              await raf.writeFrom(bytes);
-              committed += bytes.length;
-              if (committed - attemptStartCommitted >= 128 * 1024) {
-                retryAttempt = 0;
-              }
-            }
-
-            final now = DateTime.now();
-            final dtSec = now.difference(lastSpeedAt).inMilliseconds / 1000.0;
-            if (dtSec >= 0.4) {
-              final inst = (bytesSinceTick / (1024 * 1024)) / dtSec;
-              smoothMbps = smoothMbps <= 0 ? inst : (smoothMbps * 0.45 + inst * 0.55);
-              bytesSinceTick = 0;
-              lastSpeedAt = now;
-            }
-
-            if (now.difference(lastMetaAt) >= const Duration(milliseconds: 1500)) {
-              lastMetaAt = now;
-              await _apkSavePartialMeta(
-                metaFile,
-                url: url,
-                versionName: verTag,
-                totalBytes: total,
-                downloadedBytes: committed,
-                etag: savedEtag,
-                lastModified: savedLastMod,
-              );
-            }
-
-            if (now.difference(lastUiAt) >= const Duration(milliseconds: 200) && mounted) {
-              lastUiAt = now;
-              setState(() {
-                _downloadedBytes = downloaded;
-                _totalBytes = total;
-                _speedMbps = smoothMbps;
-                if (total > 0) {
-                  _progress = (downloaded / total).clamp(0.0, 0.99);
-                }
-              });
-            }
-          }
-        } finally {
-          if (writeBuf.isNotEmpty) {
-            try {
-              final rem = writeBuf.takeBytes();
-              await raf.writeFrom(rem);
-              committed += rem.length;
-            } catch (_) {}
-          }
-          try {
-            await raf.flush();
-          } catch (_) {}
-          try {
-            await raf.close();
-          } catch (_) {}
-          raf = null;
-          try {
-            client.close(force: true);
-          } catch (_) {}
-          if (identical(_activeClient, client)) _activeClient = null;
-          await _apkSavePartialMeta(
-            metaFile,
-            url: url,
-            versionName: verTag,
-            totalBytes: total,
-            downloadedBytes: committed,
-            etag: savedEtag,
-            lastModified: savedLastMod,
-          );
-        }
-
-        if (_canceled || _downloadGen != myGen || !mounted) {
-          return _ApkDlOutcome.canceled;
-        }
-        if (total > 0 && committed < total) {
-          throw const HttpException('Connection closed early');
-        }
-        break;
-      } catch (_) {
-        try {
-          await raf?.close();
-        } catch (_) {}
-        try {
-          client?.close(force: true);
-        } catch (_) {}
-        if (identical(_activeClient, client)) _activeClient = null;
-
-        if (_canceled || _downloadGen != myGen || !mounted) {
-          return _ApkDlOutcome.canceled;
-        }
-
-        try {
-          if (await tmpFile.exists()) {
-            final len = await tmpFile.length();
-            if (len < committed) committed = len;
-          }
-        } catch (_) {}
-
-        if (committed - attemptStartCommitted >= 128 * 1024) {
-          retryAttempt = 0;
-        }
-        retryAttempt++;
-
-        if (retryAttempt <= backoffSecs.length) {
-          final waitSec = backoffSecs[retryAttempt - 1];
-          if (mounted) {
-            setState(() {
-              _isError = false;
-              _downloadedBytes = committed;
-              _totalBytes = total;
-              _speedMbps = 0.0;
-              if (total > 0) _progress = (committed / total).clamp(0.0, 0.99);
-              _statusText =
-                  'လိုင်းခဏပြတ် — ${waitSec}s အကြာ အလိုအလျောက် ပြန်ဆက်မည် ($retryAttempt/${backoffSecs.length})';
-            });
-          }
-          final ok = await _sleepDirectBackoff(waitSec, myGen);
-          if (!ok) return _ApkDlOutcome.canceled;
-          continue;
-        }
-        return _ApkDlOutcome.transientWaiting;
-      }
-    }
-
-    if (_canceled || _downloadGen != myGen || !mounted) {
-      return _ApkDlOutcome.canceled;
-    }
-
-    final bool sizeOk = total <= 0 || committed == total;
-    if (sizeOk && await _isApkFileValid(tmpFile)) {
-      if (await finalFile.exists()) {
-        try {
-          await finalFile.delete();
-        } catch (_) {}
-      }
-      await tmpFile.rename(finalFile.path);
-      try {
-        if (await metaFile.exists()) await metaFile.delete();
-      } catch (_) {}
-      if (mounted) {
+      isVps: isVps,
+      versionName: (widget.versionName ?? '').trim(),
+      saveDirPath: _saveDirPath,
+      saveApkPath: _saveApkPath,
+      activeClients: _activeClients,
+      isCancelled: () => _canceled || _downloadGen != myGen || !mounted,
+      onProgress: ({
+        required int downloaded,
+        required int total,
+        required double speedMbps,
+        String? statusText,
+      }) {
+        if (!mounted || _canceled || _downloadGen != myGen) return;
         setState(() {
-          _downloadedBytes = committed;
-          _totalBytes = total > 0 ? total : committed;
-          _progress = 1.0;
-          _speedMbps = 0.0;
+          _sourceLabel = isVps ? '🌐 VPS Online' : '🏠 Shop LAN';
+          _isError = false;
+          _downloadedBytes = downloaded;
+          _totalBytes = total;
+          _speedMbps = speedMbps;
+          if (total > 0) {
+            _progress = (downloaded / total).clamp(
+              0.0,
+              (speedMbps == 0.0 && downloaded == total) ? 1.0 : 0.99,
+            );
+          }
+          if (statusText != null && statusText.isNotEmpty) {
+            _statusText = statusText;
+          } else if (isVps) {
+            _statusText = 'Server ပိတ်ထားသဖြင့် VPS မှ dataplus.apk ဒေါင်းနေပါသည်...';
+          } else {
+            _statusText = 'ဆိုင် Server (LAN) မှ dataplus.apk ဒေါင်းနေပါသည်...';
+          }
         });
-      }
-      return _ApkDlOutcome.success;
-    }
-
-    await _apkDeletePartialFiles(tmpFile, metaFile);
-    return _ApkDlOutcome.permanentError;
+      },
+    );
   }
 
   Future<void> _launchInstaller() async {
@@ -2690,70 +3439,90 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog>
           : 'ဆိုင် Server နှင့် ချိတ်ဆက်မှု စစ်ဆေးနေပါသည်...';
     });
 
-    bool ok = false;
-    String vpsWaitUrl = '';
+    final Future<void>? prevTask = _activeDirectTask;
+    final Completer<void> taskDone = Completer<void>();
+    final Future<void> myTask = taskDone.future;
+    _activeDirectTask = myTask;
+    try {
+        if (prevTask != null) {
+          try {
+            await prevTask.timeout(const Duration(seconds: 5));
+          } catch (_) {}
+        }
+        if (_canceled || _downloadGen != myGen || !mounted) return;
 
-    // 1. Try Shop LAN first unless explicitly requested from VPS update prompt
-    if (!widget.preferVpsOnly) {
-      final lanUrl = await _findFastLanApkUrl();
-      if (_canceled || _downloadGen != myGen || !mounted) return;
-      if (lanUrl != null) {
-        final lanOut = await _downloadFromUrl(lanUrl, isVps: false, myGen: myGen);
-        if (lanOut == _ApkDlOutcome.success) {
-          ok = true;
-        } else if (lanOut == _ApkDlOutcome.canceled) {
+        bool ok = false;
+        String vpsWaitUrl = '';
+
+        // 1. Try Shop LAN first unless explicitly requested from VPS update prompt
+        if (!widget.preferVpsOnly) {
+          final lanUrl = await _findFastLanApkUrl();
+          if (_canceled || _downloadGen != myGen || !mounted) return;
+          if (lanUrl != null) {
+            final lanOut = await _downloadFromUrl(lanUrl, isVps: false, myGen: myGen);
+            if (lanOut == _ApkDlOutcome.success) {
+              ok = true;
+            } else if (lanOut == _ApkDlOutcome.canceled) {
+              return;
+            }
+          }
+        }
+
+        // 2. Download from VPS share link with Range resume + auto-retry
+        if (!ok && !_canceled && _downloadGen == myGen && mounted) {
+          final vpsUrl = (widget.overrideVpsUrl != null && widget.overrideVpsUrl!.trim().isNotEmpty)
+              ? widget.overrideVpsUrl!.trim()
+              : OfflineCacheService.instance.vpsApkUrl.trim();
+          if (vpsUrl.isNotEmpty) {
+            final vpsOut = await _downloadFromUrl(vpsUrl, isVps: true, myGen: myGen);
+            if (vpsOut == _ApkDlOutcome.success) {
+              ok = true;
+            } else if (vpsOut == _ApkDlOutcome.canceled) {
+              return;
+            } else if (vpsOut == _ApkDlOutcome.transientWaiting) {
+              vpsWaitUrl = vpsUrl;
+            }
+          }
+        }
+
+        if (_canceled || _downloadGen != myGen || !mounted) return;
+
+        if (ok) {
+          setState(() {
+            _isDownloading = false;
+            _isWaitingNetwork = false;
+            _isDone = true;
+            _isError = false;
+          });
+          await Future.delayed(const Duration(milliseconds: 250));
+          if (mounted && !_canceled && _downloadGen == myGen) {
+            await _launchInstaller();
+          }
           return;
         }
-      }
-    }
 
-    // 2. Download from VPS share link with Range resume + auto-retry
-    if (!ok && !_canceled && _downloadGen == myGen && mounted) {
-      final vpsUrl = (widget.overrideVpsUrl != null && widget.overrideVpsUrl!.trim().isNotEmpty)
-          ? widget.overrideVpsUrl!.trim()
-          : OfflineCacheService.instance.vpsApkUrl.trim();
-      if (vpsUrl.isNotEmpty) {
-        final vpsOut = await _downloadFromUrl(vpsUrl, isVps: true, myGen: myGen);
-        if (vpsOut == _ApkDlOutcome.success) {
-          ok = true;
-        } else if (vpsOut == _ApkDlOutcome.canceled) {
+        if (vpsWaitUrl.isNotEmpty) {
+          _startWaitForNetworkDirect(vpsWaitUrl);
           return;
-        } else if (vpsOut == _ApkDlOutcome.transientWaiting) {
-          vpsWaitUrl = vpsUrl;
         }
+
+        setState(() {
+          _isDownloading = false;
+          _isWaitingNetwork = false;
+          _isDone = false;
+          _isError = true;
+          _sourceLabel = 'ချိတ်ဆက်မရပါ';
+          _statusText =
+              '❌ ဆိုင် Server ပိတ်ထားပြီး အင်တာနက်လိုင်းလည်း ချိတ်ဆက်မရပါ — Wi-Fi / SIM Data စစ်ဆေးပြီး ပြန်စမ်းပါ။';
+        });
+    } finally {
+      if (identical(_activeDirectTask, myTask)) {
+        _activeDirectTask = null;
+      }
+      if (!taskDone.isCompleted) {
+        taskDone.complete();
       }
     }
-
-    if (_canceled || _downloadGen != myGen || !mounted) return;
-
-    if (ok) {
-      setState(() {
-        _isDownloading = false;
-        _isWaitingNetwork = false;
-        _isDone = true;
-        _isError = false;
-      });
-      await Future.delayed(const Duration(milliseconds: 250));
-      if (mounted && !_canceled) {
-        await _launchInstaller();
-      }
-      return;
-    }
-
-    if (vpsWaitUrl.isNotEmpty) {
-      _startWaitForNetworkDirect(vpsWaitUrl);
-      return;
-    }
-
-    setState(() {
-      _isDownloading = false;
-      _isWaitingNetwork = false;
-      _isDone = false;
-      _isError = true;
-      _sourceLabel = 'ချိတ်ဆက်မရပါ';
-      _statusText =
-          '❌ ဆိုင် Server ပိတ်ထားပြီး အင်တာနက်လိုင်းလည်း ချိတ်ဆက်မရပါ — Wi-Fi / SIM Data စစ်ဆေးပြီး ပြန်စမ်းပါ။';
-    });
   }
 
   void _cancelAndClose() {
@@ -2761,10 +3530,7 @@ class _DirectApkDownloadDialogState extends State<_DirectApkDownloadDialog>
     _canceled = true;
     _downloadGen++;
     _stopDirectWaitTimer();
-    try {
-      _activeClient?.close(force: true);
-    } catch (_) {}
-    _activeClient = null;
+    _apkCloseAllClients(_activeClients);
     if (mounted) {
       Navigator.of(context).pop();
     }
