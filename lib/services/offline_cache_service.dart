@@ -81,6 +81,8 @@ class OfflineCacheService {
   int _dpkRamSliceBytesUsed = 0;
   int _dpkBuiltAt = 0;
   String _dpkManifestVersion = '';
+  String _dpkPackProfile = '';
+  String _dpkTemplateSig = '';
   String _dpkDetailShellPre = '';
   String _dpkDetailShellSuf = '';
 
@@ -290,6 +292,8 @@ class OfflineCacheService {
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
     _dpkManifestVersion = '';
+    _dpkPackProfile = '';
+    _dpkTemplateSig = '';
     _dpkDetailShellPre = '';
     _dpkDetailShellSuf = '';
 
@@ -398,6 +402,14 @@ class OfflineCacheService {
               final mVer = (parsed['version'] ?? '').toString().trim();
               if (mVer.isNotEmpty) {
                 _dpkManifestVersion = mVer;
+              }
+              final mProf = (parsed['pack_profile'] ?? '').toString().trim();
+              if (mProf.isNotEmpty) {
+                _dpkPackProfile = mProf;
+              }
+              final mTpl = (parsed['template_sig'] ?? '').toString().trim();
+              if (mTpl.isNotEmpty) {
+                _dpkTemplateSig = mTpl;
               }
               final foldersRaw = parsed['folders'];
               if (foldersRaw is Map) {
@@ -2448,8 +2460,76 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       return;
     }
 
-    // 2. Online ဖြစ်နေသော်လည်း Delta Disk Cache သို့မဟုတ် cache.dpk ထဲတွင် အသစ်ဆုံးပိုစတာ ရှိပြီးသားဆိုပါက
-    //    Network မထွက်ဘဲ / Disk ထပ်မရေးဘဲ 0ms ချက်ချင်းထုတ်ပေးမည်
+    // 2. Online နှစ်ပိုင်းခွဲ စနစ်:
+    //    (A) /api/poster -> Server ချိတ်နေချိန် မူရင်း folder.jpg (?full=1) ကို Disk ထပ်မသိမ်းဘဲ
+    //        WebView Cache (max-age=3600) ဖြင့် တိုက်ရိုက်ပို့ပြီး timeout/fail ဖြစ်မှ cache.dpk ပြန်ဆင်းမည်။
+    //    (B) /static/*.css|js -> ?v= cache-busting အမြဲမှန်စေရန် Network-First သုံးပြီး fail ဖြစ်မှ cache.dpk ပြန်ဆင်းမည်။
+    final String lowerPath = uri.path.toLowerCase();
+    final bool isPosterRoute = lowerPath.startsWith('/api/poster');
+    final bool isStaticCssOrJs = lowerPath.startsWith('/static/') &&
+        (lowerPath.endsWith('.css') || lowerPath.endsWith('.js'));
+    final bool hasAnyFallback = localFile != null || dpkEntry != null;
+
+    if (isPosterRoute || isStaticCssOrJs) {
+      String upstreamPathAndQuery = uri.path;
+      if (isPosterRoute) {
+        final String upstreamQuery = uri.hasQuery
+            ? (uri.queryParameters.containsKey('full') ? uri.query : '${uri.query}&full=1')
+            : 'full=1';
+        upstreamPathAndQuery = '${uri.path}?$upstreamQuery';
+      } else if (uri.hasQuery) {
+        upstreamPathAndQuery = '${uri.path}?${uri.query}';
+      }
+
+      final fetched = await _fetchBytesInMemory(
+        host,
+        upstreamPathAndQuery,
+        timeoutMs: hasAnyFallback ? 1200 : 4000,
+      );
+      if (fetched != null && fetched.bytes.isNotEmpty) {
+        final String respMime = fetched.mime.isNotEmpty ? fetched.mime : defaultMime;
+        final String cacheCtrl = isPosterRoute
+            ? 'public, max-age=3600'
+            : ((uri.queryParameters['v'] ?? '').trim().isNotEmpty
+                ? 'public, max-age=3600'
+                : 'no-cache');
+        request.response.headers.set('Content-Type', respMime);
+        request.response.headers.set('Cache-Control', cacheCtrl);
+        if (request.method != 'HEAD') {
+          request.response.add(fetched.bytes);
+        }
+        await request.response.close();
+        return;
+      }
+
+      if (localFile != null) {
+        request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
+        request.response.headers.set('Cache-Control', 'public, max-age=60');
+        if (request.method != 'HEAD') {
+          await localFile.openRead().pipe(request.response);
+        } else {
+          await request.response.close();
+        }
+        return;
+      }
+      if (dpkEntry != null) {
+        final packBytes = await _readDpkSlice(dpkEntry);
+        if (packBytes != null && packBytes.isNotEmpty) {
+          request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
+          request.response.headers.set('Cache-Control', 'public, max-age=60');
+          if (request.method != 'HEAD') {
+            request.response.add(packBytes);
+          }
+          await request.response.close();
+          return;
+        }
+      }
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    // 3. အခြား static images / thumbnails -> Delta Disk Cache သို့မဟုတ် cache.dpk ထဲရှိပြီးသားဆို 0ms ထုတ်ပေးမည်
     final incomingV = _normTs(uri.queryParameters['v'] ?? '');
     final int incomingTs = int.tryParse(incomingV) ?? 0;
     final storedV = _normTs(meta['v'] ?? '');
@@ -5490,7 +5570,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
       final bool hasDpkOnDisk = await _dpkFile.exists() && await _dpkFile.length() > 1024;
       final bool hasValidDpk = hasDpkOnDisk && _dpkPageIndex.isNotEmpty;
-      final int existingCatalogCount = manifest.length + _dpkPageIndex.length;
+      final int existingCatalogCount = manifest.isNotEmpty ? manifest.length : _dpkPageIndex.length;
       final bool isFreshOrCleared = existingCatalogCount < 20 && !hasValidDpk;
 
       if (isFreshOrCleared) {
@@ -5541,15 +5621,25 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           : 0;
 
       final int localDpkBytes = hasDpkOnDisk ? await _dpkFile.length() : 0;
+      final String serverPackProfile = (packInfo != null ? (packInfo['pack_profile'] ?? '') : '').toString().trim();
+      final String serverTemplateSig = (packInfo != null ? (packInfo['template_sig'] ?? '') : '').toString().trim();
+      final bool packProfileChanged = hasValidDpk &&
+          serverPackProfile.isNotEmpty &&
+          _dpkPackProfile != serverPackProfile;
+      final bool templateSigChanged = hasValidDpk &&
+          serverTemplateSig.isNotEmpty &&
+          _dpkTemplateSig != serverTemplateSig;
       final bool serverPackMuchSmaller = hasValidDpk &&
           packSizeBytes > 10240 &&
           localDpkBytes > packSizeBytes + (5 * 1024 * 1024);
 
-      // cache.dpk မရှိသေးသော ဖုန်းအသစ်/အရွယ်အစားကြီးနေသော pack အဟောင်းများကို lean cache.dpk ဖြင့် အစားထိုးမည်
+      // cache.dpk မရှိသေးသော ဖုန်းအသစ် / profile-template ပြောင်းသွားသော pack အဟောင်းများကို lean cache.dpk ဖြင့် အစားထိုးမည်
       final bool needsSinglePack = packExists &&
           packSizeBytes > 10240 &&
           (isFreshOrCleared ||
               !hasValidDpk ||
+              packProfileChanged ||
+              templateSigChanged ||
               serverPackMuchSmaller ||
               (packItemCount > 0 && (packItemCount - existingCatalogCount) >= 150));
 
@@ -6126,6 +6216,29 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     return null;
   }
 
+  Future<_FetchedBinary?> _fetchBytesInMemory(
+    String host,
+    String pathAndQuery, {
+    int timeoutMs = 1500,
+  }) async {
+    try {
+      final client = _getSyncHttpClient();
+      final targetUri = Uri.parse('http://$host:1000$pathAndQuery');
+      final req = await client.getUrl(targetUri).timeout(Duration(milliseconds: timeoutMs));
+      req.headers.set('Connection', 'keep-alive');
+      final resp = await req.close().timeout(Duration(milliseconds: timeoutMs));
+      if (resp.statusCode == HttpStatus.ok) {
+        final bytes = await _readAllBytes(resp).timeout(Duration(milliseconds: timeoutMs));
+        if (bytes.isNotEmpty) {
+          final mime = resp.headers.contentType?.toString() ?? '';
+          return _FetchedBinary(bytes: bytes, mime: mime);
+        }
+      }
+      await resp.drain().timeout(const Duration(milliseconds: 500));
+    } catch (_) {}
+    return null;
+  }
+
   Future<Uint8List?> _fetchBytesFromUpstream(
     String host,
     Uri uri, {
@@ -6459,6 +6572,8 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
     _dpkManifestVersion = '';
+    _dpkPackProfile = '';
+    _dpkTemplateSig = '';
     _dpkDetailShellPre = '';
     _dpkDetailShellSuf = '';
     _installedPackVersion = '';
@@ -7544,6 +7659,16 @@ class CacheSyncUiState {
       detailText: detailText ?? this.detailText,
     );
   }
+}
+
+class _FetchedBinary {
+  final Uint8List bytes;
+  final String mime;
+
+  const _FetchedBinary({
+    required this.bytes,
+    required this.mime,
+  });
 }
 
 class _DpkEntry {
