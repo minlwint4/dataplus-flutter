@@ -1439,6 +1439,7 @@ class OfflineCacheService {
   bool _isNeverCachedMedia(String path) {
     final lower = path.toLowerCase();
     return lower.startsWith('/api/video') ||
+        lower.startsWith('/api/subtitle') ||
         lower.startsWith('/api/download/file') ||
         lower.startsWith('/download') ||
         lower.endsWith('.mp4') ||
@@ -2429,6 +2430,17 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       return;
     }
 
+    if (path == '/api/request/submit') {
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      request.response.write(jsonEncode({
+        'success': false,
+        'offline': true,
+        'error': 'ဆိုင် Server ချိတ်ဆက်ထားမှ ဇာတ်ကားတောင်းဆိုနိုင်ပါမည်',
+      }));
+      await request.response.close();
+      return;
+    }
+
     request.response.write(jsonEncode({
       'success': true,
       'status': 'offline_queued',
@@ -2870,9 +2882,64 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
   String _injectOfflineBanner(String html, {bool includeVpsBanner = true}) {
     const pill = '''
+<style id="dpOfflineUiStyle">
+html.dp-is-offline .request-btn,
+html.dp-is-offline .submit-request,
+html.dp-is-offline [onclick*="openRequestModal"],
+html.dp-is-offline [onclick*="submitRequest"] {
+  opacity: 0.45 !important;
+  filter: grayscale(0.85) !important;
+  cursor: not-allowed !important;
+  pointer-events: none !important;
+}
+html.dp-is-offline .trailer-box,
+html.dp-is-offline #trailerVideoPlayer {
+  display: none !important;
+}
+</style>
 <div id="dpOfflinePill" style="position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;">
   Offline (Cached)
 </div>
+<script>
+(function(){
+  try {
+    document.documentElement.classList.add('dp-is-offline');
+    function dpApplyOfflineLocks(){
+      var reqBtns = document.querySelectorAll('.request-btn, .submit-request, [onclick*="openRequestModal"], [onclick*="submitRequest"]');
+      for (var i = 0; i < reqBtns.length; i++) {
+        reqBtns[i].setAttribute('disabled', 'disabled');
+        reqBtns[i].setAttribute('aria-disabled', 'true');
+        reqBtns[i].title = 'ဆိုင် Server ချိတ်ဆက်ထားမှ ဇာတ်ကားတောင်းဆိုနိုင်ပါမည်';
+      }
+      var vids = document.querySelectorAll('#trailerVideoPlayer, .trailer-box video');
+      for (var j = 0; j < vids.length; j++) {
+        try { vids[j].pause(); } catch(e){}
+      }
+      var boxes = document.querySelectorAll('.trailer-box');
+      for (var k = 0; k < boxes.length; k++) {
+        boxes[k].style.display = 'none';
+      }
+      var tBtns = document.querySelectorAll('[onclick*="Trailer"], [onclick*="trailer"]');
+      for (var t = 0; t < tBtns.length; t++) {
+        tBtns[t].style.display = 'none';
+      }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', dpApplyOfflineLocks);
+    } else {
+      dpApplyOfflineLocks();
+    }
+    document.addEventListener('click', function(e){
+      var target = e.target && e.target.closest ? e.target.closest('.request-btn, .submit-request, [onclick*="openRequestModal"], [onclick*="submitRequest"]') : null;
+      if (target && document.documentElement.classList.contains('dp-is-offline')) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof showToast === 'function') showToast('ဆိုင် Server ချိတ်ဆက်ထားမှ ဇာတ်ကားတောင်းဆိုနိုင်ပါမည်');
+      }
+    }, true);
+  } catch(e){}
+})();
+</script>
 ''';
     const vpsBar = '''
 <style>
