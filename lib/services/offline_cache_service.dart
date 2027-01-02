@@ -2881,7 +2881,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
   }
 
   String _injectOfflineBanner(String html, {bool includeVpsBanner = true}) {
-    const pill = '''
+    const pill = r'''
 <style id="dpOfflineUiStyle">
 html.dp-is-offline .request-btn,
 html.dp-is-offline .submit-request,
@@ -2892,9 +2892,16 @@ html.dp-is-offline [onclick*="submitRequest"] {
   cursor: not-allowed !important;
   pointer-events: none !important;
 }
-html.dp-is-offline .trailer-box,
-html.dp-is-offline #trailerVideoPlayer {
+html.dp-is-offline .dp-offline-hide-trailer,
+html.dp-is-offline .trailer-btn,
+html.dp-is-offline .watch-trailer-btn,
+html.dp-is-offline .play-trailer-btn,
+html.dp-is-offline .trailer-play-btn {
   display: none !important;
+}
+html.dp-is-offline #trailerVideoPlayer,
+html.dp-is-offline .trailer-box video {
+  pointer-events: none !important;
 }
 </style>
 <div id="dpOfflinePill" style="position:fixed;top:6px;right:8px;z-index:999999;background:rgba(180,83,9,0.92);color:#fff;border:1px solid #fbbf24;padding:3px 10px;border-radius:14px;font-size:11px;font-weight:bold;box-shadow:0 2px 10px rgba(0,0,0,0.6);pointer-events:none;">
@@ -2904,6 +2911,35 @@ html.dp-is-offline #trailerVideoPlayer {
 (function(){
   try {
     document.documentElement.classList.add('dp-is-offline');
+    var dpTrailerFnRe = /(?:open|play|watch|show|toggle|load|start|view)Trailer|trailer(?:Open|Play|Watch|Show|Modal)/i;
+    var dpTrailerTxtRe = /နမူနာ\s*ဗီဒီယို|watch\s*trailer|play\s*trailer/i;
+    var dpSkipSel = '.trailer-box, .trailer-video, .review-box, .review-text, .subfolder-card, .subfolder-name, .subfolder-info, .file-item, .file-name, .crawler-overlay, .crawler-card, .crawler-text-static, .modal';
+
+    function dpIsTrailerActionEl(el) {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag === 'html' || tag === 'body' || tag === 'head' || tag === 'main' || tag === 'header' || tag === 'img' || tag === 'video' || tag === 'source' || tag === 'track') return false;
+      if (el.matches && el.matches(dpSkipSel)) return false;
+      if (el.querySelector && el.querySelector('img, video')) return false;
+      if (el.classList && (
+        el.classList.contains('trailer-btn') ||
+        el.classList.contains('watch-trailer-btn') ||
+        el.classList.contains('play-trailer-btn') ||
+        el.classList.contains('trailer-play-btn')
+      )) return true;
+      var href = (el.getAttribute && el.getAttribute('href')) || '';
+      if (tag === 'a' && href.indexOf('/api/video') !== -1) return true;
+      var oc = (el.getAttribute && el.getAttribute('onclick')) || '';
+      if (oc && oc.indexOf('openFolder') === -1 && dpTrailerFnRe.test(oc)) return true;
+      var isBtnLike = (tag === 'button' || tag === 'a' || el.getAttribute('role') === 'button' || (el.classList && el.classList.contains('btn')));
+      var inTrailerBox = Boolean(el.closest && el.closest('.trailer-box, .trailer-video'));
+      if (isBtnLike || inTrailerBox) {
+        var txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 45 && dpTrailerTxtRe.test(txt)) return true;
+      }
+      return false;
+    }
+
     function dpApplyOfflineLocks(){
       var reqBtns = document.querySelectorAll('.request-btn, .submit-request, [onclick*="openRequestModal"], [onclick*="submitRequest"]');
       for (var i = 0; i < reqBtns.length; i++) {
@@ -2911,17 +2947,21 @@ html.dp-is-offline #trailerVideoPlayer {
         reqBtns[i].setAttribute('aria-disabled', 'true');
         reqBtns[i].title = 'ဆိုင် Server ချိတ်ဆက်ထားမှ ဇာတ်ကားတောင်းဆိုနိုင်ပါမည်';
       }
+      // Keep .trailer-box & folder.jpg visible; only pause video and hide playback controls
       var vids = document.querySelectorAll('#trailerVideoPlayer, .trailer-box video');
       for (var j = 0; j < vids.length; j++) {
         try { vids[j].pause(); } catch(e){}
+        if (vids[j].hasAttribute('controls')) {
+          vids[j].setAttribute('data-dp-had-controls', '1');
+          vids[j].removeAttribute('controls');
+        }
       }
-      var boxes = document.querySelectorAll('.trailer-box');
-      for (var k = 0; k < boxes.length; k++) {
-        boxes[k].style.display = 'none';
-      }
-      var tBtns = document.querySelectorAll('[onclick*="Trailer"], [onclick*="trailer"]');
-      for (var t = 0; t < tBtns.length; t++) {
-        tBtns[t].style.display = 'none';
+      // Hide ONLY the watch-trailer button / label (never .trailer-box or any element containing img/video)
+      var cands = document.querySelectorAll('button, a, [role="button"], .btn, [onclick], .trailer-btn, .watch-trailer-btn, .play-trailer-btn, .trailer-play-btn, .trailer-box *, .trailer-video *');
+      for (var k = 0; k < cands.length; k++) {
+        if (dpIsTrailerActionEl(cands[k])) {
+          cands[k].classList.add('dp-offline-hide-trailer');
+        }
       }
     }
     if (document.readyState === 'loading') {
@@ -2930,11 +2970,23 @@ html.dp-is-offline #trailerVideoPlayer {
       dpApplyOfflineLocks();
     }
     document.addEventListener('click', function(e){
+      if (!document.documentElement.classList.contains('dp-is-offline')) return;
       var target = e.target && e.target.closest ? e.target.closest('.request-btn, .submit-request, [onclick*="openRequestModal"], [onclick*="submitRequest"]') : null;
-      if (target && document.documentElement.classList.contains('dp-is-offline')) {
+      if (target) {
         e.preventDefault();
         e.stopPropagation();
         if (typeof showToast === 'function') showToast('ဆိုင် Server ချိတ်ဆက်ထားမှ ဇာတ်ကားတောင်းဆိုနိုင်ပါမည်');
+        return;
+      }
+      var tEl = e.target && e.target.closest ? e.target.closest('a[href*="/api/video"], [onclick]') : null;
+      if (tEl) {
+        var href = tEl.getAttribute('href') || '';
+        var oc = tEl.getAttribute('onclick') || '';
+        if ((href.indexOf('/api/video') !== -1) || (oc && oc.indexOf('openFolder') === -1 && dpTrailerFnRe.test(oc))) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (typeof showToast === 'function') showToast('ဆိုင် Server ချိတ်ဆက်ထားမှ နမူနာဗီဒီယို ကြည့်နိုင်ပါမည်');
+        }
       }
     }, true);
   } catch(e){}
