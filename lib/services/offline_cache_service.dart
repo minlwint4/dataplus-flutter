@@ -80,6 +80,8 @@ class OfflineCacheService {
   static const int _maxDpkRamSliceBytes = 48 * 1024 * 1024;
   int _dpkRamSliceBytesUsed = 0;
   int _dpkBuiltAt = 0;
+  int _packSwapEpoch = 0;
+  int _onlineEpoch = 0;
   String _dpkManifestVersion = '';
   String _dpkPackProfile = '';
   String _dpkTemplateSig = '';
@@ -291,6 +293,7 @@ class OfflineCacheService {
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
+    _packSwapEpoch++;
     _dpkManifestVersion = '';
     _dpkPackProfile = '';
     _dpkTemplateSig = '';
@@ -577,6 +580,31 @@ class OfflineCacheService {
       _sharedSyncClient?.close(force: true);
     } catch (_) {}
     _sharedSyncClient = null;
+  }
+
+  bool _etagMatchesRequest(HttpRequest request, String currentEtag) {
+    final inm = request.headers.value('if-none-match');
+    if (inm == null || inm.trim().isEmpty || currentEtag.isEmpty) return false;
+    if (inm.trim() == '*') return true;
+    final cleanTarget = _normalizeVpsEtag(currentEtag);
+    for (final part in inm.split(',')) {
+      if (_normalizeVpsEtag(part) == cleanTarget) return true;
+    }
+    return false;
+  }
+
+  Future<void> _sendNotModified(HttpRequest request, String etag) async {
+    request.response.statusCode = HttpStatus.notModified;
+    request.response.headers.set('Cache-Control', 'no-cache');
+    request.response.headers.set('ETag', etag);
+    await request.response.close();
+  }
+
+  void _clearFlutterImageCache() {
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (_) {}
   }
 
   /// Yields background cache sync whenever the user is actively tapping/browsing
@@ -1330,6 +1358,9 @@ class OfflineCacheService {
       if (liveHost != null) {
         if (_isDownloadingVpsPack) {
           pauseVpsCacheDownload(silent: true);
+        }
+        if (!wasOnline) {
+          _onlineEpoch++;
         }
         _activeUpstreamHost = liveHost;
         _isOnline = true;
@@ -2437,40 +2468,80 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
     final host = _isOnline ? _activeUpstreamHost : null;
 
-    // 1. Offline ဖြစ်နေပါက Disk Cache သို့မဟုတ် cache.dpk Pack ထဲမှ ချက်ချင်း ထုတ်ပေးမည်
-    if (host == null) {
+    String buildLocalEtag(String kindTag, {int fileLen = 0, String extra = ''}) {
+      return '"off-${_hashKey('$kindTag:$_dpkBuiltAt:$_packSwapEpoch:$_dpkPackProfile:$canonNorm:$fileLen:$extra')}"';
+    }
+
+    Future<bool> serveOfflineFallback({String modePrefix = 'off'}) async {
       if (localFile != null) {
+        int fLen = 0;
+        try {
+          fLen = localFile.lengthSync();
+        } catch (_) {}
+        final etag = buildLocalEtag('${modePrefix}_disk', fileLen: fLen, extra: '${localMeta['v']}:${localMeta['etag']}');
+        if (_etagMatchesRequest(request, etag)) {
+          await _sendNotModified(request, etag);
+          return true;
+        }
         request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
-        request.response.headers.set('Cache-Control', 'public, max-age=604800');
-        await localFile.openRead().pipe(request.response);
-        return;
+        request.response.headers.set('Cache-Control', 'no-cache');
+        request.response.headers.set('ETag', etag);
+        if (request.method != 'HEAD') {
+          await localFile.openRead().pipe(request.response);
+        } else {
+          await request.response.close();
+        }
+        return true;
       }
       if (dpkEntry != null) {
+        final etag = buildLocalEtag('${modePrefix}_dpk', fileLen: dpkEntry.length, extra: '${dpkEntry.offset}');
+        if (_etagMatchesRequest(request, etag)) {
+          await _sendNotModified(request, etag);
+          return true;
+        }
         final packBytes = await _readDpkSlice(dpkEntry);
         if (packBytes != null && packBytes.isNotEmpty) {
           request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-          request.response.headers.set('Cache-Control', 'public, max-age=604800');
-          request.response.add(packBytes);
+          request.response.headers.set('Cache-Control', 'no-cache');
+          request.response.headers.set('ETag', etag);
+          if (request.method != 'HEAD') {
+            request.response.add(packBytes);
+          }
           await request.response.close();
-          return;
+          return true;
         }
       }
+      return false;
+    }
+
+    // 1. Offline ဖြစ်နေပါက no-cache + mode-aware ETag ဖြင့် Disk/cache.dpk မှ ထုတ်ပေးမည်
+    //    (Online ပြန်ချိတ်ချိန် WebView က ETag ပြောင်းတာကို ချက်ချင်းသိပြီး ?full=1 အလိုအလျောက် ပြန်ဆွဲမည်)
+    if (host == null) {
+      if (await serveOfflineFallback()) return;
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
       return;
     }
 
-    // 2. Online နှစ်ပိုင်းခွဲ စနစ်:
-    //    (A) /api/poster -> Server ချိတ်နေချိန် မူရင်း folder.jpg (?full=1) ကို Disk ထပ်မသိမ်းဘဲ
-    //        WebView Cache (max-age=3600) ဖြင့် တိုက်ရိုက်ပို့ပြီး timeout/fail ဖြစ်မှ cache.dpk ပြန်ဆင်းမည်။
-    //    (B) /static/*.css|js -> ?v= cache-busting အမြဲမှန်စေရန် Network-First သုံးပြီး fail ဖြစ်မှ cache.dpk ပြန်ဆင်းမည်။
+    // 2. Online နှစ်ပိုင်းခွဲ စနစ် (Clear Cache လုပ်စရာမလိုဘဲ Online <-> Offline ချက်ချင်းပြောင်း):
+    //    (A) /api/poster -> မူရင်း folder.jpg (?full=1) ကို no-cache + online ETag ဖြင့် တိုက်ရိုက်ပို့ပြီး
+    //        တူညီတဲ့ online session အတွင်း ပြန် scroll ဆွဲရင် 304 (0 bytes Wi-Fi) ပြန်ပေးမည်။
+    //    (B) /static/*.css|js -> ?v= cache-busting အမြဲမှန်စေရန် Network-First + no-cache သုံးမည်။
     final String lowerPath = uri.path.toLowerCase();
     final bool isPosterRoute = lowerPath.startsWith('/api/poster');
     final bool isStaticCssOrJs = lowerPath.startsWith('/static/') &&
         (lowerPath.endsWith('.css') || lowerPath.endsWith('.js'));
     final bool hasAnyFallback = localFile != null || dpkEntry != null;
+    final String reqVParam = (uri.queryParameters['v'] ?? '').trim();
 
     if (isPosterRoute || isStaticCssOrJs) {
+      final String onlineEtag = '"on-${_hashKey('$_onlineEpoch:$canonNorm:$reqVParam')}"';
+      final bool allowOnline304 = isPosterRoute || reqVParam.isNotEmpty;
+      if (allowOnline304 && _etagMatchesRequest(request, onlineEtag)) {
+        await _sendNotModified(request, onlineEtag);
+        return;
+      }
+
       String upstreamPathAndQuery = uri.path;
       if (isPosterRoute) {
         final String upstreamQuery = uri.hasQuery
@@ -2488,13 +2559,11 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       );
       if (fetched != null && fetched.bytes.isNotEmpty) {
         final String respMime = fetched.mime.isNotEmpty ? fetched.mime : defaultMime;
-        final String cacheCtrl = isPosterRoute
-            ? 'public, max-age=3600'
-            : ((uri.queryParameters['v'] ?? '').trim().isNotEmpty
-                ? 'public, max-age=3600'
-                : 'no-cache');
         request.response.headers.set('Content-Type', respMime);
-        request.response.headers.set('Cache-Control', cacheCtrl);
+        request.response.headers.set('Cache-Control', 'no-cache');
+        if (allowOnline304) {
+          request.response.headers.set('ETag', onlineEtag);
+        }
         if (request.method != 'HEAD') {
           request.response.add(fetched.bytes);
         }
@@ -2502,34 +2571,14 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
         return;
       }
 
-      if (localFile != null) {
-        request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
-        request.response.headers.set('Cache-Control', 'public, max-age=60');
-        if (request.method != 'HEAD') {
-          await localFile.openRead().pipe(request.response);
-        } else {
-          await request.response.close();
-        }
-        return;
-      }
-      if (dpkEntry != null) {
-        final packBytes = await _readDpkSlice(dpkEntry);
-        if (packBytes != null && packBytes.isNotEmpty) {
-          request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-          request.response.headers.set('Cache-Control', 'public, max-age=60');
-          if (request.method != 'HEAD') {
-            request.response.add(packBytes);
-          }
-          await request.response.close();
-          return;
-        }
-      }
+      // Timeout/fail ဖြစ်ပါက 'fb' ETag ဖြင့် cache.dpk fallback ဆင်းမည် (နောက်တစ်ကြိမ် ?full=1 ပြန်စမ်းမည်)
+      if (await serveOfflineFallback(modePrefix: 'fb')) return;
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
       return;
     }
 
-    // 3. အခြား static images / thumbnails -> Delta Disk Cache သို့မဟုတ် cache.dpk ထဲရှိပြီးသားဆို 0ms ထုတ်ပေးမည်
+    // 3. အခြား static images / thumbnails -> Delta Disk Cache သို့မဟုတ် cache.dpk ထဲရှိပြီးသားဆို no-cache + ETag ဖြင့် ထုတ်ပေးမည်
     final incomingV = _normTs(uri.queryParameters['v'] ?? '');
     final int incomingTs = int.tryParse(incomingV) ?? 0;
     final storedV = _normTs(meta['v'] ?? '');
@@ -2541,9 +2590,23 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
             (incomingTs > 0 && _dpkBuiltAt > 0 && incomingTs <= _dpkBuiltAt + 60));
 
     if (localDiskFresh) {
+      int fLen = 0;
+      try {
+        fLen = cachedFile.lengthSync();
+      } catch (_) {}
+      final etag = buildLocalEtag('on_disk', fileLen: fLen, extra: '${meta['v']}:${meta['etag']}');
+      if (_etagMatchesRequest(request, etag)) {
+        await _sendNotModified(request, etag);
+        return;
+      }
       request.response.headers.set('Content-Type', meta['mime'] ?? defaultMime);
-      request.response.headers.set('Cache-Control', 'public, max-age=86400');
-      await cachedFile.openRead().pipe(request.response);
+      request.response.headers.set('Cache-Control', 'no-cache');
+      request.response.headers.set('ETag', etag);
+      if (request.method != 'HEAD') {
+        await cachedFile.openRead().pipe(request.response);
+      } else {
+        await request.response.close();
+      }
       return;
     }
 
@@ -2554,17 +2617,25 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
             (_dpkBuiltAt > 0 && incomingTs <= _dpkBuiltAt + 60));
 
     if (dpkFresh) {
+      final etag = buildLocalEtag('on_dpk', fileLen: dpkEntry.length, extra: '${dpkEntry.offset}');
+      if (_etagMatchesRequest(request, etag)) {
+        await _sendNotModified(request, etag);
+        return;
+      }
       final packBytes = await _readDpkSlice(dpkEntry);
       if (packBytes != null && packBytes.isNotEmpty) {
         request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-        request.response.headers.set('Cache-Control', 'public, max-age=86400');
-        request.response.add(packBytes);
+        request.response.headers.set('Cache-Control', 'no-cache');
+        request.response.headers.set('ETag', etag);
+        if (request.method != 'HEAD') {
+          request.response.add(packBytes);
+        }
         await request.response.close();
         return;
       }
     }
 
-    // 3. Delta Update / cache.dpk ထုပ်ပြီးမှ အသစ်ပြောင်းထားသော folder.jpg ဖြစ်မှသာ Server ထံမှ ယူ၍ သိမ်းမည်
+    // 4. Delta Update / cache.dpk ထုပ်ပြီးမှ အသစ်ပြောင်းထားသော အခြား asset ဖြစ်မှသာ Server ထံမှ ယူ၍ သိမ်းမည်
     final bool versionChanged = incomingV.isNotEmpty && incomingV != storedV;
 
     final bytes = await _fetchBytesFromUpstream(
@@ -2594,22 +2665,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       return;
     }
 
-    if (localFile != null) {
-      request.response.headers.set('Content-Type', localMeta['mime'] ?? defaultMime);
-      await localFile.openRead().pipe(request.response);
-      return;
-    }
-
-    if (dpkEntry != null) {
-      final packBytes = await _readDpkSlice(dpkEntry);
-      if (packBytes != null && packBytes.isNotEmpty) {
-        request.response.headers.set('Content-Type', dpkEntry.mime.isNotEmpty ? dpkEntry.mime : defaultMime);
-        request.response.add(packBytes);
-        await request.response.close();
-        return;
-      }
-    }
-
+    if (await serveOfflineFallback(modePrefix: 'fb')) return;
     request.response.statusCode = HttpStatus.notFound;
     await request.response.close();
   }
@@ -2682,6 +2738,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           }
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
+          request.response.headers.set('Cache-Control', 'no-store');
           request.response.write(bodyStr);
           await request.response.close();
           return true;
@@ -2700,6 +2757,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
           }
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
+          request.response.headers.set('Cache-Control', 'no-store');
           request.response.write(bodyStr);
           await request.response.close();
           return true;
@@ -2751,6 +2809,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
 
           request.response.statusCode = 200;
           request.response.headers.set('Content-Type', contentType);
+          request.response.headers.set('Cache-Control', 'no-store');
           request.response.add(bodyBytes);
           await request.response.close();
           client.close();
@@ -6307,6 +6366,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
       _resolvedPosterCache.clear();
       _resolvedFolderCache.clear();
       _resolvedReviewCache.clear();
+      _clearFlutterImageCache();
 
       final root = _cacheRoot ?? Directory('$_hiddenSystemDir/.cache');
       final posters = _postersDir ?? Directory('${root.path}/posters');
@@ -6571,6 +6631,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     _dpkRamSliceCache.clear();
     _dpkRamSliceBytesUsed = 0;
     _dpkBuiltAt = 0;
+    _packSwapEpoch++;
     _dpkManifestVersion = '';
     _dpkPackProfile = '';
     _dpkTemplateSig = '';
@@ -6596,6 +6657,7 @@ button{width:100%;padding:10px;background:#10b981;color:#052e16;border:none;bord
     _posterIndexLoaded = false;
     _syncDoneCount = 0;
     _syncTotalCount = 0;
+    _clearFlutterImageCache();
     posterIndexVersion.value++;
 
     try {
